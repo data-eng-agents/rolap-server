@@ -1,0 +1,1 @@
+SELECT {[Measures].[Store Sales]} ON COLUMNS, TopCount([Product].[Product Name].Members, 10, [Measures].[Store Sales]) ON ROWS FROM [Sales]

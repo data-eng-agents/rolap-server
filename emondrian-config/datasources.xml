@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- eMondrian-native format: <DataSourceInfo> directly under <DataSource>,
+     catalogs declared in <Catalogs> (the <Info>-wrapped MS format is rejected). -->
+<DataSources>
+  <DataSource>
+    <DataSourceName>FoodMart</DataSourceName>
+    <DataSourceDescription>FoodMart sample data warehouse</DataSourceDescription>
+    <URL>http://localhost:8080/emondrian/xmla</URL>
+    <DataSourceInfo>Provider=mondrian;Jdbc=jdbc:mysql://foodmart-db:3306/foodmart?user=mondrian&amp;password=mondrian;JdbcDrivers=com.mysql.cj.jdbc.Driver</DataSourceInfo>
+    <ProviderName>Mondrian</ProviderName>
+    <ProviderType>MDP</ProviderType>
+    <AuthenticationMode>Unauthenticated</AuthenticationMode>
+    <Catalogs>
+      <Catalog name="FoodMart">
+        <Definition>/WEB-INF/queries/FoodMart.xml</Definition>
+      </Catalog>
+    </Catalogs>
+  </DataSource>
+</DataSources>

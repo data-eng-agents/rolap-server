@@ -1,0 +1,80 @@
+version: "3.8"
+
+services:
+  # ── eMondrian reference server (XMLA oracle) ──────────────
+  emondrian:
+    build:
+      context: ./docker/emondrian
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      JDBC_URL: "jdbc:mysql://foodmart-db:3306/foodmart?user=mondrian&password=mondrian"
+      JDBC_DRIVER: "com.mysql.cj.jdbc.Driver"
+    depends_on:
+      foodmart-db:
+        condition: service_healthy
+    volumes:
+      # Whole config dir (file mounts into the exploded WAR would prevent
+      # Tomcat from unpacking emondrian.war — see docker-entrypoint.sh)
+      - ./emondrian-config:/emondrian-config:ro
+    healthcheck:
+      # NOTE: deviates from test-suit.md (GET /emondrian/xmla is 404 — the
+      # servlet only answers SOAP POST), so probe via Discover instead.
+      test: ["CMD", "/usr/local/bin/xmla-healthcheck.sh"]
+      interval: 10s
+      retries: 10
+      start_period: 60s
+
+  # ── FoodMart MySQL (source for eMondrian) ─────────────────
+  foodmart-db:
+    image: docker.arvancloud.ir/mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: foodmart
+      MYSQL_USER: mondrian
+      MYSQL_PASSWORD: mondrian
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./sample-data/foodmart/mysql:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      retries: 15
+
+  # ── ClickHouse single server (primary OLAP target) ────────
+  clickhouse:
+    image: docker.arvancloud.ir/clickhouse:latest
+    ports:
+      - "8123:8123"   # HTTP
+      - "9000:9000"   # Native TCP
+    environment:
+      CLICKHOUSE_DB: foodmart
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ""
+    volumes:
+      - ./sample-data/foodmart/clickhouse:/docker-entrypoint-initdb.d
+      - ./docker/clickhouse/config.d/listen.xml:/etc/clickhouse-server/config.d/listen.xml:ro
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 5s
+      retries: 15
+
+  # ── DuckDB loader (build-time sample.duckdb generation) ───
+  duckdb-loader:
+    build:
+      context: ./docker/duckdb
+      dockerfile: Dockerfile.duckdb-loader
+    entrypoint: ["/bin/sh", "-c"]
+    volumes:
+      - ./sample-data/duckdb:/data
+    command: >
+      "rm -f /data/sample.duckdb &&
+      duckdb /data/sample.duckdb -f /data/duckdb_sample.sql &&
+      echo 'DuckDB sample database created.' &&
+      ls -la /data/sample.duckdb"
+
+volumes:
+  clickhouse-data:

@@ -1,0 +1,4 @@
+/target/
+sample-data/duckdb/sample.duckdb
+sample-data/duckdb/*.duckdb*
+.env.local

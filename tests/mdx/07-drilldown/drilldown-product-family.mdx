@@ -1,0 +1,1 @@
+SELECT {[Measures].[Unit Sales]} ON COLUMNS, DrilldownLevel({[Product].[Product Family].Members}, [Product].[Product Department]) ON ROWS FROM [Sales]

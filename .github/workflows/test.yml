@@ -1,0 +1,91 @@
+name: ROLAP Test Suite
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install DuckDB ADBC driver
+        run: |
+          # Install `dbc` (ADBC driver manager CLI)
+          curl -LsSf https://dbc.columnar.org/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          dbc install duckdb
+
+      - name: Build Docker images
+        run: |
+          docker compose -f docker-compose.test.yml build
+
+      - name: Generate DuckDB sample database
+        run: |
+          docker compose -f docker-compose.test.yml run --rm duckdb-loader
+
+      - name: Start eMondrian + MySQL + ClickHouse
+        run: docker compose -f docker-compose.test.yml up -d emondrian foodmart-db clickhouse
+
+      - name: Wait for eMondrian
+        run: |
+          timeout 180 bash -c '
+            until curl -sf http://localhost:8080/emondrian/xmla > /dev/null 2>&1; do
+              sleep 3
+            done
+          '
+
+      - name: Wait for ClickHouse
+        run: |
+          timeout 60 bash -c '
+            until curl -sf http://localhost:8123/ping | grep -q "Ok."; do
+              sleep 2
+            done
+          '
+
+      - name: Verify DuckDB sample
+        run: |
+          docker compose -f docker-compose.test.yml run --rm duckdb-loader \
+            /data/sample.duckdb -c "SELECT count(*) FROM db.sales;"
+
+      - name: Run XMLA compatibility tests
+        run: cargo test --test xmla_compat -- --nocapture
+        env:
+          RUST_LOG: debug
+
+      - name: Run ClickHouse SQL tests
+        run: cargo test --test sql_generation_clickhouse -- --nocapture
+
+      - name: Run DuckDB SQL tests
+        run: cargo test --test sql_generation_duckdb -- --nocapture
+
+      - name: Run full test suite
+        run: cargo test -- --nocapture
+
+      - name: Review snapshots
+        run: cargo insta review --accept || true
+        if: always()
+
+      - name: Upload golden files
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-files
+          path: tests/snapshots/
+        if: always()

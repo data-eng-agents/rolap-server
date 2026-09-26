@@ -1,0 +1,1 @@
+SELECT {[Measures].[Store Sales]} ON COLUMNS, Order([Product].[Product Name].Members, [Measures].[Store Sales], DESC) ON ROWS FROM [Sales]

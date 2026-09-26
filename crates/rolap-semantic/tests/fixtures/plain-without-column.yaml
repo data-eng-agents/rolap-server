@@ -1,0 +1,9 @@
+cube:
+  name: Sales
+  datasource: clickhouse_prod
+  fact_table: sales.fact_order_lines
+  grain: "one row per order line"
+  measures:
+    - name: No Column
+      aggregation: sum
+  dimensions: []

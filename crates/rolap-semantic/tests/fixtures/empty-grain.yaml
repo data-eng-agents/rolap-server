@@ -1,0 +1,10 @@
+cube:
+  name: Sales
+  datasource: clickhouse_prod
+  fact_table: sales.fact_order_lines
+  grain: "   "
+  measures:
+    - name: Sales Amount
+      column: net_amount
+      aggregation: sum
+  dimensions: []

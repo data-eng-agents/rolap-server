@@ -1,0 +1,22 @@
+cube:
+  name: Sales
+  datasource: clickhouse_prod
+  fact_table: sales.fact_order_lines
+  grain: "one row per order line"
+  measures:
+    - name: Sales Amount
+      column: net_amount
+      aggregation: sum
+  dimensions:
+    - name: Product
+      table: sales.dim_product
+      join:
+        fact_column: product_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies: []
+  roles:
+    - name: RegionalManager
+      row_security:
+        dimension: Region
+        predicate: "region = $user.region"

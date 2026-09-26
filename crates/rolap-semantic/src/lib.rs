@@ -17,6 +17,35 @@ pub enum Error {
     /// Catch-all until crate-specific error variants are designed.
     #[error("not yet implemented: {0}")]
     NotImplemented(&'static str),
+    /// File read failure.
+    #[error("cannot read schema file {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    /// YAML syntax/structure failure (before semantic validation).
+    #[error("invalid YAML in {path}: {message}")]
+    Yaml { path: String, message: String },
+    /// One or more semantic validation rules fired. Each names its rule.
+    #[error("schema validation failed: {0:?}")]
+    Validation(Vec<ValidationError>),
+}
+
+/// A single fired validation rule: which rule, where, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError {
+    /// Stable rule id, e.g. `"unique-measure-names"`.
+    pub rule: &'static str,
+    /// Location, e.g. `"cube Sales > measure 'X'"`.
+    pub path: String,
+    pub message: String,
+}
+
+impl ValidationError {
+    fn new(rule: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { rule, path: path.into(), message: message.into() }
+    }
 }
 
 /// Closed set of measure aggregations (see `PLAN.md` Step 1.2 — adding a
@@ -141,6 +170,176 @@ pub struct SchemaFile {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SemanticModel {
     pub cubes: Vec<Cube>,
+}
+
+impl SemanticModel {
+    /// Load and validate one schema file (`schemas/examples/*.yaml` shape).
+    pub fn load_file(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::load_str(&text, &path.display().to_string())
+    }
+
+    /// Parse + validate schema text (used by `load_file` and tests).
+    pub fn load_str(text: &str, origin: &str) -> Result<Self, Error> {
+        let file: SchemaFile = serde_yaml::from_str(text).map_err(|e| Error::Yaml {
+            path: origin.to_string(),
+            message: e.to_string(),
+        })?;
+        let errors = validate_cube(&file.cube);
+        if errors.is_empty() {
+            Ok(Self { cubes: vec![file.cube] })
+        } else {
+            Err(Error::Validation(errors))
+        }
+    }
+}
+
+/// Validate one cube. Returns every fired rule (additive — each rule has
+/// its own unit coverage in `tests/loader.rs` fixtures).
+pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    let at = |what: &str| format!("cube {} > {}", cube.name, what);
+
+    if cube.datasource.trim().is_empty() {
+        errors.push(ValidationError::new(
+            "required-datasource",
+            at("datasource"),
+            "cube must declare a datasource",
+        ));
+    }
+    if cube.fact_table.trim().is_empty() {
+        errors.push(ValidationError::new(
+            "required-fact-table",
+            at("fact_table"),
+            "cube must declare a fact table",
+        ));
+    }
+    if cube.grain.trim().is_empty() {
+        errors.push(ValidationError::new(
+            "required-grain",
+            at("grain"),
+            "cube must declare an explicit grain (never inferred)",
+        ));
+    }
+
+    // Unique names per scope.
+    for (rule, names) in [
+        ("unique-measure-names", cube.measures.iter().map(|m| m.name.as_str()).collect::<Vec<_>>()),
+        ("unique-dimension-names", cube.dimensions.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()),
+        ("unique-role-names", cube.roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>()),
+    ] {
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            if !seen.insert(name) {
+                errors.push(ValidationError::new(
+                    rule,
+                    at(&format!("duplicate name '{name}'")),
+                    format!("names must be unique within their scope, got '{name}' twice"),
+                ));
+            }
+        }
+    }
+
+    for m in &cube.measures {
+        let where_ = at(&format!("measure '{}'", m.name));
+        if m.calculated {
+            if m.expression.as_ref().map(|e| e.trim().is_empty()).unwrap_or(true) {
+                errors.push(ValidationError::new(
+                    "calculated-requires-expression",
+                    where_.clone(),
+                    "calculated measures must carry an expression (parsed in Phase 2)",
+                ));
+            }
+            if m.column.is_some() || m.aggregation.is_some() {
+                errors.push(ValidationError::new(
+                    "calculated-no-column-or-aggregation",
+                    where_,
+                    "calculated measures must not declare column/aggregation",
+                ));
+            }
+        } else {
+            if m.column.as_ref().map(|c| c.trim().is_empty()).unwrap_or(true) {
+                errors.push(ValidationError::new(
+                    "plain-requires-column",
+                    where_.clone(),
+                    "plain measures must declare a column",
+                ));
+            }
+            if m.aggregation.is_none() {
+                errors.push(ValidationError::new(
+                    "plain-requires-aggregation",
+                    where_,
+                    "plain measures must declare an aggregation from the closed set",
+                ));
+            }
+        }
+    }
+
+    for d in &cube.dimensions {
+        let dw = at(&format!("dimension '{}'", d.name));
+        if d.table.trim().is_empty() {
+            errors.push(ValidationError::new("required-dim-table", dw.clone(), "dimension must declare a table"));
+        }
+        if d.join.fact_column.trim().is_empty() || d.join.dim_column.trim().is_empty() {
+            errors.push(ValidationError::new(
+                "required-join-columns",
+                dw.clone(),
+                "join must declare fact_column and dim_column",
+            ));
+        }
+        let mut seen_h = std::collections::HashSet::new();
+        for h in &d.hierarchies {
+            if !seen_h.insert(h.name.as_str()) {
+                errors.push(ValidationError::new(
+                    "unique-hierarchy-names",
+                    format!("{dw} > hierarchy '{}'", h.name),
+                    "hierarchy names must be unique within a dimension",
+                ));
+            }
+            let mut seen_l = std::collections::HashSet::new();
+            for l in &h.levels {
+                if !seen_l.insert(l.name.as_str()) {
+                    errors.push(ValidationError::new(
+                        "unique-level-names",
+                        format!("{dw} > hierarchy '{}' > level '{}'", h.name, l.name),
+                        "level names must be unique within a hierarchy",
+                    ));
+                }
+                if l.column.trim().is_empty() {
+                    errors.push(ValidationError::new(
+                        "required-level-column",
+                        format!("{dw} > hierarchy '{}' > level '{}'", h.name, l.name),
+                        "levels must declare a column",
+                    ));
+                }
+            }
+        }
+    }
+
+    for r in &cube.roles {
+        if let Some(rs) = &r.row_security {
+            if !cube.dimensions.iter().any(|d| d.name == rs.dimension) {
+                errors.push(ValidationError::new(
+                    "role-dimension-exists",
+                    at(&format!("role '{}'", r.name)),
+                    format!("row_security.dimension '{}' names no dimension of this cube", rs.dimension),
+                ));
+            }
+            if rs.predicate.trim().is_empty() {
+                errors.push(ValidationError::new(
+                    "role-predicate-required",
+                    at(&format!("role '{}'", r.name)),
+                    "row_security rules must carry a predicate (fail-safe: never silent unfiltered)",
+                ));
+            }
+        }
+    }
+
+    errors
 }
 
 #[cfg(test)]

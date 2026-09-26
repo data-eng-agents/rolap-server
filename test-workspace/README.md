@@ -1,0 +1,199 @@
+# test-workspace — ROLAP dev cluster + compatibility harness (Step 0)
+
+This is the **live Step-0 implementation** for the ROLAP project: a Docker
+test cluster (eMondrian oracle + FoodMart MySQL + ClickHouse + DuckDB
+loader), a Rust compatibility harness with golden files, an MDX seed
+corpus, and an Excel workbook that queries ClickHouse directly.
+
+It is intentionally a **standalone companion crate** (`rolap-test-suite`),
+not the `crates/rolap-test-harness` workspace member: the scaffold crate is
+still an empty stub (its `capture_*`/`compat_*` tests get built in
+Phases 2–3 against `rolap-server`). When that happens, consolidate — either
+promote this workspace in, or keep it as the environment while the member
+crate holds only server-diff tests. See root `PLAN.md`.
+
+Spec background: [`test-suit.md`](test-suit.md) (original build spec).
+
+## Layout
+
+```
+test-workspace/
+├── docker-compose.test.yml   # emondrian + foodmart-db + clickhouse + duckdb-loader
+├── .env                      # ports, users, driver path (see below)
+├── docker/
+│   ├── emondrian/            # Tomcat 9 + eMondrian WAR + MySQL driver + entrypoint
+│   ├── clickhouse/config.d/  # listen.xml
+│   └── duckdb/               # sample.duckdb builder image
+├── emondrian-config/         # datasources.xml, mondrian.properties, FoodMart.xml (Sales+Inventory)
+├── sample-data/
+│   ├── foodmart/mysql/       # 01-schema.sql, 02-data.sql (12 sales rows)
+│   ├── foodmart/clickhouse/  # 01-schema, 02-data, 03-olap-definition, 04-rolap-user
+│   └── duckdb/               # duckdb_sample.sql (+ generated sample.duckdb, gitignored)
+├── tests/                    # xmla_compat, sql_generation_{clickhouse,duckdb}, e2e_pivottable
+│   ├── common/mod.rs         # TestEnvironment (compose-based) + SOAP builders
+│   ├── snapshots/            # eMondrian golden files (insta, committed)
+│   └── mdx/                  # 16-file MDX seed corpus (hand-authored, `# seed`)
+├── excel/ROLAP_ClickHouse_Test.xlsx  # prefilled workbook (see § Excel)
+├── scripts/                  # refresh-excel.ps1, build-excel-data.py
+├── drivers/dbc/              # dbc CLI (Windows; gitignored) — installs the ADBC driver
+└── .github/workflows/test.yml  # CI (INACTIVE here — see § CI)
+```
+
+## Prerequisites
+
+- Docker Desktop + Compose v5, Rust stable (`%USERPROFILE%\.cargo\bin`,
+  not on `PATH` — prefix: `$env:Path="$env:USERPROFILE\.cargo\bin;$env:Path"`).
+- Python 3 + `openpyxl` (only for regenerating the Excel workbook).
+- Excel (Office 16) for the workbook; any browser/`curl.exe` for the rest.
+- DuckDB ADBC driver for the harness: `drivers/dbc/dbc.exe install duckdb`,
+  then set `ROLAP_DUCKDB_DRIVER` to the installed `duckdb.dll`.
+
+## 1. Bring up the test cluster
+
+```powershell
+cd test-workspace
+docker compose -f docker-compose.test.yml build
+docker compose -f docker-compose.test.yml run --rm duckdb-loader   # builds sample-data/duckdb/sample.duckdb
+docker compose -f docker-compose.test.yml up -d emondrian foodmart-db clickhouse
+docker compose -f docker-compose.test.yml ps   # all three healthy
+```
+
+Verify (spec §11 steps 4–5):
+
+```powershell
+curl.exe -sf http://localhost:8123/ping                                  # ClickHouse OK
+docker compose -f docker-compose.test.yml run --rm --entrypoint duckdb duckdb-loader /data/sample.duckdb -c "SELECT count(*) FROM db.sales;"   # 3000
+docker compose -f docker-compose.test.yml exec -T foodmart-db mysql -u mondrian -pmondrian foodmart -e "SELECT COUNT(*) FROM sales_fact_1997;"  # 12
+docker compose -f docker-compose.test.yml exec -T clickhouse clickhouse-client --query "SELECT count(*) FROM foodmart.sales_fact_1997"          # 12
+```
+
+XMLA oracle check (Discover → lists `Sales`, `Inventory`):
+
+```powershell
+curl.exe -s -X POST http://localhost:8080/emondrian/xmla -H "Content-Type: text/xml" `
+  -H "SOAPAction: urn:schemas-microsoft-com:xml-analysis:Discover" --data-binary "@scripts/discover-example.xml"
+```
+
+Ports: `8080` eMondrian `/emondrian/xmla` · `3306` MySQL `foodmart`
+(mondrian/mondrian) · `8123`/`9000` ClickHouse (user `rolap`/`rolap`, see
+below) · DuckDB has no server (file opened via ADBC).
+
+Teardown: `docker compose -f docker-compose.test.yml down -v`
+(`-v` also drops the `rolap` user; it is recreated by `04-rolap-user.sql`
+on next start).
+
+## 2. Run the harness
+
+```powershell
+cd test-workspace
+$env:ROLAP_DUCKDB_DRIVER = "$env:APPDATA\ADBC\Drivers\duckdb_windows_amd64_v1.5.5\duckdb.dll"
+$env:CLICKHOUSE_USER = "rolap"; $env:CLICKHOUSE_PASSWORD = "rolap"
+cargo test                        # full suite: 9 xmla + 4 clickhouse + 6 duckdb + e2e
+```
+
+Snapshots: first run writes `tests/snapshots/*.snap`; review with
+`cargo insta review` (or `INSTA_UPDATE=always cargo test` to accept
+locally — never in CI). All 20 tests pass green here (2026-09-26).
+
+## 3. Excel
+
+### Prefilled workbook (start here)
+
+`excel/ROLAP_ClickHouse_Test.xlsx` is checked in, built from live
+ClickHouse data:
+
+- `README` — contents + refresh instructions.
+- `Sales` — flat sales facts as Excel Table `SalesRaw` (12 rows).
+- `Cubes` — `olap_definition` cube metadata as Table `CubesRaw`.
+- `Pivot_Revenue` — native PivotTable (Year/Quarter × Country,
+  Sum of Sales / Units; grand total 1658.69 = ClickHouse aggregate).
+- Stored Power Queries `SalesQuery`, `CubesQuery` (refreshable; see below).
+
+Open it, **Data → Refresh All** (stack must be up). Regenerate any time:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/refresh-excel.ps1
+```
+
+The script prints `Pivot totals match ClickHouse. PASS` when the pivot
+agrees with the warehouse.
+
+### Connect Excel to ClickHouse yourself
+
+No ODBC driver needed — Power Query's Web connector talks to ClickHouse
+HTTP directly. In Excel: **Data → Get Data → From Other Sources → Blank
+Query**, open Advanced Editor, paste (adjust SQL):
+
+```m
+let
+    sql = "SELECT t.the_year AS Year, sum(f.store_sales) AS Sales "
+        & "FROM foodmart.sales_fact_1997 f "
+        & "JOIN foodmart.time_by_day t ON f.time_id = t.time_id "
+        & "GROUP BY t.the_year",
+    Source = Csv.Document(
+        Web.Contents("http://localhost:8123/", [
+            Query = [user="rolap", password="rolap",
+                     query=sql, default_format="CSVWithNames"]
+        ]),
+        [Delimiter=",", Encoding=65001, QuoteStyle=QuoteStyle.Csv]
+    ),
+    Headers = Table.PromoteHeaders(Source, [PromoteAllScalars=true])
+in
+    Headers
+```
+
+Then **Close & Load To → Table**, and build a PivotTable over it
+(**Insert → PivotTable → From Table/Range**). Credentials are ClickHouse
+`user`/`password` query params (`rolap`/`rolap` in this cluster).
+
+### Connect Excel to DuckDB
+
+DuckDB has no server process, so there is no URL to point Excel at.
+Options:
+
+1. **DuckDB ODBC driver** (needs local admin to install): install from
+   https://github.com/duckdb/duckdb-odbc/releases, add a DSN to
+   `test-workspace/sample-data/duckdb/sample.duckdb`, then Power Query
+   **From ODBC**. Refreshable like any database source.
+2. **CSV bridge** (no install): dump any query via the loader image, e.g.
+   `docker compose run --rm --entrypoint duckdb duckdb-loader
+   /data/sample.duckdb -csv -c "SELECT …" > out.csv`, then **Data → From
+   Text/CSV** in Excel.
+3. The checked-in workbook covers ClickHouse only; a DuckDB-fed sheet is
+   deferred to Phase 3 (same MDX corpus, second backend).
+
+## Environment notes (learned the hard way)
+
+- **ClickHouse `rolap` user.** Recent images restrict passwordless
+  `default` to `localhost`, which excludes Docker-NATed host connections.
+  `sample-data/foodmart/clickhouse/04-rolap-user.sql` creates
+  `rolap`/`rolap` (`HOST ANY`) on first start; the harness and Excel use
+  it (`.env`: `CLICKHOUSE_USER/PASSWORD`).
+- **eMondrian image**: Tomcat **9** (the WAR is `javax.servlet` — Tomcat 10
+  gives `ClassCastException`); entrypoint explodes the WAR and overlays
+  config (file bind-mounts into the webapp dir stop Tomcat unpacking it);
+  MySQL Connector/J is added (WAR ships pg/clickhouse/hsqldb only);
+  `datasources.xml` must be eMondrian-native (`<DataSourceInfo>` +
+  `<Catalogs>`, not the `<Info>`-wrapped MS form); healthcheck is a SOAP
+  POST (GET `/xmla` is 404).
+- **Rust HTTP**: this host's system proxy intercepts even localhost for
+  some clients — harness uses `reqwest::Client::builder().no_proxy()`.
+- **DuckDB ADBC**: `dbc install duckdb` drops an engine `duckdb.dll`
+  whose entrypoint is **`duckdb_adbc_init`** (not `AdbcDriverInit`) — the
+  harness tries custom then default (override via
+  `ROLAP_DUCKDB_ENTRYPOINT`); DuckDB access is mutex-serialized (parallel
+  driver loads crash).
+- **docker.io pulls 403** from here — images use the
+  `docker.arvancloud.ir` mirror (see compose + Dockerfiles).
+- **Excel COM**: never write cells via COM (PSObject-wrapped values fail
+  on `Value2`; re-fetched sheet refs needed after `Worksheets.Add()`).
+  Data via openpyxl, pivot/queries via COM.
+
+## CI
+
+`.github/workflows/test.yml` is complete but **inactive inside
+test-workspace** (GitHub only runs workflows from the repo-root
+`.github/`). To enable: copy it to `<repo>/.github/workflows/test.yml`
+and run all steps with `working-directory: test-workspace`. It pins the
+driver lookup (`ROLAP_DUCKDB_DRIVER`), the `rolap` ClickHouse creds, the
+SOAP healthcheck, and the `--entrypoint` DuckDB verify.

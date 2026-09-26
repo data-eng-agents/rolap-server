@@ -1,9 +1,13 @@
--- DuckDB Sample Data for XLTable-compatible OLAP Cube
--- Reference: https://xltable-olap.readthedocs.io/en/latest/duckdb_sample.html
+-- DuckDB sample data for the CI-only DuckDB test target.
+-- See docs/TESTING.md and docs/ARCHITECTURE.md §3.6 — this is a synthetic
+-- fixture used for backend/compiler smoke tests, independent of the
+-- FoodMart data ClickHouse uses. Do not expect cross-backend numeric
+-- parity against ClickHouse tests from this fixture (see
+-- crates/rolap-test-harness/tests/duckdb_smoke.rs).
 
 CREATE SCHEMA IF NOT EXISTS db;
 
--- ── db.times: Calendar dimension (2023-01-01 to 2025-12-31) ──
+-- ── db.times: calendar dimension (2023-01-01 to 2025-12-31) ──
 CREATE TABLE db.times AS
 SELECT
     d::DATE                            AS day_date,
@@ -36,13 +40,13 @@ INSERT INTO db.stores VALUES
 (5,'Store Epsilon',3),(6,'Store Zeta',3),
 (7,'Store Eta',4),(8,'Store Theta',4);
 
--- ── db.models: Product dimension ─────────────────────────────
+-- ── db.models: product dimension ─────────────────────────────
 CREATE TABLE db.models (id INTEGER PRIMARY KEY, name VARCHAR);
 INSERT INTO db.models VALUES
 (1,'Alpha'),(2,'Beta'),(3,'Gamma'),(4,'Delta'),
 (5,'Epsilon'),(6,'Zeta'),(7,'Eta'),(8,'Theta');
 
--- ── db.sales: Fact table (3,000 rows) ────────────────────────
+-- ── db.sales: fact table (3,000 rows) ────────────────────────
 CREATE TABLE db.sales (
     sale_id   INTEGER,
     store_id  INTEGER,
@@ -62,7 +66,7 @@ SELECT
     round((random() * 500 + 50)::DECIMAL(12,2), 2)                  AS amount
 FROM generate_series(1, 3000);
 
--- ── db.stock: Inventory snapshot (500 rows) ──────────────────
+-- ── db.stock: inventory snapshot (500 rows) ──────────────────
 CREATE TABLE db.stock (
     store_id  INTEGER,
     model_id  INTEGER,
@@ -76,55 +80,15 @@ SELECT
     (floor(random() * 100) + 10)::INTEGER AS quantity
 FROM generate_series(1, 500);
 
--- ── db.olap_definition: OLAP cube metadata ───────────────────
+-- ── db.olap_definition: cube metadata, for smoke-testing schema
+--    discovery against a non-ClickHouse backend ─────────────────
 CREATE TABLE db.olap_definition (
     cube_name  VARCHAR,
-    cube_label VARCHAR,
-    definition VARCHAR
+    cube_label VARCHAR
 );
+INSERT INTO db.olap_definition VALUES ('myOLAPcube', 'myOLAPcube');
 
-INSERT INTO db.olap_definition (cube_name, cube_label, definition) VALUES
-('myOLAPcube', 'myOLAPcube', '
--- @measure: Sales Quantity = sum(s.quantity)
--- @measure: Sales Amount = sum(s.amount)
--- @measure: Stock Quantity = sum(st.quantity)
--- @measure: Average Price = sum(s.amount) / sum(s.quantity)
-
--- @dimension: Store
---   @level: Store = st.store_name
--- @dimension: Region
---   @level: Region = r.name
--- @dimension: Manager
---   @level: Manager = m.name
--- @dimension: Model
---   @level: Model = mo.name
--- @dimension: Date
---   @level: Year = t.year
---   @level: Quarter = t.quarter
---   @level: Month = t.month
---   @level: Day = t.day_str
-
-SELECT
-    s.sale_id,
-    s.store_id,
-    s.model_id,
-    s.day_str,
-    s.quantity,
-    s.amount,
-    st.store_name,
-    r.name AS region_name,
-    mo.name AS model_name,
-    t.year,
-    t.quarter,
-    t.month
-FROM db.sales s
-JOIN db.stores st ON s.store_id = st.store_id
-JOIN db.regions r ON st.region_id = r.id
-JOIN db.models mo ON s.model_id = mo.id
-JOIN db.times t ON s.day_str = t.day_str
-');
-
--- ── Verify load ──────────────────────────────────────────────
+-- ── verify load ──────────────────────────────────────────────
 SELECT 'times'  AS table_name, count(*) FROM db.times
 UNION ALL SELECT 'regions', count(*) FROM db.regions
 UNION ALL SELECT 'managers', count(*) FROM db.managers

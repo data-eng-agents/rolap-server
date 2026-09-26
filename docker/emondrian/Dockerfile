@@ -1,18 +1,19 @@
-FROM docker.arvancloud.ir/library/tomcat:9-jdk17
+# Reference eMondrian instance used purely for compatibility diffing during
+# development and in the compatibility test suite (docs/TESTING.md). This
+# is NOT part of the rolap product — it exists to capture "what a correct
+# XMLA response looks like" for a given MDX query against FoodMart.
+FROM tomcat:9-jdk17-temurin
 
+# Remove default webapps to reduce surface area.
 RUN rm -rf /usr/local/tomcat/webapps/*
 
-ADD https://github.com/SergeiSemenkov/eMondrian/releases/latest/download/emondrian.war \
-    /usr/local/tomcat/webapps/emondrian.war
-
-# MySQL Connector/J (the WAR ships postgres/clickhouse/hsqldb drivers only)
-ADD https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/8.0.33/mysql-connector-j-8.0.33.jar \
-    /opt/jdbc/mysql-connector-j.jar
-
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-COPY xmla-healthcheck.sh xmla-discover-cubes.xml /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/xmla-healthcheck.sh
+# TODO(Phase 0): download and deploy the eMondrian WAR, plus the MySQL JDBC
+# driver, and drop in an emondrian.properties pointing at the
+# mysql-foodmart service defined in docker-compose.test.yml.
+#
+# ADD https://github.com/SergeiSemenkov/emondrian/releases/latest/download/emondrian.war \
+#     /usr/local/tomcat/webapps/emondrian.war
+# COPY mysql-connector-j-8.x.x.jar /usr/local/tomcat/webapps/emondrian/WEB-INF/lib/
+# COPY emondrian.properties /usr/local/tomcat/webapps/emondrian/WEB-INF/
 
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["catalina.sh", "run"]

@@ -1,0 +1,42 @@
+[package]
+name = "rolap-test-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "eMondrian/ClickHouse/DuckDB compatibility test harness. Not published, not part of the rolap binary — see docs/TESTING.md."
+publish = false
+
+[dependencies]
+# Left empty deliberately: this crate has no library surface of its own.
+# It's an anchor for integration tests under tests/, which depend on the
+# real rolap crates (rolap-xmla, rolap-sql, ...) directly so tests exercise
+# actual compiled output, not hand-authored substitutes.
+
+[dev-dependencies]
+tokio = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+futures-util = "0.3"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+quick-xml = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+arrow = { workspace = true }
+insta = { version = "1", features = ["yaml", "redactions"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clickhouse-arrow = "0.2"
+# NOTE: 0.21.0 has an upstream Windows packaging bug (windows-sys /
+# windows-registry optional yet used unconditionally); 0.22.0 fixes it.
+# `adbc_driver_manager` was also missing entirely (ManagedDriver had no source).
+adbc_core = "0.22"
+adbc_driver_manager = "0.22"
+pretty_assertions = "1"
+
+# Same rolap crates the server uses, at the same pinned versions — this is
+# the whole point of making this a workspace member instead of a separately
+# versioned companion repo: no drift between what the harness links against
+# and what the server ships.
+rolap-ir = { path = "../rolap-ir" }
+rolap-sql = { path = "../rolap-sql" }
+rolap-connector = { path = "../rolap-connector" }

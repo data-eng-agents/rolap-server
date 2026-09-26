@@ -1,11 +1,166 @@
-# AGENTS.md — ROLAP
+# AGENTS.md
 
-## Environment
+Instructions for any AI coding agent (or human) working in this repo.
+Read this before making changes. It doesn't repeat what's already written
+elsewhere — it tells you *where* that is and what order to read it in, plus
+a handful of hard rules that are easy to violate by accident.
 
-- Rust toolchain is installed at `%USERPROFILE%\.cargo\bin` (e.g. `C:\Users\Darya-PC\.cargo\bin`).
-- This path is NOT on `PATH` by default in the agent shell. Prefix every Rust command, e.g.:
+## 0. Local environment (this machine — verified)
+
+Local development here is **Windows-native** (PowerShell 5.1 shell for the
+agent). Verified working 2026-09-26; prefer this over the WSL section
+below (no `rolap` WSL distro exists on this machine yet).
+
+- **Rust** lives at `%USERPROFILE%\.cargo\bin` (e.g.
+  `C:\Users\Darya-PC\.cargo\bin`) and is **not** on `PATH` in the agent
+  shell. Prefix every Rust command:
   ```powershell
-  $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo --version
+  $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test
   ```
-  or invoke directly via `& "$env:USERPROFILE\.cargo\bin\cargo.exe" ...`.
-- Docker Desktop + Docker Compose v5 and Git are available.
+- **Docker Desktop + Compose v5** work directly from PowerShell:
+  `docker compose -f test-workspace/docker-compose.test.yml ps`.
+- **System proxy**: this host runs a local proxy that intercepts even
+  `localhost` literals for some HTTP clients. Rust code that talks to the
+  dev cluster **must** use `reqwest::Client::builder().no_proxy()`
+  (see `test-workspace/tests/common/mod.rs`). `curl.exe`/Python go direct.
+- **Test cluster** lives in `test-workspace/` (compose stack + harness +
+  Excel workbook). Bring-up and Excel guide:
+  [`test-workspace/README.md`](test-workspace/README.md).
+- **Excel** (Office 16) is installed. Regenerate the test workbook with
+  `powershell -ExecutionPolicy Bypass -File test-workspace/scripts/refresh-excel.ps1`
+  (data via `scripts/build-excel-data.py`/openpyxl; pivot/queries via COM —
+  never write cells through COM, see `test-workspace/README.md`).
+- **DuckDB ADBC driver** (for the harness): `test-workspace/drivers/dbc/dbc.exe
+  install duckdb`, then set `ROLAP_DUCKDB_DRIVER` to the installed
+  `duckdb.dll` (entrypoint `duckdb_adbc_init`, *not* `AdbcDriverInit`).
+- Kill stray `EXCEL.EXE` processes before moving/deleting `.xlsx` files
+  (COM sessions leak them and lock the workbook).
+
+## Read this first, in order
+
+1. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the system design and,
+   importantly, why it's shaped this way (see `docs/adr/` for the specific
+   decisions and their trade-offs).
+2. [`docs/SPEC.md`](docs/SPEC.md) — what v1 does and, just as importantly,
+   what it explicitly does not (`§6 Non-goals`).
+3. [`docs/ROADMAP.md`](docs/ROADMAP.md) — which phase the project is in.
+4. [`PLAN.md`](PLAN.md) / [`SPEC.md`](SPEC.md) — the current phase plan and
+   its acceptance spec (Phase 1: semantic foundation).
+5. [`docs/adr/`](docs/adr/) — every non-obvious technical decision and why
+   it was made. If you're about to make a decision an ADR would cover
+   (§"Architecture Decision Records" below), check here first — it may
+   already have been considered and rejected for a reason that isn't
+   obvious from the code.
+
+Then, task-specific:
+
+- Touching MDX/XMLA/the compatibility suite → `test-workspace/` (the live
+  Step-0 implementation: compose stack, harness, MDX corpus, Excel
+  workbook — see `test-workspace/README.md`), plus
+  [`docs/TESTING.md`](docs/TESTING.md) and
+  [`crates/rolap-test-harness/PLAN.md`](crates/rolap-test-harness/PLAN.md) /
+  [`SPEC.md`](crates/rolap-test-harness/SPEC.md) /
+  [`How-To-Test.md`](crates/rolap-test-harness/How-To-Test.md).
+- Touching logging/tracing/the control-plane store →
+  [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md).
+- Touching the CLI → [`docs/CLI.md`](docs/CLI.md).
+- Touching licensing/entitlement code → [`docs/LICENSING.md`](docs/LICENSING.md).
+- Anything else → [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Hard rules (violating these is a correctness or trust problem, not a style one)
+
+- **Security predicate injection happens in `rolap-ir`, before lowering to
+  Relational IR — never at the SQL-generation layer.** See ADR-0001. A
+  calculated member must not be able to reconstruct row-security-restricted
+  values by computing around a predicate that was only applied to the base
+  query.
+- **ClickHouse and Doris (and DuckDB, where it's used) are not
+  interchangeable.** Check `rolap-connector::Capabilities` for the backend
+  in question before assuming a function/rewrite is available. See
+  `docs/ARCHITECTURE.md §3.6`.
+- **DuckDB is a CI/test-only backend, not a product target** (ADR-0002).
+  Don't add it to user-facing deployment docs or the CLI's supported
+  `datasource` types without a new ADR superseding 0002.
+- **No new storage technology without an ADR.** The project already has an
+  answer for "where does this data go" — Postgres/Turso for control-plane
+  metadata (ADR-0003), ClickHouse for high-volume structured logs
+  (`docs/OBSERVABILITY.md §2`). Reaching for a new database because it's
+  convenient for one feature is exactly the kind of decision that belongs
+  in an ADR, reviewed, not made silently in a PR.
+- **The core query engine (XMLA, MDX, ClickHouse/Doris connectors,
+  single-node deployment) never gains a license check.** Paid-tier gating
+  happens at the entry point of the specific enterprise feature, never
+  inside the query path. See `docs/LICENSING.md`.
+- **MDX grammar scope is corpus-driven, not spec-driven.** If you're adding
+  grammar support, point to the corpus case
+  (`crates/rolap-test-harness/mdx/`) that needs it. "The spec allows it" is
+  not sufficient justification on its own — see `docs/TESTING.md §2`.
+- **Don't `curl | sh` an installer in CI**, or add any dependency-fetch step
+  without a pinned version/checksum. See `docs/TESTING.md §5`.
+
+## Architecture Decision Records
+
+`docs/adr/` — one file per decision, see `docs/adr/README.md` for the full
+process. The short version: if you're making a choice a future contributor
+would reasonably ask "why did we do it this way?" about — a new core
+dependency, a storage engine, a crate-boundary change, a reversal of a
+prior ADR — write one. Copy `docs/adr/template.md`. Do this **as part of
+the same change**, not as a follow-up; a decision without its ADR in the
+same PR is easy to forget and harder to reconstruct later.
+
+Don't write an ADR for routine implementation details already covered by
+`docs/ARCHITECTURE.md` or ordinary doc comments — an ADR records a decision
+with real alternatives, not every design choice.
+
+## Test-first: write or extend the test before the implementation
+
+This project's compatibility strategy is inherently test-first — see
+`docs/TESTING.md`: the compatibility corpus and golden files *define* what
+correct behavior is, and code is written to satisfy them, not the other
+way around. Carry that same discipline into ordinary feature and bug-fix
+work:
+
+1. **New MDX grammar or XMLA behavior:** add the corpus case
+   (`crates/rolap-test-harness/mdx/`) and a `capture_*`/`compat_*` test
+   case *before* writing the parser/resolver/compiler code that makes it
+   pass. If the corpus case doesn't exist, that's the first commit.
+2. **New crate-level functionality (OLAP IR node type, SQL compiler rule, a
+   connector capability, a CLI command):** write the unit test — even a
+   failing one — before or alongside the implementation, not after. A PR
+   that adds real logic with no accompanying test in the same change
+   should be treated as incomplete, not "tests to follow."
+3. **Bug fixes:** the test that reproduces the bug goes in first, and
+   should fail against the pre-fix code. This is what actually proves the
+   fix fixed something, versus proving the code compiles.
+4. **Security-sensitive code (anything in `rolap-ir`'s predicate injection,
+   `rolap-license`, `rolap-audit`):** no exceptions to the above — these
+   are exactly the places where "I'll add tests after" tends to mean
+   "never," and where that matters most.
+
+This isn't asking for 100% coverage on every line — it's asking that the
+test exists and is examined *before* the implementation is declared done,
+so the test is actually driving the design rather than being written to
+match whatever the implementation happened to do.
+
+## Local environment: WSL (not set up on this machine)
+
+The project docs assume a dedicated WSL distribution named `rolap` with
+commands prefixed `wsl -d rolap --` (see `crates/rolap-test-harness`
+docs for examples). **That distro does not exist here yet** — until
+someone creates it, use the Windows-native environment (§0 above), which
+is verified working. If you do create the `rolap` distro, update this
+section and `PLAN.md` to say so.
+
+## Quick command reference (prefix with `$env:Path` cargo setup, §0)
+
+| Task | Command |
+|---|---|
+| Build everything | `cargo build` |
+| Unit tests | `cargo test --workspace` |
+| Lint | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings` |
+| Bring up dev backend (ClickHouse) | `docker compose -f docker/docker-compose.dev.yml up -d` |
+| Bring up compatibility environment | `docker compose -f test-workspace/docker-compose.test.yml up -d emondrian foodmart-db clickhouse` |
+| Run the compatibility/harness suite | `cargo test --manifest-path test-workspace/Cargo.toml` |
+| Review golden-file changes | `cargo insta review` (run with CWD=`test-workspace`) |
+| Run the server locally | `cargo run -p rolap-server` |
+| Run the CLI | `cargo run -p rolap-cli -- <subcommand>` |

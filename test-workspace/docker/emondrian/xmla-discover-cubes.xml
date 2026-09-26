@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <Discover xmlns="urn:schemas-microsoft-com:xml-analysis">
+      <RequestType>MDSCHEMA_CUBES</RequestType>
+      <Restrictions></Restrictions>
+      <Properties>
+        <PropertyList><Format>Tabular</Format></PropertyList>
+      </Properties>
+    </Discover>
+  </soap:Body>
+</soap:Envelope>

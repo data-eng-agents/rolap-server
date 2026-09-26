@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Schema name="FoodMart">
+  <Cube name="Sales" visible="true" cache="true" enabled="true">
+    <Table name="sales_fact_1997" />
+    <Dimension name="Time" foreignKey="time_id">
+      <Hierarchy hasAll="true" primaryKey="time_id">
+        <Table name="time_by_day" />
+        <Level name="Year" column="the_year" type="Numeric" uniqueMembers="true" />
+        <Level name="Quarter" column="quarter" type="String" uniqueMembers="false" />
+        <Level name="Month" column="month_of_year" type="Numeric" uniqueMembers="false" />
+      </Hierarchy>
+    </Dimension>
+    <Dimension name="Product" foreignKey="product_id">
+      <Hierarchy hasAll="true" primaryKey="product_id">
+        <Table name="product" />
+        <Level name="Product Family" column="product_family" type="String" uniqueMembers="true" />
+        <Level name="Product Department" column="product_department" type="String" uniqueMembers="false" />
+        <Level name="Product Category" column="product_category" type="String" uniqueMembers="false" />
+        <Level name="Product Subcategory" column="product_subcategory" type="String" uniqueMembers="false" />
+        <Level name="Brand Name" column="brand_name" type="String" uniqueMembers="false" />
+        <Level name="Product Name" column="product_name" type="String" uniqueMembers="true" />
+      </Hierarchy>
+    </Dimension>
+    <Dimension name="Store" foreignKey="store_id">
+      <Hierarchy hasAll="true" primaryKey="store_id">
+        <Table name="store" />
+        <Level name="Store Country" column="store_country" type="String" uniqueMembers="true" />
+        <Level name="Store State" column="store_state" type="String" uniqueMembers="true" />
+        <Level name="Store City" column="store_city" type="String" uniqueMembers="false" />
+        <Level name="Store Name" column="store_name" type="String" uniqueMembers="true" />
+      </Hierarchy>
+    </Dimension>
+    <Dimension name="Customer" foreignKey="customer_id">
+      <Hierarchy hasAll="true" primaryKey="customer_id">
+        <Table name="customer" />
+        <Level name="Country" column="country" type="String" uniqueMembers="true" />
+        <Level name="State Province" column="state_province" type="String" uniqueMembers="true" />
+        <Level name="City" column="city" type="String" uniqueMembers="false" />
+        <Level name="Name" column="fullname" type="String" uniqueMembers="true" />
+      </Hierarchy>
+    </Dimension>
+    <Dimension name="Promotion" foreignKey="promotion_id">
+      <Hierarchy hasAll="true" primaryKey="promotion_id">
+        <Table name="promotion" />
+        <Level name="Promotion Name" column="promotion_name" type="String" uniqueMembers="true" />
+        <Level name="Media Type" column="media_type" type="String" uniqueMembers="false" />
+      </Hierarchy>
+    </Dimension>
+    <Measure name="Unit Sales" column="unit_sales" aggregator="sum" formatString="#,###" />
+    <Measure name="Store Sales" column="store_sales" aggregator="sum" formatString="#,###.00" />
+    <Measure name="Store Cost" column="store_cost" aggregator="sum" formatString="#,###.00" />
+    <Measure name="Customer Count" column="customer_id" aggregator="distinct-count" formatString="#,###" />
+  </Cube>
+  <Cube name="Inventory" visible="true" cache="true" enabled="true">
+    <Table name="inventory_fact_1997" />
+    <Dimension name="Time" foreignKey="time_id">
+      <Hierarchy hasAll="true" primaryKey="time_id">
+        <Table name="time_by_day" />
+        <Level name="Year" column="the_year" type="Numeric" uniqueMembers="true" />
+        <Level name="Quarter" column="quarter" type="String" uniqueMembers="false" />
+        <Level name="Month" column="month_of_year" type="Numeric" uniqueMembers="false" />
+      </Hierarchy>
+    </Dimension>
+    <Dimension name="Product" foreignKey="product_id">
+      <Hierarchy hasAll="true" primaryKey="product_id">
+        <Table name="product" />
+        <Level name="Product Family" column="product_family" type="String" uniqueMembers="true" />
+        <Level name="Product Name" column="product_name" type="String" uniqueMembers="true" />
+      </Hierarchy>
+    </Dimension>
+    <Dimension name="Store" foreignKey="store_id">
+      <Hierarchy hasAll="true" primaryKey="store_id">
+        <Table name="store" />
+        <Level name="Store Country" column="store_country" type="String" uniqueMembers="true" />
+        <Level name="Store Name" column="store_name" type="String" uniqueMembers="true" />
+      </Hierarchy>
+    </Dimension>
+    <Measure name="Units Ordered" column="units_ordered" aggregator="sum" formatString="#,###" />
+    <Measure name="Units Shipped" column="units_shipped" aggregator="sum" formatString="#,###" />
+  </Cube>
+</Schema>

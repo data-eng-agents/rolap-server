@@ -1,0 +1,48 @@
+[package]
+name = "rolap-test-suite"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Core
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+thiserror = "2"
+futures-util = "0.3"
+
+# HTTP / XML
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+quick-xml = { version = "0.37", features = ["serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Arrow (v57 to match clickhouse-arrow 0.2's arrow; v54 causes duplicate-type errors)
+arrow = { version = "57", features = ["prettyprint"] }
+arrow-array = "57"
+arrow-schema = "57"
+
+# ClickHouse
+clickhouse-arrow = "0.2"
+
+# ADBC (for DuckDB and generic drivers)
+# NOTE: spec pins 0.21, but 0.21.0 has an upstream packaging bug on Windows
+# (windows-sys/windows-registry optional yet used unconditionally). 0.22.0
+# fixes it; API used here is unchanged.
+adbc_core = "0.22"
+adbc_driver_manager = "0.22"
+
+# NOTE: testcontainers dropped (2026-09-26). The pinned combo in the spec
+# (testcontainers 0.24 + modules 0.11, which needs 0.23) does not compile,
+# the module image can't be pulled here (docker.io 403), and the module only
+# exposes :8123 while the harness needs native :9000. Tests target the shared
+# docker-compose stack instead — same assertions, hermetic enough for dev.
+# Snapshot testing
+insta = { version = "1", features = ["yaml", "redactions"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+rstest = "0.23"
+pretty_assertions = "1"

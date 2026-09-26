@@ -184,6 +184,15 @@ impl SemanticModel {
     }
 
     /// Parse + validate schema text (used by `load_file` and tests).
+    ///
+    /// ```
+    /// # use rolap_semantic::SemanticModel;
+    /// let text = include_str!("../../../schemas/examples/sales_cube.yaml");
+    /// let model = SemanticModel::load_str(text, "sales_cube.yaml").unwrap();
+    /// let cube = model.cube("Sales").unwrap();
+    /// assert_eq!(cube.measures().len(), 3);
+    /// assert_eq!(cube.dimensions().len(), 2);
+    /// ```
     pub fn load_str(text: &str, origin: &str) -> Result<Self, Error> {
         let file: SchemaFile = serde_yaml::from_str(text).map_err(|e| Error::Yaml {
             path: origin.to_string(),
@@ -195,6 +204,74 @@ impl SemanticModel {
         } else {
             Err(Error::Validation(errors))
         }
+    }
+
+    /// All cubes in the model.
+    pub fn cubes(&self) -> &[Cube] {
+        &self.cubes
+    }
+
+    /// Find a cube by name (what Phase 2's resolver calls for `FROM [Sales]`).
+    pub fn cube(&self, name: &str) -> Option<&Cube> {
+        self.cubes.iter().find(|c| c.name == name)
+    }
+}
+
+impl Cube {
+    /// All measures of this cube.
+    pub fn measures(&self) -> &[Measure] {
+        &self.measures
+    }
+
+    /// Find a measure by name (what the resolver calls for `[Measures].[X]`).
+    pub fn measure(&self, name: &str) -> Option<&Measure> {
+        self.measures.iter().find(|m| m.name == name)
+    }
+
+    /// All dimensions of this cube.
+    pub fn dimensions(&self) -> &[Dimension] {
+        &self.dimensions
+    }
+
+    /// Find a dimension by name.
+    pub fn dimension(&self, name: &str) -> Option<&Dimension> {
+        self.dimensions.iter().find(|d| d.name == name)
+    }
+
+    /// Find a hierarchy within a dimension.
+    pub fn hierarchy(&self, dimension: &str, hierarchy: &str) -> Option<&Hierarchy> {
+        self.dimension(dimension)?
+            .hierarchies
+            .iter()
+            .find(|h| h.name == hierarchy)
+    }
+
+    /// Levels of a hierarchy (what member enumeration walks in Phase 3).
+    pub fn levels(&self, dimension: &str, hierarchy: &str) -> Option<&[Level]> {
+        self.hierarchy(dimension, hierarchy).map(|h| h.levels.as_slice())
+    }
+
+    /// All roles defined on this cube.
+    pub fn roles(&self) -> &[Role] {
+        &self.roles
+    }
+
+    /// Find a role by name.
+    pub fn role(&self, name: &str) -> Option<&Role> {
+        self.roles.iter().find(|r| r.name == name)
+    }
+
+    /// Raw row-security predicate for a role, if it has one.
+    ///
+    /// Returns `None` both when the role is unknown and when it is
+    /// unrestricted — Step 1.5 splits those cases (default-deny).
+    /// The predicate is returned, never enforced, here: enforcement
+    /// happens in Phase 2 at OLAP-IR injection (ADR-0001).
+    pub fn row_predicate(&self, role: &str) -> Option<&str> {
+        self.role(role)?
+            .row_security
+            .as_ref()
+            .map(|rs| rs.predicate.as_str())
     }
 }
 
@@ -449,5 +526,33 @@ mod tests {
     fn role_without_row_security_is_unrestricted() {
         let role: Role = serde_yaml::from_str("name: Admin\n").unwrap();
         assert!(role.row_security.is_none());
+    }
+
+    fn loaded_example() -> SemanticModel {
+        let text = include_str!("../../../schemas/examples/sales_cube.yaml");
+        SemanticModel::load_str(text, "sales_cube.yaml").unwrap()
+    }
+
+    #[test]
+    fn api_finds_cube_measure_dimension_levels() {
+        let model = loaded_example();
+        let cube = model.cube("Sales").expect("Sales cube");
+        assert!(model.cube("Nope").is_none());
+        let m = cube.measure("Sales Amount").expect("measure");
+        assert_eq!(m.aggregation, Some(Aggregation::Sum));
+        assert!(cube.measure("Nope").is_none());
+        let levels = cube.levels("Time", "Calendar").expect("levels");
+        assert_eq!(levels.len(), 4);
+        assert_eq!(levels[0].name, "Year");
+        assert!(cube.levels("Time", "Nope").is_none());
+        assert!(cube.levels("Nope", "Calendar").is_none());
+    }
+
+    #[test]
+    fn api_returns_row_predicate() {
+        let model = loaded_example();
+        let cube = model.cube("Sales").unwrap();
+        assert_eq!(cube.row_predicate("RegionalManager"), Some("true"));
+        assert_eq!(cube.row_predicate("Nobody"), None);
     }
 }

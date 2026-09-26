@@ -1,0 +1,16 @@
+[package]
+name = "rolap-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The `rolap` command-line control plane: init, start, schema, cube, datasource, user, role, query, explain, license, cluster, backup, doctor. See docs/CLI.md."
+
+[[bin]]
+name = "rolap"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

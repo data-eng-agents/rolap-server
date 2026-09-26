@@ -3,52 +3,93 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use arrow::record_batch::RecordBatch;
 use reqwest::Client;
-use testcontainers::clients::Cli;
-use testcontainers::{Container, RunnableImage};
-use testcontainers_modules::clickhouse::ClickHouse;
 
+/// HTTP client for the dev cluster.
+///
+/// NOTE: `.no_proxy()` is deliberate. This Windows host has a system proxy
+/// that intercepts even localhost literals; the whole dev cluster is local,
+/// so the harness must go direct.
+fn http_client() -> Client {
+    Client::builder()
+        .no_proxy()
+        .build()
+        .expect("failed to build HTTP client")
+}
+
+/// Serializes DuckDB access: concurrent ADBC driver loads/connections
+/// from parallel tests crash the DuckDB driver on some platforms.
+static DUCKDB_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+/// Shared dev-cluster environment.
+///
+/// NOTE (2026-09-26): deviates from test-suit.md §8.2, which spins a
+/// ClickHouse per test via testcontainers. That combo does not compile
+/// (modules 0.11 needs testcontainers 0.23, spec pins 0.24), the module
+/// image is unpullable here, and it only exposes :8123 while the harness
+/// needs native :9000. Tests target the shared `docker-compose.test.yml`
+/// stack instead; all test assertions are unchanged.
 pub struct TestEnvironment {
-    #[allow(dead_code)]
-    pub clickhouse: Container<'static, ClickHouse>,
     pub clickhouse_native_port: u16,
     pub clickhouse_http_port: u16,
+    pub clickhouse_user: String,
+    pub clickhouse_password: String,
     pub emondrian_url: String,
     pub duckdb_path: PathBuf,
 }
 
 impl TestEnvironment {
-    /// Start the full environment.
-    /// Preconditions:
-    ///   - docker-compose up -d emondrian foodmart-db clickhouse
-    ///   - docker-compose run --rm duckdb-loader
+    /// Connect to the shared environment.
+    /// Preconditions (spec §11):
+    ///   - docker compose -f docker-compose.test.yml up -d emondrian foodmart-db clickhouse
+    ///   - docker compose -f docker-compose.test.yml run --rm duckdb-loader
     pub async fn start() -> Result<Self> {
-        // ── ClickHouse via testcontainers ─────────────────────
-        let docker = Cli::default();
-        let clickhouse = docker.run(
-            RunnableImage::from(ClickHouse::default())
-                .with_volume(
-                    "./sample-data/foodmart/clickhouse",
-                    "/docker-entrypoint-initdb.d",
-                ),
-        );
-        let ch_native = clickhouse.get_host_port_ipv4(9000);
-        let ch_http = clickhouse.get_host_port_ipv4(8123);
+        let env = Self {
+            clickhouse_native_port: 9000,
+            clickhouse_http_port: 8123,
+            // `default` is localhost-only on recent images; `rolap` is the
+            // network-enabled user (created in the compose ClickHouse).
+            clickhouse_user: std::env::var("CLICKHOUSE_USER")
+                .unwrap_or_else(|_| "rolap".to_string()),
+            clickhouse_password: std::env::var("CLICKHOUSE_PASSWORD")
+                .unwrap_or_else(|_| "rolap".to_string()),
+            emondrian_url: std::env::var("EMONDRIAN_URL")
+                .unwrap_or_else(|_| "http://localhost:8080/emondrian/xmla".to_string()),
+            duckdb_path: std::env::var("DUCKDB_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("./sample-data/duckdb/sample.duckdb")),
+        };
+
+        // ── ClickHouse reachability (/ping takes no auth params) ──
+        let client = http_client();
+        let ping = client
+            .get(format!(
+                "http://localhost:{}/ping",
+                env.clickhouse_http_port
+            ))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context(
+                "ClickHouse not reachable. Run: \
+                 docker compose -f docker-compose.test.yml up -d clickhouse",
+            )?;
+        if !ping.status().is_success() {
+            anyhow::bail!("ClickHouse ping failed: {}", ping.status());
+        }
 
         // ── DuckDB sample file ────────────────────────────────
-        let duckdb_path = PathBuf::from("./sample-data/duckdb/sample.duckdb");
-        if !duckdb_path.exists() {
+        if !env.duckdb_path.exists() {
             anyhow::bail!(
-                "DuckDB sample.duckdb not found at {}. Run: \
+                "DuckDB {} not found. Run: \
                  docker compose -f docker-compose.test.yml run --rm duckdb-loader",
-                duckdb_path.display()
+                env.duckdb_path.display()
             );
         }
 
         // ── eMondrian reachability ────────────────────────────
-        let emondrian_url = "http://localhost:8080/emondrian/xmla".to_string();
-        let client = Client::new();
         client
-            .get(&emondrian_url)
+            .get(&env.emondrian_url)
             .timeout(Duration::from_secs(5))
             .send()
             .await
@@ -57,20 +98,14 @@ impl TestEnvironment {
                  docker compose -f docker-compose.test.yml up -d emondrian foodmart-db",
             )?;
 
-        Ok(Self {
-            clickhouse,
-            clickhouse_native_port: ch_native,
-            clickhouse_http_port: ch_http,
-            emondrian_url,
-            duckdb_path,
-        })
+        Ok(env)
     }
 
     // ── eMondrian XMLA ────────────────────────────────────────
 
     pub async fn execute_mdx_emondrian(&self, mdx: &str, catalog: &str) -> Result<String> {
         let soap = build_xmla_execute(mdx, catalog);
-        let client = Client::new();
+        let client = http_client();
         let resp = client
             .post(&self.emondrian_url)
             .header("Content-Type", "text/xml")
@@ -96,7 +131,7 @@ impl TestEnvironment {
         restrictions: &[(&str, &str)],
     ) -> Result<String> {
         let soap = build_xmla_discover(request_type, restrictions);
-        let client = Client::new();
+        let client = http_client();
         let resp = client
             .post(&self.emondrian_url)
             .header("Content-Type", "text/xml")
@@ -110,37 +145,111 @@ impl TestEnvironment {
         Ok(resp.text().await?)
     }
 
-    // ── ClickHouse direct SQL ─────────────────────────────────
+    // ── ClickHouse direct SQL (native protocol → Arrow) ───────
 
     pub async fn execute_clickhouse_sql(&self, sql: &str) -> Result<Vec<RecordBatch>> {
-        use clickhouse_arrow::{ArrowFormat, Client as ChClient};
+        use clickhouse_arrow::prelude::*;
+        use futures_util::StreamExt;
 
-        let client = ChClient::default()
-            .with_url(format!("tcp://localhost:{}", self.clickhouse_native_port))
+        let client = Client::<ArrowFormat>::builder()
+            .with_endpoint(format!("localhost:{}", self.clickhouse_native_port))
+            .with_username(self.clickhouse_user.clone())
+            .with_password(self.clickhouse_password.clone())
             .with_database("foodmart")
-            .with_arrow_format(ArrowFormat::default());
+            .build_arrow()
+            .await
+            .context("Failed to connect to ClickHouse")?;
 
-        let batches = client.query(sql).fetch_arrow().await?;
+        let mut response = client
+            .query(sql, None)
+            .await
+            .context("ClickHouse query failed")?;
+
+        let mut batches = Vec::new();
+        while let Some(batch) = response.next().await {
+            batches.push(batch.context("Failed to decode Arrow batch")?);
+        }
         Ok(batches)
     }
 
     // ── DuckDB via ADBC ───────────────────────────────────────
 
     pub fn execute_duckdb_sql(&self, sql: &str) -> Result<Vec<RecordBatch>> {
-        use adbc_core::driver_manager::ManagedDriver;
-        use adbc_core::{Connection, Database, OptionDatabase, OptionValue, Statement};
+        let _guard = DUCKDB_LOCK.lock().unwrap();
+        use adbc_core::{Connection, Database, Driver, Statement, LOAD_FLAG_DEFAULT};
+        use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
+        use adbc_driver_manager::ManagedDriver;
 
-        let mut driver = ManagedDriver::load_from_name(
-            "duckdb",
-            None,
-            adbc_core::AdbcVersion::default(),
-            adbc_core::LOAD_FLAG_DEFAULT,
-            None,
-        )
-        .context(
-            "Failed to load DuckDB ADBC driver. Install with: \
-             `dbc install duckdb` or place duckdb_adbc.so on the driver path.",
-        )?;
+        // ROLAP_DUCKDB_DRIVER may point at the driver DLL (absolute or
+        // repo-relative path). Falls back to driver-manager lookup, which
+        // works when installed via `dbc install duckdb`.
+        let driver_spec = std::env::var("ROLAP_DUCKDB_DRIVER").unwrap_or_else(|_| "duckdb".to_string());
+        let driver_spec = if driver_spec == "duckdb" {
+            driver_spec
+        } else {
+            let p = PathBuf::from(&driver_spec);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir()
+                    .context("Failed to resolve CWD")?
+                    .join(p)
+            };
+            abs.to_string_lossy().to_string()
+        };
+
+        // DuckDB's driver uses a custom entrypoint (`duckdb_adbc_init`,
+        // per the `dbc` driver manifest) instead of `AdbcDriverInit`.
+        // Honor ROLAP_DUCKDB_ENTRYPOINT, else try custom then default.
+        let entrypoints: Vec<Option<Vec<u8>>> = match std::env::var("ROLAP_DUCKDB_ENTRYPOINT") {
+            Ok(e) => vec![Some(e.into_bytes())],
+            Err(_) => vec![Some(b"duckdb_adbc_init".to_vec()), None],
+        };
+        let mut driver = None;
+        let mut last_err = None;
+        for ep in &entrypoints {
+            match ManagedDriver::load_from_name(
+                driver_spec.as_str(),
+                ep.as_deref(),
+                AdbcVersion::default(),
+                LOAD_FLAG_DEFAULT,
+                None,
+            ) {
+                Ok(d) => {
+                    driver = Some(d);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut driver: Option<ManagedDriver> = None;
+        let mut last_err = None;
+        for ep in &entrypoints {
+            match ManagedDriver::load_from_name(
+                driver_spec.as_str(),
+                ep.as_deref(),
+                AdbcVersion::default(),
+                LOAD_FLAG_DEFAULT,
+                None,
+            ) {
+                Ok(d) => {
+                    driver = Some(d);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut driver = driver.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Failed to load DuckDB ADBC driver (tried entrypoints {:?}). Install with `dbc install duckdb` \
+                 or set ROLAP_DUCKDB_DRIVER to the driver DLL path. Last error: {:?}",
+                entrypoints
+                    .iter()
+                    .map(|e| e.as_ref().map(|b| String::from_utf8_lossy(b).to_string()))
+                    .collect::<Vec<_>>(),
+                last_err.map(|e| format!("{:?}", e))
+            )
+        })?;
 
         let db = driver
             .new_database_with_opts([(

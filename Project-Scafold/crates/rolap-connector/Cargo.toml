@@ -1,0 +1,14 @@
+[package]
+name = "rolap-connector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DatabaseConnector trait and backend implementations (ADBC-first, native/MySQL-protocol fallback) for ClickHouse, Doris, StarRocks, DuckDB."
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+arrow = { workspace = true }
+tokio = { workspace = true }

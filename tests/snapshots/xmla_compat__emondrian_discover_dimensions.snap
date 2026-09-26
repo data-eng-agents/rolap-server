@@ -1,0 +1,155 @@
+---
+source: tests/xmla_compat.rs
+expression: normalize_xmla_response(&response)
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" >
+<SOAP-ENV:Header>
+</SOAP-ENV:Header>
+<SOAP-ENV:Body>
+<DiscoverResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
+  <return>
+    <root xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:EX="urn:schemas-microsoft-com:xml-analysis:exception">
+      <xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
+        <xsd:element name="root">
+          <xsd:complexType>
+            <xsd:sequence>
+              <xsd:element name="row" type="row" minOccurs="0" maxOccurs="unbounded"/>
+            </xsd:sequence>
+          </xsd:complexType>
+        </xsd:element>
+        <xsd:simpleType name="uuid">
+          <xsd:restriction base="xsd:string">
+            <xsd:pattern value="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"/>
+          </xsd:restriction>
+        </xsd:simpleType>
+        <xsd:complexType name="row">
+          <xsd:sequence>
+            <xsd:element sql:field="CATALOG_NAME" name="CATALOG_NAME" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="SCHEMA_NAME" name="SCHEMA_NAME" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="CUBE_NAME" name="CUBE_NAME" type="xsd:string"/>
+            <xsd:element sql:field="DIMENSION_NAME" name="DIMENSION_NAME" type="xsd:string"/>
+            <xsd:element sql:field="DIMENSION_UNIQUE_NAME" name="DIMENSION_UNIQUE_NAME" type="xsd:string"/>
+            <xsd:element sql:field="DIMENSION_GUID" name="DIMENSION_GUID" type="uuid" minOccurs="0"/>
+            <xsd:element sql:field="DIMENSION_CAPTION" name="DIMENSION_CAPTION" type="xsd:string"/>
+            <xsd:element sql:field="DIMENSION_ORDINAL" name="DIMENSION_ORDINAL" type="xsd:unsignedInt"/>
+            <xsd:element sql:field="DIMENSION_TYPE" name="DIMENSION_TYPE" type="xsd:short"/>
+            <xsd:element sql:field="DIMENSION_CARDINALITY" name="DIMENSION_CARDINALITY" type="xsd:unsignedInt"/>
+            <xsd:element sql:field="DEFAULT_HIERARCHY" name="DEFAULT_HIERARCHY" type="xsd:string"/>
+            <xsd:element sql:field="DESCRIPTION" name="DESCRIPTION" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="IS_VIRTUAL" name="IS_VIRTUAL" type="xsd:boolean" minOccurs="0"/>
+            <xsd:element sql:field="IS_READWRITE" name="IS_READWRITE" type="xsd:boolean" minOccurs="0"/>
+            <xsd:element sql:field="DIMENSION_UNIQUE_SETTINGS" name="DIMENSION_UNIQUE_SETTINGS" type="xsd:int" minOccurs="0"/>
+            <xsd:element sql:field="DIMENSION_MASTER_UNIQUE_NAME" name="DIMENSION_MASTER_UNIQUE_NAME" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="DIMENSION_IS_VISIBLE" name="DIMENSION_IS_VISIBLE" type="xsd:boolean" minOccurs="0"/>
+            <xsd:element sql:field="HIERARCHIES" name="HIERARCHIES" minOccurs="0"/>
+          </xsd:sequence>
+        </xsd:complexType>
+      </xsd:schema>
+      <row>
+        <CATALOG_NAME>FoodMart</CATALOG_NAME>
+        <SCHEMA_NAME>FoodMart</SCHEMA_NAME>
+        <CUBE_NAME>Sales</CUBE_NAME>
+        <DIMENSION_NAME>Customer</DIMENSION_NAME>
+        <DIMENSION_UNIQUE_NAME>[Customer]</DIMENSION_UNIQUE_NAME>
+        <DIMENSION_CAPTION>Customer</DIMENSION_CAPTION>
+        <DIMENSION_ORDINAL>4</DIMENSION_ORDINAL>
+        <DIMENSION_TYPE>3</DIMENSION_TYPE>
+        <DIMENSION_CARDINALITY>6</DIMENSION_CARDINALITY>
+        <DEFAULT_HIERARCHY>[Customer]</DEFAULT_HIERARCHY>
+        <DESCRIPTION>Sales Cube - Customer Dimension</DESCRIPTION>
+        <IS_VIRTUAL>false</IS_VIRTUAL>
+        <IS_READWRITE>false</IS_READWRITE>
+        <DIMENSION_UNIQUE_SETTINGS>0</DIMENSION_UNIQUE_SETTINGS>
+        <DIMENSION_IS_VISIBLE>true</DIMENSION_IS_VISIBLE>
+      </row>
+      <row>
+        <CATALOG_NAME>FoodMart</CATALOG_NAME>
+        <SCHEMA_NAME>FoodMart</SCHEMA_NAME>
+        <CUBE_NAME>Sales</CUBE_NAME>
+        <DIMENSION_NAME>Measures</DIMENSION_NAME>
+        <DIMENSION_UNIQUE_NAME>[Measures]</DIMENSION_UNIQUE_NAME>
+        <DIMENSION_CAPTION>Measures</DIMENSION_CAPTION>
+        <DIMENSION_ORDINAL>0</DIMENSION_ORDINAL>
+        <DIMENSION_TYPE>2</DIMENSION_TYPE>
+        <DIMENSION_CARDINALITY>6</DIMENSION_CARDINALITY>
+        <DEFAULT_HIERARCHY>[Measures]</DEFAULT_HIERARCHY>
+        <DESCRIPTION>Sales Cube - Measures Dimension</DESCRIPTION>
+        <IS_VIRTUAL>false</IS_VIRTUAL>
+        <IS_READWRITE>false</IS_READWRITE>
+        <DIMENSION_UNIQUE_SETTINGS>0</DIMENSION_UNIQUE_SETTINGS>
+        <DIMENSION_IS_VISIBLE>true</DIMENSION_IS_VISIBLE>
+      </row>
+      <row>
+        <CATALOG_NAME>FoodMart</CATALOG_NAME>
+        <SCHEMA_NAME>FoodMart</SCHEMA_NAME>
+        <CUBE_NAME>Sales</CUBE_NAME>
+        <DIMENSION_NAME>Product</DIMENSION_NAME>
+        <DIMENSION_UNIQUE_NAME>[Product]</DIMENSION_UNIQUE_NAME>
+        <DIMENSION_CAPTION>Product</DIMENSION_CAPTION>
+        <DIMENSION_ORDINAL>2</DIMENSION_ORDINAL>
+        <DIMENSION_TYPE>3</DIMENSION_TYPE>
+        <DIMENSION_CARDINALITY>6</DIMENSION_CARDINALITY>
+        <DEFAULT_HIERARCHY>[Product]</DEFAULT_HIERARCHY>
+        <DESCRIPTION>Sales Cube - Product Dimension</DESCRIPTION>
+        <IS_VIRTUAL>false</IS_VIRTUAL>
+        <IS_READWRITE>false</IS_READWRITE>
+        <DIMENSION_UNIQUE_SETTINGS>0</DIMENSION_UNIQUE_SETTINGS>
+        <DIMENSION_IS_VISIBLE>true</DIMENSION_IS_VISIBLE>
+      </row>
+      <row>
+        <CATALOG_NAME>FoodMart</CATALOG_NAME>
+        <SCHEMA_NAME>FoodMart</SCHEMA_NAME>
+        <CUBE_NAME>Sales</CUBE_NAME>
+        <DIMENSION_NAME>Promotion</DIMENSION_NAME>
+        <DIMENSION_UNIQUE_NAME>[Promotion]</DIMENSION_UNIQUE_NAME>
+        <DIMENSION_CAPTION>Promotion</DIMENSION_CAPTION>
+        <DIMENSION_ORDINAL>5</DIMENSION_ORDINAL>
+        <DIMENSION_TYPE>3</DIMENSION_TYPE>
+        <DIMENSION_CARDINALITY>4</DIMENSION_CARDINALITY>
+        <DEFAULT_HIERARCHY>[Promotion]</DEFAULT_HIERARCHY>
+        <DESCRIPTION>Sales Cube - Promotion Dimension</DESCRIPTION>
+        <IS_VIRTUAL>false</IS_VIRTUAL>
+        <IS_READWRITE>false</IS_READWRITE>
+        <DIMENSION_UNIQUE_SETTINGS>0</DIMENSION_UNIQUE_SETTINGS>
+        <DIMENSION_IS_VISIBLE>true</DIMENSION_IS_VISIBLE>
+      </row>
+      <row>
+        <CATALOG_NAME>FoodMart</CATALOG_NAME>
+        <SCHEMA_NAME>FoodMart</SCHEMA_NAME>
+        <CUBE_NAME>Sales</CUBE_NAME>
+        <DIMENSION_NAME>Store</DIMENSION_NAME>
+        <DIMENSION_UNIQUE_NAME>[Store]</DIMENSION_UNIQUE_NAME>
+        <DIMENSION_CAPTION>Store</DIMENSION_CAPTION>
+        <DIMENSION_ORDINAL>3</DIMENSION_ORDINAL>
+        <DIMENSION_TYPE>3</DIMENSION_TYPE>
+        <DIMENSION_CARDINALITY>6</DIMENSION_CARDINALITY>
+        <DEFAULT_HIERARCHY>[Store]</DEFAULT_HIERARCHY>
+        <DESCRIPTION>Sales Cube - Store Dimension</DESCRIPTION>
+        <IS_VIRTUAL>false</IS_VIRTUAL>
+        <IS_READWRITE>false</IS_READWRITE>
+        <DIMENSION_UNIQUE_SETTINGS>0</DIMENSION_UNIQUE_SETTINGS>
+        <DIMENSION_IS_VISIBLE>true</DIMENSION_IS_VISIBLE>
+      </row>
+      <row>
+        <CATALOG_NAME>FoodMart</CATALOG_NAME>
+        <SCHEMA_NAME>FoodMart</SCHEMA_NAME>
+        <CUBE_NAME>Sales</CUBE_NAME>
+        <DIMENSION_NAME>Time</DIMENSION_NAME>
+        <DIMENSION_UNIQUE_NAME>[Time]</DIMENSION_UNIQUE_NAME>
+        <DIMENSION_CAPTION>Time</DIMENSION_CAPTION>
+        <DIMENSION_ORDINAL>1</DIMENSION_ORDINAL>
+        <DIMENSION_TYPE>3</DIMENSION_TYPE>
+        <DIMENSION_CARDINALITY>8</DIMENSION_CARDINALITY>
+        <DEFAULT_HIERARCHY>[Time]</DEFAULT_HIERARCHY>
+        <DESCRIPTION>Sales Cube - Time Dimension</DESCRIPTION>
+        <IS_VIRTUAL>false</IS_VIRTUAL>
+        <IS_READWRITE>false</IS_READWRITE>
+        <DIMENSION_UNIQUE_SETTINGS>0</DIMENSION_UNIQUE_SETTINGS>
+        <DIMENSION_IS_VISIBLE>true</DIMENSION_IS_VISIBLE>
+      </row>
+    </root>
+  </return>
+</DiscoverResponse>
+</SOAP-ENV:Body>
+</SOAP-ENV:Envelope>

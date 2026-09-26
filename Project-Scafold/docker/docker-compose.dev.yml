@@ -1,0 +1,38 @@
+# Local development environment: just the target backend(s), no
+# compatibility-testing containers (see docker-compose.test.yml for that).
+#
+# Usage:
+#   docker compose -f docker/docker-compose.dev.yml up -d
+
+version: "3.8"
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24-alpine
+    container_name: rolap-dev-clickhouse
+    ports:
+      - "8123:8123" # HTTP interface
+      - "9000:9000" # native protocol
+    environment:
+      CLICKHOUSE_DB: rolap_dev
+      CLICKHOUSE_USER: rolap
+      CLICKHOUSE_PASSWORD: rolap
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+
+  # Uncomment once Phase 4 (Doris connector) work starts.
+  # doris-fe:
+  #   image: apache/doris:fe-latest
+  #   container_name: rolap-dev-doris-fe
+  #   ports:
+  #     - "8030:8030"
+  #     - "9030:9030"
+  #
+  # doris-be:
+  #   image: apache/doris:be-latest
+  #   container_name: rolap-dev-doris-be
+  #   depends_on:
+  #     - doris-fe
+
+volumes:
+  clickhouse_data:

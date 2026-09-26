@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use arrow::array::{Float64Array, Int16Array, StringArray, UInt64Array};
+use arrow::array::{Array, BinaryArray, Decimal128Array, Int16Array, UInt64Array};
 
 #[tokio::test]
 async fn test_foodmart_loaded() {
@@ -22,8 +22,10 @@ async fn test_olap_definition() {
         )
         .await
         .unwrap();
-    let names = batches[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
-    let cubes: Vec<&str> = (0..names.len()).map(|i| names.value(i)).collect();
+    let names = batches[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+    let cubes: Vec<&str> = (0..names.len())
+        .map(|i| std::str::from_utf8(names.value(i)).unwrap())
+        .collect();
     assert!(cubes.contains(&"Sales"));
     assert!(cubes.contains(&"Inventory"));
 }
@@ -39,9 +41,10 @@ async fn test_sales_aggregation_by_year() {
     let batch = &batches[0];
     assert_eq!(batch.num_columns(), 2);
     let years = batch.column(0).as_any().downcast_ref::<Int16Array>().unwrap();
-    let revenue = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    // sum(Decimal) comes back as Decimal128(38, 2); scaled value must be > 0
+    let revenue = batch.column(1).as_any().downcast_ref::<Decimal128Array>().unwrap();
     assert!(years.len() > 0);
-    assert!(revenue.value(0) > 0.0);
+    assert!(revenue.value(0) > 0);
 }
 
 #[tokio::test]

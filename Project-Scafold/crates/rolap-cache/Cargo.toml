@@ -1,0 +1,12 @@
+[package]
+name = "rolap-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "L0-L3 caching layers (moka): schema metadata, dimension members, compiled query plans, optional full result cache."
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+moka = { workspace = true }

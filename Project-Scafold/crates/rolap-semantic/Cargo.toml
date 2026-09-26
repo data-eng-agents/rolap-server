@@ -1,0 +1,12 @@
+[package]
+name = "rolap-semantic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Semantic metadata layer: cubes, dimensions, hierarchies, levels, measures, calculated members, relationships, grain semantics, roles. YAML schema loader."
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+serde_yaml = { workspace = true }

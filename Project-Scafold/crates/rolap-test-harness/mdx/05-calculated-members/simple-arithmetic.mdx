@@ -1,0 +1,6 @@
+-- seed (hand-authored, not captured — see docs/TESTING.md §7)
+WITH MEMBER [Measures].[Profit] AS
+  [Measures].[Store Sales] - [Measures].[Store Cost]
+SELECT {[Measures].[Store Sales], [Measures].[Store Cost], [Measures].[Profit]} ON COLUMNS,
+       {[Time].[1997].[Q1]} ON ROWS
+FROM [Sales]

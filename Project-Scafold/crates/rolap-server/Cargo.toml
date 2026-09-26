@@ -1,0 +1,24 @@
+[package]
+name = "rolap-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Composition root: wires rolap-xmla, rolap-ir, rolap-semantic, rolap-sql, rolap-connector, rolap-cache, rolap-governor, and rolap-license into the running server binary."
+
+[[bin]]
+name = "rolap-server"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+axum = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+rolap-xmla = { path = "../rolap-xmla" }
+rolap-semantic = { path = "../rolap-semantic" }
+rolap-connector = { path = "../rolap-connector" }
+rolap-cache = { path = "../rolap-cache" }
+rolap-governor = { path = "../rolap-governor" }
+rolap-license = { path = "../rolap-license" }
+rolap-audit = { path = "../rolap-audit" }

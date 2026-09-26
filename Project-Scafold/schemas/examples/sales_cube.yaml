@@ -1,0 +1,74 @@
+# Example semantic model schema for rolap-semantic.
+#
+# This is the YAML shape referenced throughout docs/ARCHITECTURE.md and
+# docs/SPEC.md — illustrative of the target schema surface, not yet
+# validated against a real parser (rolap-semantic is still a scaffold).
+#
+# Design notes this example intentionally demonstrates:
+#   - explicit grain (what one fact row represents)
+#   - explicit relationship cardinality (fan-out risk is a first-class
+#     concern for columnar engines without FK guardrails)
+#   - a role with a row-security predicate
+
+cube:
+  name: Sales
+  description: "Order-line-level sales facts."
+  datasource: clickhouse_prod
+  fact_table: sales.fact_order_lines
+  grain: "one row per order line"
+
+  measures:
+    - name: Sales Amount
+      column: net_amount
+      aggregation: sum
+    - name: Order Count
+      column: order_id
+      aggregation: count_distinct
+    - name: Average Order Value
+      calculated: true
+      expression: "[Measures].[Sales Amount] / [Measures].[Order Count]"
+
+  dimensions:
+    - name: Product
+      table: sales.dim_product
+      join:
+        fact_column: product_id
+        dim_column: id
+        relationship: many_to_one # many fact rows per product
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Category
+              column: category
+            - name: Subcategory
+              column: subcategory
+            - name: Product Name
+              column: name
+
+    - name: Time
+      table: sales.dim_date
+      join:
+        fact_column: order_date_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: year
+            - name: Quarter
+              column: quarter
+            - name: Month
+              column: month
+            - name: Date
+              column: date
+
+  roles:
+    - name: RegionalManager
+      description: "Can only see their own region's sales."
+      row_security:
+        dimension: Product # example only — a real rule would typically
+                            # filter on a Region dimension; kept simple here
+        predicate: "true" # TODO: replace with a real predicate expression,
+                            # e.g. referencing a session attribute for the
+                            # caller's assigned region

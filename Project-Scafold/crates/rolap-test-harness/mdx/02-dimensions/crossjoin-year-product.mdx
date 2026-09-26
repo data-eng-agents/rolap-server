@@ -1,0 +1,5 @@
+-- seed (hand-authored, not captured — see docs/TESTING.md §7)
+SELECT {[Measures].[Unit Sales]} ON COLUMNS,
+       NON EMPTY CrossJoin({[Product].[Product Family].Members},
+                            {[Time].[1997].[Q1], [Time].[1997].[Q2]}) ON ROWS
+FROM [Sales]

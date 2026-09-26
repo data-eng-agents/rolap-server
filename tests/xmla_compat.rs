@@ -2,26 +2,42 @@ mod common;
 use common::*;
 use insta::assert_snapshot;
 
+fn redact_tag(out: &mut String, tag: &str) {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let replacement = format!("<{}>REDACTED</{}>", tag, tag);
+    // NOTE: search must resume AFTER each replacement — the replacement
+    // itself contains the open/close tags, so re-scanning from 0 loops forever.
+    let mut search_from = 0;
+    while let Some(rel_start) = out[search_from..].find(&open) {
+        let start = search_from + rel_start;
+        if let Some(rel_end) = out[start..].find(&close) {
+            let end = start + rel_end + close.len();
+            out.replace_range(start..end, &replacement);
+            search_from = start + replacement.len();
+        } else {
+            break;
+        }
+    }
+}
+
 fn normalize_xmla_response(xml: &str) -> String {
     let mut out = xml.to_string();
 
-    while let Some(start) = out.find("<SessionId>") {
-        if let Some(end) = out.find("</SessionId>") {
-            out.replace_range(start..end + 12, "<SessionId>REDACTED</SessionId>");
-        } else { break; }
-    }
+    redact_tag(&mut out, "SessionId");
 
-    for tag in &["LastUpdated", "LastSchemaUpdate", "CreatedTimestamp"] {
-        let open = format!("<{}>", tag);
-        let close = format!("</{}>", tag);
-        while let Some(start) = out.find(&open) {
-            if let Some(end) = out.find(&close) {
-                out.replace_range(
-                    start..end + close.len(),
-                    &format!("<{}>REDACTED</{}>", tag, tag),
-                );
-            } else { break; }
-        }
+    for tag in &[
+        "LastUpdated",
+        "LastSchemaUpdate",
+        "CreatedTimestamp",
+        // eMondrian rowset variants (change on every server start)
+        "LAST_SCHEMA_UPDATE",
+        "LAST_DATA_UPDATE",
+        "CREATED_ON",
+        "LAST_UPDATED",
+        "CUBE_GUID",
+    ] {
+        redact_tag(&mut out, tag);
     }
 
     out

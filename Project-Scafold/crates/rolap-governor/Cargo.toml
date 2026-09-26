@@ -1,0 +1,12 @@
+[package]
+name = "rolap-governor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Query governance: resource pools, execution timeouts, crossjoin cardinality limits, cancellation tokens."
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }

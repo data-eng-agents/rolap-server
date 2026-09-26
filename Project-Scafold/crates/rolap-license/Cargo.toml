@@ -1,0 +1,13 @@
+[package]
+name = "rolap-license"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ed25519-based signed entitlement verification for commercial tier gating. Offline-first; see docs/LICENSING.md."
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+ed25519-dalek = { workspace = true }
+serde_json = { workspace = true }

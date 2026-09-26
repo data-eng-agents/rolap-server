@@ -1,0 +1,4 @@
+-- seed (hand-authored, not captured — see docs/TESTING.md §7)
+SELECT {[Measures].[Unit Sales], [Measures].[Store Sales]} ON COLUMNS,
+       {[Time].[1997].[Q1]} ON ROWS
+FROM [Sales]

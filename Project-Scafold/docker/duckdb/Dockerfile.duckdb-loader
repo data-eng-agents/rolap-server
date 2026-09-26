@@ -1,0 +1,22 @@
+# Builds sample.duckdb from sample-data/duckdb/duckdb_sample.sql for the
+# CI-only DuckDB test target. See docs/TESTING.md and
+# docs/ARCHITECTURE.md §3.6 — DuckDB is a testing tool here, not a v1
+# product target.
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates unzip && \
+    rm -rf /var/lib/apt/lists/*
+
+# Pin an exact version and verify the checksum before trusting this in CI —
+# don't curl|sh an unpinned installer (see docs/TESTING.md §5).
+ARG DUCKDB_VERSION=1.1.3
+RUN curl -L "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb_cli-linux-amd64.zip" \
+        -o /tmp/duckdb.zip && \
+    unzip /tmp/duckdb.zip -d /usr/local/bin/ && \
+    chmod +x /usr/local/bin/duckdb && \
+    rm /tmp/duckdb.zip
+
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/duckdb"]
+CMD ["/data/sample.duckdb", "-f", "/data/duckdb_sample.sql"]

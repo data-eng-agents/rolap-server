@@ -1,5 +1,16 @@
 name: ROLAP Test Suite
 
+# NOTE: this workflow lives in test-workspace/.github (it is NOT picked up
+# by GitHub Actions from there). To enable it in CI, copy it to the repo
+# root as .github/workflows/test.yml and set
+#   defaults: { run: { working-directory: test-workspace } }
+# (artifact path below is already relative to test-workspace).
+#
+# Required env for the harness (see test-workspace/.env):
+#   CLICKHOUSE_USER / CLICKHOUSE_PASSWORD (network-enabled `rolap` user;
+#     recent ClickHouse restricts passwordless `default` to localhost)
+#   ROLAP_DUCKDB_DRIVER (absolute path to the DuckDB ADBC driver library)
+
 on:
   push:
     branches: [main]
@@ -33,6 +44,16 @@ jobs:
           echo "$HOME/.local/bin" >> $GITHUB_PATH
           dbc install duckdb
 
+      - name: Locate DuckDB ADBC driver
+        # The harness prefers ROLAP_DUCKDB_DRIVER (absolute path); the
+        # driver-manager name lookup is a fallback only.
+        run: |
+          DRV=$(find "${XDG_DATA_HOME:-$HOME/.local/share}" -name '*duckdb*.so' 2>/dev/null | head -1)
+          [ -n "$DRV" ] || DRV=$(find /usr /opt /snap -name '*duckdb*.so' -not -path '/proc/*' 2>/dev/null | head -1)
+          echo "driver: $DRV"
+          test -n "$DRV"
+          echo "ROLAP_DUCKDB_DRIVER=$DRV" >> $GITHUB_ENV
+
       - name: Build Docker images
         run: |
           docker compose -f docker-compose.test.yml build
@@ -45,9 +66,14 @@ jobs:
         run: docker compose -f docker-compose.test.yml up -d emondrian foodmart-db clickhouse
 
       - name: Wait for eMondrian
+        # NOTE: GET /emondrian/xmla is 404 (the servlet only answers SOAP
+        # POST), so probe with a minimal Discover request instead.
         run: |
           timeout 180 bash -c '
-            until curl -sf http://localhost:8080/emondrian/xmla > /dev/null 2>&1; do
+            until curl -sf -X POST http://localhost:8080/emondrian/xmla \
+              -H "Content-Type: text/xml" \
+              -d "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><Discover xmlns=\"urn:schemas-microsoft-com:xml-analysis\"><RequestType>MDSCHEMA_CUBES</RequestType><Restrictions/><Properties><PropertyList><Format>Tabular</Format></PropertyList></Properties></Discover></soap:Body></soap:Envelope>" \
+              | grep -q "DiscoverResponse"; do
               sleep 3
             done
           '
@@ -61,23 +87,36 @@ jobs:
           '
 
       - name: Verify DuckDB sample
+        # NOTE: --entrypoint overrides the image entrypoint (sh -c wrapper);
+        # without it the args would be swallowed by the loader script.
         run: |
-          docker compose -f docker-compose.test.yml run --rm duckdb-loader \
+          docker compose -f docker-compose.test.yml run --rm --entrypoint duckdb duckdb-loader \
             /data/sample.duckdb -c "SELECT count(*) FROM db.sales;"
 
       - name: Run XMLA compatibility tests
         run: cargo test --test xmla_compat -- --nocapture
         env:
           RUST_LOG: debug
+          CLICKHOUSE_USER: rolap
+          CLICKHOUSE_PASSWORD: rolap
 
       - name: Run ClickHouse SQL tests
         run: cargo test --test sql_generation_clickhouse -- --nocapture
+        env:
+          CLICKHOUSE_USER: rolap
+          CLICKHOUSE_PASSWORD: rolap
 
       - name: Run DuckDB SQL tests
         run: cargo test --test sql_generation_duckdb -- --nocapture
+        env:
+          CLICKHOUSE_USER: rolap
+          CLICKHOUSE_PASSWORD: rolap
 
       - name: Run full test suite
         run: cargo test -- --nocapture
+        env:
+          CLICKHOUSE_USER: rolap
+          CLICKHOUSE_PASSWORD: rolap
 
       - name: Review snapshots
         run: cargo insta review --accept || true

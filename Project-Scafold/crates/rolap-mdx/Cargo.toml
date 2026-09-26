@@ -1,0 +1,13 @@
+[package]
+name = "rolap-mdx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MDX lexer and parser: tokenizes and parses MDX queries into an AST (logos + chumsky), scoped to the v1 grammar subset defined in docs/SPEC.md."
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+logos = { workspace = true }
+chumsky = { workspace = true }

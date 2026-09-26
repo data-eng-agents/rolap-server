@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+.env
+.DS_Store
+*.log
+
+# license tokens (never commit real entitlements)
+*.rolap-license.json
+license-request.json

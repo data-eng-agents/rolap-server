@@ -1,0 +1,88 @@
+# Compatibility-testing environment. Single source of truth for every
+# container the test harness (crates/rolap-test-harness) uses — see
+# docs/TESTING.md §1. Do not also provision ClickHouse via testcontainers
+# inside the Rust test process; that duplicated this file in an earlier
+# draft and risked host-port collisions.
+#
+# Usage:
+#   docker compose -f docker/docker-compose.test.yml up -d emondrian foodmart-db clickhouse
+#   docker compose -f docker/docker-compose.test.yml run --rm duckdb-loader
+
+version: "3.8"
+
+services:
+  # ── eMondrian reference server (the XMLA compatibility oracle) ────────
+  emondrian:
+    build:
+      context: ./emondrian
+    ports:
+      - "8080:8080"
+    environment:
+      JDBC_URL: "jdbc:mysql://foodmart-db:3306/foodmart?user=mondrian&password=mondrian"
+      JDBC_DRIVER: "com.mysql.cj.jdbc.Driver"
+    depends_on:
+      foodmart-db:
+        condition: service_healthy
+    volumes:
+      - ../emondrian-config/datasources.xml:/usr/local/tomcat/webapps/emondrian/WEB-INF/datasources.xml:ro
+      - ../emondrian-config/mondrian.properties:/usr/local/tomcat/webapps/emondrian/WEB-INF/classes/mondrian.properties:ro
+      - ../emondrian-config/FoodMart.xml:/usr/local/tomcat/webapps/emondrian/WEB-INF/queries/FoodMart.xml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/emondrian/xmla"]
+      interval: 10s
+      retries: 10
+      start_period: 60s
+
+  # ── FoodMart MySQL (source database for eMondrian) ─────────────────────
+  foodmart-db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: foodmart
+      MYSQL_USER: mondrian
+      MYSQL_PASSWORD: mondrian
+    ports:
+      - "3307:3306" # host 3307 to avoid clashing with a local MySQL on 3306
+    volumes:
+      - ../sample-data/foodmart/mysql:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      retries: 15
+
+  # ── ClickHouse (v1 production target) ───────────────────────────────
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    ports:
+      - "8124:8123" # HTTP — distinct from docker-compose.dev.yml's 8123
+      - "9001:9000" # native TCP — distinct from dev's 9000
+    environment:
+      CLICKHOUSE_DB: foodmart
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ""
+    volumes:
+      - ../sample-data/foodmart/clickhouse:/docker-entrypoint-initdb.d
+      - clickhouse-test-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 5s
+      retries: 15
+
+  # ── DuckDB loader (CI-only second backend; no server process — see
+  #    docs/ARCHITECTURE.md §3.6) ─────────────────────────────────────
+  duckdb-loader:
+    build:
+      context: ./duckdb
+      dockerfile: Dockerfile.duckdb-loader
+    volumes:
+      - ../sample-data/duckdb:/data
+    command: >
+      sh -c "
+        rm -f /data/sample.duckdb &&
+        duckdb /data/sample.duckdb -f /data/duckdb_sample.sql &&
+        echo 'DuckDB sample database created.' &&
+        ls -la /data/sample.duckdb
+      "
+
+volumes:
+  clickhouse-test-data:

@@ -64,8 +64,8 @@ All of the following, together:
    no database connection.
 3. `cargo test --workspace` is green (unit), `cargo clippy --workspace
    --all-targets -- -D warnings` is clean, root CI is green on a real PR.
-4. The harness ADR (Step 1.7) is filed and the MDX seed corpus has a
-   single source of truth.
+4. The harness ADR (Step 1.7) is filed and new MDX seed cases go only
+   in `test-workspace/tests/mdx/` (scaffold stub corpus frozen).
 5. No Phase-2+ code (MDX parsing, IR, SQL, `/xmla`) beyond the existing
    stubs — verified by `cargo build` producing no new public API outside
    `rolap-semantic` and `rolap-connector`.

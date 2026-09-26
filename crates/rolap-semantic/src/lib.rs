@@ -4,16 +4,251 @@
 //! system, and `docs/SPEC.md` for the v1 scope this crate is responsible
 //! for implementing.
 //!
-//! This crate is currently a scaffold: the public API below is a
-//! placeholder establishing the crate boundary, not a working
-//! implementation. Fill in per the roadmap phase that owns this crate
-//! (see `docs/ROADMAP.md`).
+//! The contract for these types is `schemas/examples/sales_cube.yaml` —
+//! that file is illustrative of the target surface, and these types must
+//! deserialize exactly its shape (see `PLAN.md` Step 1.2).
 
-/// Placeholder error type for this crate. Replace with a proper
-/// `thiserror`-derived enum once the real API surface is defined.
+use serde::{Deserialize, Serialize};
+
+/// Placeholder error type for this crate. Validation/loader variants land
+/// with Steps 1.3 (`PLAN.md`).
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Catch-all until crate-specific error variants are designed.
     #[error("not yet implemented: {0}")]
     NotImplemented(&'static str),
+}
+
+/// Closed set of measure aggregations (see `PLAN.md` Step 1.2 — adding a
+/// variant is a schema-surface change, not a quiet extension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Aggregation {
+    Sum,
+    Count,
+    CountDistinct,
+    Min,
+    Max,
+    Avg,
+}
+
+/// Explicit fact↔dimension relationship (fan-out risk is first-class for
+/// columnar engines without FK guardrails — see `docs/ARCHITECTURE.md` §3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relationship {
+    ManyToOne,
+    OneToMany,
+    OneToOne,
+}
+
+/// One level of a hierarchy (e.g. `Year` → column `year`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Level {
+    pub name: String,
+    pub column: String,
+}
+
+/// Named hierarchy of levels within a dimension (e.g. `Calendar`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hierarchy {
+    pub name: String,
+    #[serde(default)]
+    pub levels: Vec<Level>,
+}
+
+/// How a dimension table joins to the fact table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Join {
+    pub fact_column: String,
+    pub dim_column: String,
+    pub relationship: Relationship,
+}
+
+/// A dimension: table + join + hierarchies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dimension {
+    pub name: String,
+    pub table: String,
+    pub join: Join,
+    #[serde(default)]
+    pub hierarchies: Vec<Hierarchy>,
+}
+
+/// A measure: plain (`column` + `aggregation`) or `calculated` (opaque
+/// `expression` string — MDX expression parsing is Phase 2, not here).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measure {
+    pub name: String,
+    #[serde(default)]
+    pub column: Option<String>,
+    #[serde(default)]
+    pub aggregation: Option<Aggregation>,
+    #[serde(default)]
+    pub calculated: bool,
+    #[serde(default)]
+    pub expression: Option<String>,
+}
+
+/// Row-security rule of a role: restrict `dimension` by `predicate`.
+/// The predicate is an opaque string in Phase 1 (validated AST lands in
+/// Step 1.5); enforcement happens in Phase 2 at OLAP-IR injection
+/// (ADR-0001), never here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowSecurity {
+    pub dimension: String,
+    pub predicate: String,
+}
+
+/// A named role. `row_security: None` means unrestricted (admin-style);
+/// Phase 1.5 adds default-deny semantics on top.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Role {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub row_security: Option<RowSecurity>,
+}
+
+/// A cube: fact table + grain + measures + dimensions + roles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cube {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub datasource: String,
+    pub fact_table: String,
+    /// Explicit grain: what one fact row represents (never inferred —
+    /// see `docs/ARCHITECTURE.md` §3.4).
+    pub grain: String,
+    #[serde(default)]
+    pub measures: Vec<Measure>,
+    #[serde(default)]
+    pub dimensions: Vec<Dimension>,
+    #[serde(default)]
+    pub roles: Vec<Role>,
+}
+
+/// Top-level schema file shape: `cube:` mapping (one cube per file in
+/// Phase 1; `SemanticModel` holds a `Vec` for the multi-cube future).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaFile {
+    pub cube: Cube,
+}
+
+/// In-memory semantic model (Step 1.4 grows the query API on this type).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SemanticModel {
+    pub cubes: Vec<Cube>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example_cube() -> Cube {
+        Cube {
+            name: "Sales".to_string(),
+            description: Some("Order-line-level sales facts.".to_string()),
+            datasource: "clickhouse_prod".to_string(),
+            fact_table: "sales.fact_order_lines".to_string(),
+            grain: "one row per order line".to_string(),
+            measures: vec![
+                Measure {
+                    name: "Sales Amount".to_string(),
+                    column: Some("net_amount".to_string()),
+                    aggregation: Some(Aggregation::Sum),
+                    calculated: false,
+                    expression: None,
+                },
+                Measure {
+                    name: "Average Order Value".to_string(),
+                    column: None,
+                    aggregation: None,
+                    calculated: true,
+                    expression: Some(
+                        "[Measures].[Sales Amount] / [Measures].[Order Count]".to_string(),
+                    ),
+                },
+            ],
+            dimensions: vec![Dimension {
+                name: "Product".to_string(),
+                table: "sales.dim_product".to_string(),
+                join: Join {
+                    fact_column: "product_id".to_string(),
+                    dim_column: "id".to_string(),
+                    relationship: Relationship::ManyToOne,
+                },
+                hierarchies: vec![Hierarchy {
+                    name: "Product".to_string(),
+                    levels: vec![
+                        Level { name: "Category".to_string(), column: "category".to_string() },
+                        Level { name: "Product Name".to_string(), column: "name".to_string() },
+                    ],
+                }],
+            }],
+            roles: vec![Role {
+                name: "RegionalManager".to_string(),
+                description: Some("Can only see their own region's sales.".to_string()),
+                row_security: Some(RowSecurity {
+                    dimension: "Product".to_string(),
+                    predicate: "true".to_string(),
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn model_types_hold_example_shape() {
+        let cube = example_cube();
+        assert_eq!(cube.name, "Sales");
+        assert_eq!(cube.measures.len(), 2);
+        assert!(cube.measures[1].calculated);
+        assert_eq!(
+            cube.dimensions[0].join.relationship,
+            Relationship::ManyToOne
+        );
+        assert_eq!(cube.dimensions[0].hierarchies[0].levels.len(), 2);
+        assert_eq!(cube.roles[0].name, "RegionalManager");
+    }
+
+    #[test]
+    fn aggregation_deserializes_closed_set() {
+        assert_eq!(
+            serde_yaml::from_str::<Aggregation>("sum").unwrap(),
+            Aggregation::Sum
+        );
+        assert_eq!(
+            serde_yaml::from_str::<Aggregation>("count_distinct").unwrap(),
+            Aggregation::CountDistinct
+        );
+        assert!(serde_yaml::from_str::<Aggregation>("median").is_err());
+    }
+
+    #[test]
+    fn relationship_deserializes_closed_set() {
+        assert_eq!(
+            serde_yaml::from_str::<Relationship>("many_to_one").unwrap(),
+            Relationship::ManyToOne
+        );
+        assert!(serde_yaml::from_str::<Relationship>("many_to_many").is_err());
+    }
+
+    #[test]
+    fn measure_yaml_round_trip() {
+        let yaml = "name: Sales Amount\ncolumn: net_amount\naggregation: sum\n";
+        let m: Measure = serde_yaml::from_str(yaml).unwrap();
+        assert!(!m.calculated);
+        assert_eq!(m.aggregation, Some(Aggregation::Sum));
+        let back = serde_yaml::to_string(&m).unwrap();
+        let again: Measure = serde_yaml::from_str(&back).unwrap();
+        assert_eq!(m, again);
+    }
+
+    #[test]
+    fn role_without_row_security_is_unrestricted() {
+        let role: Role = serde_yaml::from_str("name: Admin\n").unwrap();
+        assert!(role.row_security.is_none());
+    }
 }

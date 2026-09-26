@@ -1,0 +1,69 @@
+name: CI
+
+# Unit gate on every push/PR. Compatibility suites stay manual
+# (test-workspace/) until Phase 3 — see the commented job below and
+# PLAN.md Step 1.1. Golden files are never auto-accepted (docs/TESTING.md §5).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      # Full workspace incl. rolap-server/rolap-audit: ubuntu has the C
+      # toolchain their `turso` dependency needs (absent on some dev boxes).
+      - name: unit tests
+        run: cargo test --workspace --exclude rolap-test-harness
+
+  # Compatibility (enable in Phase 3 with the Step 1.7 ADR outcome):
+  # bring up docker/docker-compose.test.yml, run
+  # `cargo test -p rolap-test-harness` on PRs to main, upload
+  # crates/rolap-test-harness/tests/snapshots/ as a diff artifact on
+  # mismatch. Until then the live suite runs manually from test-workspace/
+  # (see test-workspace/README.md) — do NOT point this job at it yet; the
+  # workspace member and the live harness have different designs and the
+  # consolidation decision is pending.
+  # compatibility:
+  #   runs-on: ubuntu-latest
+  #   timeout-minutes: 45
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: dtolnay/rust-toolchain@stable
+  #     - run: docker compose -f docker/docker-compose.test.yml up -d emondrian foodmart-db clickhouse
+  #     - run: docker compose -f docker/docker-compose.test.yml run --rm duckdb-loader
+  #     - run: cargo test -p rolap-test-harness -- --nocapture
+  #     - uses: actions/upload-artifact@v4
+  #       if: failure()
+  #       with:
+  #         name: golden-diff
+  #         path: crates/rolap-test-harness/tests/snapshots/

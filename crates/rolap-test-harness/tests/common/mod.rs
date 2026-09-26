@@ -1,6 +1,11 @@
 //! Shared test environment for the compatibility/SQL-compiler suites.
 //!
+//! Shared across test binaries that each use only a subset of it
+//! (smoke tests use one backend each), so dead code is expected here.
+//!
 //! Fixes relative to the original draft (see `docs/TESTING.md §1`):
+
+#![allow(dead_code)]
 //! - ClickHouse is provisioned exactly once, by
 //!   `docker/docker-compose.test.yml`. This module connects to it; it does
 //!   **not** also spin up a second instance via `testcontainers` — running

@@ -1,3 +1,7 @@
+//! Shared across test binaries that each use only a subset of it, so dead
+//! code is expected here.
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 use std::time::Duration;
 use anyhow::{Context, Result};

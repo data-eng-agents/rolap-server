@@ -103,8 +103,9 @@ Then, task-specific:
   are frozen stubs for future phases. Never edit both sides independently —
   fix the live copy in `test-workspace/`; the ADR (see `PLAN.md` Step 1.7)
   decides the single source of truth before Phase 3. Merging them back now
-  would force re-verifying the whole green stack for zero Phase-1 gain
-  (different ports, different harness designs, unbuilt scaffold stack).
+  was explicitly rejected: it would force re-verifying the whole green
+  stack for zero Phase-1 gain (different ports, different harness designs,
+  unbuilt scaffold stack).
 
 ## Architecture Decision Records
 

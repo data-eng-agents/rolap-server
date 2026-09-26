@@ -1,0 +1,484 @@
+//! RBAC predicate model (Phase 1 Step 1.5).
+//!
+//! Predicates are conjunctions of attribute comparisons over dimension
+//! attributes and session attributes, e.g.
+//! `category = $user.category AND year >= 2020`. Anything outside that
+//! grammar is a validation error — never silently dropped (fail-safe per
+//! `docs/SPEC.md` §3). Enforcement happens in Phase 2 at OLAP-IR injection
+//! (ADR-0001); this module only parses, validates, and resolves.
+
+use crate::{Cube, ValidationError};
+
+/// A literal value in a predicate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+}
+
+/// Left/right side of a comparison: a dimension attribute (`category`), a
+/// session attribute (`$user.region`, `$session.year`), a literal, or — for
+/// `IN` — a literal list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operand {
+    Attr(String),
+    Session(String),
+    Lit(Literal),
+    List(Vec<Literal>),
+}
+
+/// Comparison operators (closed set — extending it is a grammar change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    In,
+}
+
+/// A parsed row-security predicate: conjunctions only (Phase 1 scope —
+/// anything richer is Phase 2 grammar work; see `PLAN.md`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Predicate {
+    And(Vec<Predicate>),
+    Comparison {
+        left: Operand,
+        op: CmpOp,
+        right: Operand,
+    },
+    LitBool(bool),
+}
+
+/// Access resolution for one role on one cube.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Access {
+    /// Role has no row-security rule: full access.
+    Unrestricted,
+    /// Role is restricted by a validated predicate.
+    Restricted(Predicate),
+    /// Unknown role, or rule that cannot be proven safe: no access.
+    Deny,
+}
+
+/// Resolve what `role` may see on `cube`. Default-deny: unknown roles and
+/// unparseable predicates both resolve to [`Access::Deny`].
+pub fn access(cube: &Cube, role: &str) -> Access {
+    let Some(r) = cube.role(role) else {
+        return Access::Deny;
+    };
+    let Some(rs) = &r.row_security else {
+        return Access::Unrestricted;
+    };
+    match parse_predicate(&rs.predicate) {
+        Ok(pred) => Access::Restricted(pred),
+        Err(_) => Access::Deny,
+    }
+}
+
+/// Validate a role's predicate against its dimension: grammar plus
+/// attribute scope (every `Attr` must be a level column of the rule's own
+/// dimension; session attributes must be `$user.*`/`$session.*`).
+pub fn validate_predicate(
+    cube: &Cube,
+    role_name: &str,
+    dimension: &str,
+    predicate: &str,
+) -> Vec<ValidationError> {
+    let at = format!("cube {} > role '{role_name}'", cube.name);
+    let pred = match parse_predicate(predicate) {
+        Ok(p) => p,
+        Err(e) => {
+            return vec![ValidationError::new(
+                "role-predicate-valid",
+                at,
+                format!("predicate does not parse as conjunctions of comparisons: {e}"),
+            )];
+        }
+    };
+    let allowed: std::collections::HashSet<&str> = cube
+        .dimension(dimension)
+        .map(|d| {
+            d.hierarchies
+                .iter()
+                .flat_map(|h| h.levels.iter().map(|l| l.column.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut errors = Vec::new();
+    let mut check_operand = |op: &Operand, errors: &mut Vec<ValidationError>| match op {
+        Operand::Attr(a) => {
+            if !allowed.contains(a.as_str()) {
+                errors.push(ValidationError::new(
+                    "role-predicate-valid",
+                    at.clone(),
+                    format!("attribute '{a}' is not a level column of dimension '{dimension}'"),
+                ));
+            }
+        }
+        Operand::Session(s) => {
+            if !(s.starts_with("$user.") || s.starts_with("$session.")) {
+                errors.push(ValidationError::new(
+                    "role-predicate-valid",
+                    at.clone(),
+                    format!("session attribute '{s}' must start with $user. or $session."),
+                ));
+            }
+        }
+        Operand::List(items) => {
+            if items.is_empty() {
+                errors.push(ValidationError::new(
+                    "role-predicate-valid",
+                    at.clone(),
+                    "IN lists must not be empty".to_string(),
+                ));
+            }
+        }
+        Operand::Lit(_) => {}
+    };
+    fn walk(
+        pred: &Predicate,
+        f: &mut impl FnMut(&Operand, &mut Vec<ValidationError>),
+        errors: &mut Vec<ValidationError>,
+    ) {
+        match pred {
+            Predicate::And(parts) => parts.iter().for_each(|p| walk(p, f, errors)),
+            Predicate::Comparison { left, right, .. } => {
+                f(left, errors);
+                f(right, errors);
+            }
+            Predicate::LitBool(_) => {}
+        }
+    }
+    walk(&pred, &mut check_operand, &mut errors);
+    errors
+}
+
+// ── Parser (hand-rolled recursive descent; no new deps) ──────────────
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Ident(String),
+    Session(String),
+    Str(String),
+    Num(f64),
+    Bool(bool),
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    In,
+    LParen,
+    RParen,
+    Comma,
+}
+
+fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
+    let mut toks = Vec::new();
+    let mut chars = input.char_indices().peekable();
+    while let Some((_, c)) = chars.peek().copied() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '(' {
+            toks.push(Tok::LParen);
+            chars.next();
+            continue;
+        }
+        if c == ')' {
+            toks.push(Tok::RParen);
+            chars.next();
+            continue;
+        }
+        if c == ',' {
+            toks.push(Tok::Comma);
+            chars.next();
+            continue;
+        }
+        if c == '=' {
+            toks.push(Tok::Eq);
+            chars.next();
+            continue;
+        }
+        if c == '!' {
+            chars.next();
+            if chars.peek().map(|(_, c)| *c) == Some('=') {
+                chars.next();
+                toks.push(Tok::NotEq);
+            } else {
+                return Err("expected '=' after '!'".to_string());
+            }
+            continue;
+        }
+        if c == '<' {
+            chars.next();
+            if chars.peek().map(|(_, c)| *c) == Some('=') {
+                chars.next();
+                toks.push(Tok::LtEq);
+            } else {
+                toks.push(Tok::Lt);
+            }
+            continue;
+        }
+        if c == '>' {
+            chars.next();
+            if chars.peek().map(|(_, c)| *c) == Some('=') {
+                chars.next();
+                toks.push(Tok::GtEq);
+            } else {
+                toks.push(Tok::Gt);
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let quote = c;
+            chars.next();
+            let mut s = String::new();
+            loop {
+                match chars.next() {
+                    Some((_, ch)) if ch == quote => break,
+                    Some((_, ch)) => s.push(ch),
+                    None => return Err("unterminated string literal".to_string()),
+                }
+            }
+            toks.push(Tok::Str(s));
+            continue;
+        }
+        if c.is_ascii_digit()
+            || (c == '.'
+                && chars
+                    .clone()
+                    .nth(1)
+                    .map(|(_, d)| d.is_ascii_digit())
+                    .unwrap_or(false))
+        {
+            let mut num = String::new();
+            while let Some((_, d)) = chars.peek().copied() {
+                if d.is_ascii_digit() || d == '.' {
+                    num.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            toks.push(Tok::Num(
+                num.parse::<f64>()
+                    .map_err(|_| format!("bad number '{num}'"))?,
+            ));
+            continue;
+        }
+        if c == '$' {
+            let mut name = String::new();
+            while let Some((_, d)) = chars.peek().copied() {
+                if d.is_alphanumeric() || d == '_' || d == '$' || d == '.' {
+                    name.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if name.is_empty() {
+                return Err("bad session attribute".to_string());
+            }
+            toks.push(Tok::Session(name));
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let mut word = String::new();
+            while let Some((_, d)) = chars.peek().copied() {
+                if d.is_alphanumeric() || d == '_' {
+                    word.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            match word.to_ascii_uppercase().as_str() {
+                "AND" => toks.push(Tok::And),
+                "IN" => toks.push(Tok::In),
+                "TRUE" => toks.push(Tok::Bool(true)),
+                "FALSE" => toks.push(Tok::Bool(false)),
+                _ => toks.push(Tok::Ident(word)),
+            }
+            continue;
+        }
+        return Err(format!("unexpected character '{c}'"));
+    }
+    Ok(toks)
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<Tok> {
+        let t = self.toks.get(self.pos).cloned();
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn parse_pred(&mut self) -> Result<Predicate, String> {
+        let mut parts = vec![self.parse_expr()?];
+        while self.peek() == Some(&Tok::And) {
+            self.next();
+            parts.push(self.parse_expr()?);
+        }
+        if parts.len() == 1 {
+            Ok(parts.pop().unwrap())
+        } else {
+            Ok(Predicate::And(parts))
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Predicate, String> {
+        match self.peek().cloned() {
+            Some(Tok::LParen) => {
+                self.next();
+                let p = self.parse_pred()?;
+                match self.next() {
+                    Some(Tok::RParen) => Ok(p),
+                    _ => Err("expected ')'".to_string()),
+                }
+            }
+            Some(Tok::Bool(b)) => {
+                self.next();
+                // A bare boolean must stand alone (or parenthesized), not
+                // take part in a comparison.
+                Ok(Predicate::LitBool(b))
+            }
+            _ => self.parse_comparison(),
+        }
+    }
+
+    fn parse_operand(&mut self) -> Result<Operand, String> {
+        match self.next() {
+            Some(Tok::Ident(a)) => Ok(Operand::Attr(a)),
+            Some(Tok::Session(s)) => Ok(Operand::Session(s)),
+            Some(Tok::Str(s)) => Ok(Operand::Lit(Literal::Str(s))),
+            Some(Tok::Num(n)) => Ok(Operand::Lit(Literal::Num(n))),
+            Some(Tok::Bool(b)) => Ok(Operand::Lit(Literal::Bool(b))),
+            other => Err(format!("expected operand, found {other:?}")),
+        }
+    }
+
+    fn parse_comparison(&mut self) -> Result<Predicate, String> {
+        let left = self.parse_operand()?;
+        let op = match self.next() {
+            Some(Tok::Eq) => CmpOp::Eq,
+            Some(Tok::NotEq) => CmpOp::NotEq,
+            Some(Tok::Lt) => CmpOp::Lt,
+            Some(Tok::LtEq) => CmpOp::LtEq,
+            Some(Tok::Gt) => CmpOp::Gt,
+            Some(Tok::GtEq) => CmpOp::GtEq,
+            Some(Tok::In) => CmpOp::In,
+            other => return Err(format!("expected comparison operator, found {other:?}")),
+        };
+        if op == CmpOp::In {
+            match self.next() {
+                Some(Tok::LParen) => {}
+                other => return Err(format!("expected '(' after IN, found {other:?}")),
+            }
+            let mut items = Vec::new();
+            loop {
+                match self.next() {
+                    Some(Tok::Str(s)) => items.push(Literal::Str(s)),
+                    Some(Tok::Num(n)) => items.push(Literal::Num(n)),
+                    Some(Tok::Bool(b)) => items.push(Literal::Bool(b)),
+                    other => return Err(format!("expected literal in IN list, found {other:?}")),
+                }
+                match self.next() {
+                    Some(Tok::Comma) => continue,
+                    Some(Tok::RParen) => break,
+                    other => {
+                        return Err(format!("expected ',' or ')' in IN list, found {other:?}"))
+                    }
+                }
+            }
+            return Ok(Predicate::Comparison {
+                left,
+                op,
+                right: Operand::List(items),
+            });
+        }
+        let right = self.parse_operand()?;
+        Ok(Predicate::Comparison { left, op, right })
+    }
+}
+
+/// Parse a predicate string into its AST.
+pub fn parse_predicate(input: &str) -> Result<Predicate, String> {
+    let toks = tokenize(input)?;
+    if toks.is_empty() {
+        return Err("empty predicate".to_string());
+    }
+    let mut p = Parser { toks, pos: 0 };
+    let pred = p.parse_pred()?;
+    if p.pos != p.toks.len() {
+        return Err(format!(
+            "trailing tokens after predicate: {:?}",
+            &p.toks[p.pos..]
+        ));
+    }
+    Ok(pred)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_equality_with_session_attr() {
+        let p = parse_predicate("category = $user.category").unwrap();
+        assert_eq!(
+            p,
+            Predicate::Comparison {
+                left: Operand::Attr("category".to_string()),
+                op: CmpOp::Eq,
+                right: Operand::Session("$user.category".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_conjunction_and_in_list() {
+        let p = parse_predicate("year >= 2020 AND region IN ('East', 'West')").unwrap();
+        match p {
+            Predicate::And(parts) => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(
+                    parts[1],
+                    Predicate::Comparison { op: CmpOp::In, .. }
+                ));
+            }
+            other => panic!("expected And, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_bool_literal() {
+        assert_eq!(parse_predicate("true").unwrap(), Predicate::LitBool(true));
+    }
+
+    #[test]
+    fn rejects_disjunction_and_garbage() {
+        assert!(parse_predicate("a = 1 OR b = 2").is_err());
+        assert!(parse_predicate("").is_err());
+        assert!(parse_predicate("category ==").is_err());
+        assert!(parse_predicate("region IN ()").is_err());
+    }
+}

@@ -10,6 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod rbac;
+
 /// Placeholder error type for this crate. Validation/loader variants land
 /// with Steps 1.3 (`PLAN.md`).
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +46,11 @@ pub struct ValidationError {
 
 impl ValidationError {
     fn new(rule: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { rule, path: path.into(), message: message.into() }
+        Self {
+            rule,
+            path: path.into(),
+            message: message.into(),
+        }
     }
 }
 
@@ -200,7 +206,9 @@ impl SemanticModel {
         })?;
         let errors = validate_cube(&file.cube);
         if errors.is_empty() {
-            Ok(Self { cubes: vec![file.cube] })
+            Ok(Self {
+                cubes: vec![file.cube],
+            })
         } else {
             Err(Error::Validation(errors))
         }
@@ -248,7 +256,8 @@ impl Cube {
 
     /// Levels of a hierarchy (what member enumeration walks in Phase 3).
     pub fn levels(&self, dimension: &str, hierarchy: &str) -> Option<&[Level]> {
-        self.hierarchy(dimension, hierarchy).map(|h| h.levels.as_slice())
+        self.hierarchy(dimension, hierarchy)
+            .map(|h| h.levels.as_slice())
     }
 
     /// All roles defined on this cube.
@@ -264,7 +273,7 @@ impl Cube {
     /// Raw row-security predicate for a role, if it has one.
     ///
     /// Returns `None` both when the role is unknown and when it is
-    /// unrestricted — Step 1.5 splits those cases (default-deny).
+    /// unrestricted — use [`Cube::access`] when the distinction matters.
     /// The predicate is returned, never enforced, here: enforcement
     /// happens in Phase 2 at OLAP-IR injection (ADR-0001).
     pub fn row_predicate(&self, role: &str) -> Option<&str> {
@@ -272,6 +281,13 @@ impl Cube {
             .row_security
             .as_ref()
             .map(|rs| rs.predicate.as_str())
+    }
+
+    /// Resolve what `role` may see: [`rbac::Access::Unrestricted`],
+    /// [`rbac::Access::Restricted`], or [`rbac::Access::Deny`]
+    /// (default-deny for unknown roles and unparseable predicates).
+    pub fn access(&self, role: &str) -> rbac::Access {
+        rbac::access(self, role)
     }
 }
 
@@ -305,9 +321,27 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
 
     // Unique names per scope.
     for (rule, names) in [
-        ("unique-measure-names", cube.measures.iter().map(|m| m.name.as_str()).collect::<Vec<_>>()),
-        ("unique-dimension-names", cube.dimensions.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()),
-        ("unique-role-names", cube.roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>()),
+        (
+            "unique-measure-names",
+            cube.measures
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "unique-dimension-names",
+            cube.dimensions
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "unique-role-names",
+            cube.roles
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+        ),
     ] {
         let mut seen = std::collections::HashSet::new();
         for name in names {
@@ -324,7 +358,11 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
     for m in &cube.measures {
         let where_ = at(&format!("measure '{}'", m.name));
         if m.calculated {
-            if m.expression.as_ref().map(|e| e.trim().is_empty()).unwrap_or(true) {
+            if m.expression
+                .as_ref()
+                .map(|e| e.trim().is_empty())
+                .unwrap_or(true)
+            {
                 errors.push(ValidationError::new(
                     "calculated-requires-expression",
                     where_.clone(),
@@ -339,7 +377,11 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
                 ));
             }
         } else {
-            if m.column.as_ref().map(|c| c.trim().is_empty()).unwrap_or(true) {
+            if m.column
+                .as_ref()
+                .map(|c| c.trim().is_empty())
+                .unwrap_or(true)
+            {
                 errors.push(ValidationError::new(
                     "plain-requires-column",
                     where_.clone(),
@@ -359,7 +401,11 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
     for d in &cube.dimensions {
         let dw = at(&format!("dimension '{}'", d.name));
         if d.table.trim().is_empty() {
-            errors.push(ValidationError::new("required-dim-table", dw.clone(), "dimension must declare a table"));
+            errors.push(ValidationError::new(
+                "required-dim-table",
+                dw.clone(),
+                "dimension must declare a table",
+            ));
         }
         if d.join.fact_column.trim().is_empty() || d.join.dim_column.trim().is_empty() {
             errors.push(ValidationError::new(
@@ -399,11 +445,15 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
 
     for r in &cube.roles {
         if let Some(rs) = &r.row_security {
-            if !cube.dimensions.iter().any(|d| d.name == rs.dimension) {
+            let dim_exists = cube.dimensions.iter().any(|d| d.name == rs.dimension);
+            if !dim_exists {
                 errors.push(ValidationError::new(
                     "role-dimension-exists",
                     at(&format!("role '{}'", r.name)),
-                    format!("row_security.dimension '{}' names no dimension of this cube", rs.dimension),
+                    format!(
+                        "row_security.dimension '{}' names no dimension of this cube",
+                        rs.dimension
+                    ),
                 ));
             }
             if rs.predicate.trim().is_empty() {
@@ -411,6 +461,15 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
                     "role-predicate-required",
                     at(&format!("role '{}'", r.name)),
                     "row_security rules must carry a predicate (fail-safe: never silent unfiltered)",
+                ));
+            } else if dim_exists {
+                // Grammar + attribute scope (Step 1.5). Skipped when the
+                // dimension itself is unknown to avoid double-reporting.
+                errors.extend(rbac::validate_predicate(
+                    cube,
+                    &r.name,
+                    &rs.dimension,
+                    &rs.predicate,
                 ));
             }
         }
@@ -459,8 +518,14 @@ mod tests {
                 hierarchies: vec![Hierarchy {
                     name: "Product".to_string(),
                     levels: vec![
-                        Level { name: "Category".to_string(), column: "category".to_string() },
-                        Level { name: "Product Name".to_string(), column: "name".to_string() },
+                        Level {
+                            name: "Category".to_string(),
+                            column: "category".to_string(),
+                        },
+                        Level {
+                            name: "Product Name".to_string(),
+                            column: "name".to_string(),
+                        },
                     ],
                 }],
             }],

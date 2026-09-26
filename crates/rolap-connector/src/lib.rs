@@ -6,6 +6,8 @@
 
 use async_trait::async_trait;
 
+pub mod backends;
+
 /// Errors surfaced by connector implementations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

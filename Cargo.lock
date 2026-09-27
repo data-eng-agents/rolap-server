@@ -3467,6 +3467,8 @@ dependencies = [
  "reqwest",
  "rolap-connector",
  "rolap-ir",
+ "rolap-mdx",
+ "rolap-semantic",
  "rolap-sql",
  "serde",
  "serde_json",

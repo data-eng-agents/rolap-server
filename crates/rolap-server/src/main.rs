@@ -5,14 +5,17 @@
 //! process. See `docs/ARCHITECTURE.md#2-system-topology` and
 //! `docs/OBSERVABILITY.md` for the full picture.
 //!
-//! Scaffold only: serves a health check on `/healthz`, stubs the `/xmla`
-//! route, and opens the default query-log sink so the wiring point exists
-//! before `rolap-xmla` has anything to log. Real wiring lands per
-//! `docs/ROADMAP.md`.
+//! Phase 3 Step 3.5: the `/xmla` route is now the real
+//! `rolap_xmla::routes::router` (Discover + Execute). The query-log sink
+//! is opened and wired into tracing; passing it into the request handler
+//! lands with the audit phase.
 
 use axum::{routing::get, Router};
 use rolap_audit::{QueryLogSink, TursoSink};
+use rolap_xmla::routes;
 use std::sync::Arc;
+
+mod pipeline;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,15 +37,20 @@ async fn main() -> anyhow::Result<()> {
     };
     let _ = query_log; // TODO: pass into rolap-xmla's request handler once Execute is implemented
 
+    // Build the XMLA app state (schema + connector). Failing fast here is
+    // preferable to serving 500s on every request.
+    let state = crate::pipeline::app_state()?;
+
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route(
-            "/xmla",
-            get(|| async { "rolap: /xmla endpoint not yet implemented (see docs/ROADMAP.md)" }),
-        );
+        .merge(routes::router(state));
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
-    tracing::info!("rolap-server listening on http://0.0.0.0:8080 (xmla endpoint at /xmla)");
+    let port: u16 = std::env::var("ROLAP_SERVER_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8081);
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    tracing::info!("rolap-server listening on http://0.0.0.0:{port} (xmla endpoint at /xmla)");
     axum::serve(listener, app).await?;
     Ok(())
 }

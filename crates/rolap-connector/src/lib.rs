@@ -10,7 +10,9 @@ pub mod backends;
 pub mod clickhouse;
 pub mod duckdb;
 
-pub use backends::Endpoint;
+pub use backends::{
+    ClickHouseConnector, DorisConnector, DuckDBConnector, Endpoint, StarRocksConnector,
+};
 
 /// Errors surfaced by connector implementations.
 #[derive(Debug, thiserror::Error)]

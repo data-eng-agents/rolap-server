@@ -20,3 +20,4 @@ rolap-ir = { path = "../rolap-ir" }
 rolap-semantic = { path = "../rolap-semantic" }
 rolap-sql = { path = "../rolap-sql" }
 rolap-connector = { path = "../rolap-connector" }
+rolap-xmla = { path = "../rolap-xmla" }

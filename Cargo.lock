@@ -3340,6 +3340,7 @@ dependencies = [
  "rolap-mdx",
  "rolap-semantic",
  "rolap-sql",
+ "rolap-xmla",
  "tokio",
  "tracing",
  "tracing-subscriber",

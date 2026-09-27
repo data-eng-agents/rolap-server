@@ -1,8 +1,8 @@
 //! MDX Lexer using logos.
 
 use logos::Logos;
-use serde::{Deserialize, Serialize};
 use ordered_float::NotNan;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Token kinds for MDX v1 grammar.
@@ -155,23 +155,22 @@ impl fmt::Display for Token {
 
 impl Token {
     pub fn new(kind: TokenKind, start: usize, end: usize) -> Self {
-        Self { kind, span: (start, end) }
+        Self {
+            kind,
+            span: (start, end),
+        }
     }
 }
 
 /// Lexer that produces Tokens with span information.
 pub struct Lexer<'a> {
-    input: &'a str,
     lexer: logos::Lexer<'a, TokenKind>,
-    offset: usize,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(input: &'a str) -> Self {
         Self {
-            input,
             lexer: TokenKind::lexer(input),
-            offset: 0,
         }
     }
 }
@@ -256,7 +255,9 @@ mod tests {
         let input = "[Time].[1997].[Q1] Sales Amount";
         let tokens: Vec<_> = Lexer::new(input).collect();
         // Should tokenize as identifiers and brackets
-        assert!(tokens.iter().any(|t| matches!(t.kind, TokenKind::Identifier(_))));
+        assert!(tokens
+            .iter()
+            .any(|t| matches!(t.kind, TokenKind::Identifier(_))));
     }
 
     #[test]
@@ -270,11 +271,11 @@ mod tests {
 
     #[test]
     fn test_numbers() {
-        let input = "42 3.14 -10";
+        let input = "42 2.5 -10";
         let tokens: Vec<_> = Lexer::new(input).collect();
         assert_eq!(tokens.len(), 3);
         assert!(matches!(tokens[0].kind, TokenKind::Integer(42)));
-        assert!(matches!(tokens[1].kind, TokenKind::Float(n) if n.into_inner() == 3.14));
+        assert!(matches!(tokens[1].kind, TokenKind::Float(n) if n.into_inner() == 2.5));
         assert!(matches!(tokens[2].kind, TokenKind::Integer(-10)));
     }
 }

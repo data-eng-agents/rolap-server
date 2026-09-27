@@ -24,6 +24,8 @@ fn kw(kind: TokenKind) -> impl Parser<Token, (), Error = ParserError> {
 }
 
 /// A name part inside brackets: identifier, number, or quoted string.
+/// Multi-word names (`[Store Sales]`) arrive as separate tokens and are
+/// joined by the caller.
 fn name_part() -> impl Parser<Token, String, Error = ParserError> {
     select_token(|t| {
         matches!(
@@ -45,7 +47,11 @@ fn bracketed_name() -> impl Parser<Token, String, Error = ParserError> {
         .map(|parts| parts.join(" "))
 }
 
-fn build_ref(segments: Vec<String>) -> MemberReference {
+/// Assemble segments into a canonical member ref.
+/// `[A]` → dimension only; `[A].[B]` → dimension + level; longer paths
+/// split hierarchy (`segments[1]`) from trailing level. Ambiguous by design —
+/// the resolver (Phase 2.2) disambiguates against the semantic model.
+fn build_ref(segments: Vec<String>, span: crate::error::Span) -> MemberReference {
     let unique_name = segments
         .iter()
         .map(|s| format!("[{s}]"))
@@ -63,21 +69,46 @@ fn build_ref(segments: Vec<String>) -> MemberReference {
         hierarchy,
         level,
         name,
+        span,
     }
 }
 
-/// `[Dim].[Hier].[Member]` → structured ref with canonical unique name.
+/// Byte offsets of `[` / `]` (the lexer records byte spans on every token).
+/// Used to give member refs and cube names source-accurate spans for
+/// resolver errors (SPEC §1.3).
+fn lbrack_pos() -> impl Parser<Token, usize, Error = ParserError> {
+    filter(|t: &Token| t.kind == TokenKind::LBracket).map(|t| t.span.0)
+}
+
+fn rbrack_pos() -> impl Parser<Token, usize, Error = ParserError> {
+    filter(|t: &Token| t.kind == TokenKind::RBracket).map(|t| t.span.1)
+}
+
+/// Bracketed name plus its byte span: `[ Foo ]` → `("Foo", start, end)`.
+fn bracketed_name_spanned() -> impl Parser<Token, (String, usize, usize), Error = ParserError> {
+    lbrack_pos()
+        .then(name_part().repeated().at_least(1).map(|p| p.join(" ")))
+        .then(rbrack_pos())
+        .map(|((start, name), end)| (name, start, end))
+}
+
+/// `[Dim].[Hier].[Member]` → structured ref with canonical unique name
+/// and source byte span.
 fn member_ref() -> impl Parser<Token, MemberReference, Error = ParserError> {
-    bracketed_name()
+    bracketed_name_spanned()
         .then(
             kw(TokenKind::Dot)
-                .ignore_then(bracketed_name())
+                .ignore_then(bracketed_name_spanned())
                 .repeated(),
         )
-        .map(|(first, rest)| {
+        .map(|((first, start, _), rest)| {
             let mut segments = vec![first];
-            segments.extend(rest);
-            build_ref(segments)
+            let mut end = start;
+            for (name, _, e) in rest {
+                end = e;
+                segments.push(name);
+            }
+            build_ref(segments, crate::error::Span::new(start, end, 0, 0))
         })
 }
 
@@ -91,21 +122,19 @@ fn string_lit() -> impl Parser<Token, String, Error = ParserError> {
     })
     .map(|s| {
         let s = s.trim();
-        s.trim_matches(|c| c == '\'' || c == '"')
-            .replace("''", "'")
+        s.trim_matches(|c| c == '\'' || c == '"').replace("''", "'")
     })
 }
 
 /// Non-negative integer literal.
 fn integer_u32() -> impl Parser<Token, u32, Error = ParserError> {
-    filter(|t: &Token| matches!(t.kind, TokenKind::Integer(i) if i >= 0))
-        .map(|t| match t.kind {
-            TokenKind::Integer(i) => i as u32,
-            _ => unreachable!(),
-        })
+    filter(|t: &Token| matches!(t.kind, TokenKind::Integer(i) if i >= 0)).map(|t| match t.kind {
+        TokenKind::Integer(i) => i as u32,
+        _ => unreachable!(),
+    })
 }
 
-/// Axis keyword or number.
+/// Axis keyword (`COLUMNS`/`ROWS`/…) or number (`ON 0`, `ON 1`).
 fn axis_name_p() -> impl Parser<Token, AxisName, Error = ParserError> {
     kw(TokenKind::Columns)
         .to(AxisName::Columns)
@@ -116,7 +145,7 @@ fn axis_name_p() -> impl Parser<Token, AxisName, Error = ParserError> {
         .or(integer_u32().map(AxisName::Number))
 }
 
-/// ORDER direction keyword.
+/// ORDER direction keyword (`ASC`/`DESC`/`BASC`/`BDESC`).
 fn order_dir_p() -> impl Parser<Token, OrderDirection, Error = ParserError> {
     kw(TokenKind::Asc)
         .to(OrderDirection::Asc)
@@ -125,6 +154,7 @@ fn order_dir_p() -> impl Parser<Token, OrderDirection, Error = ParserError> {
         .or(kw(TokenKind::BDesc).to(OrderDirection::BDesc))
 }
 
+/// Comparison operator for `Filter()` predicates (`=`, `<>`, `<`, `<=`, `>`, `>=`).
 fn cmp_op_p() -> impl Parser<Token, &'static str, Error = ParserError> {
     kw(TokenKind::Eq)
         .to("=")
@@ -135,6 +165,7 @@ fn cmp_op_p() -> impl Parser<Token, &'static str, Error = ParserError> {
         .or(kw(TokenKind::Gt).to(">"))
 }
 
+/// Arithmetic operator for `WITH MEMBER` expressions (`+`, `-`, `*`, `/`).
 fn arith_op_p() -> impl Parser<Token, &'static str, Error = ParserError> {
     kw(TokenKind::Plus)
         .to("+")
@@ -166,29 +197,28 @@ fn filter_pred_p() -> impl Parser<Token, String, Error = ParserError> {
     member_ref()
         .then(cmp_op_p())
         .then(string_lit().or(select_token(|t| {
-            matches!(
-                t.kind,
-                TokenKind::Integer(_) | TokenKind::Float(_)
-            )
+            matches!(t.kind, TokenKind::Integer(_) | TokenKind::Float(_))
         })))
         .map(|((m, op), lit)| format!("{} {} {}", m.unique_name, op, lit))
 }
 
-/// Bracketed compound name for WITH MEMBER definitions.
+/// Bracketed compound name for WITH MEMBER definitions
+/// (`[Measures].[Profit]` → `["Measures", "Profit"]`).
 fn compound_segments() -> impl Parser<Token, Vec<String>, Error = ParserError> {
-    bracketed_name().then(
-        kw(TokenKind::Dot)
-            .ignore_then(bracketed_name())
-            .repeated(),
-    )
-    .map(|(first, rest)| {
-        let mut v = vec![first];
-        v.extend(rest);
-        v
-    })
+    bracketed_name()
+        .then(kw(TokenKind::Dot).ignore_then(bracketed_name()).repeated())
+        .map(|(first, rest)| {
+            let mut v = vec![first];
+            v.extend(rest);
+            v
+        })
 }
 
 /// Main parser entry: full v1 SELECT statement.
+///
+/// Grammar: `[WITH ...] SELECT <axes> FROM <cube> [WHERE <slicer>] [CELL PROPERTIES ...]`
+/// Each axis is `[NON EMPTY] <set> ON <axis-name>`. Returns recoverable
+/// errors with byte spans via `parse_recovery`.
 pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
     // Recursive set-expression core (self-reference via `recursive`).
     let set_expr = recursive(|set_expr| {
@@ -226,9 +256,7 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
             )
             .then_ignore(kw(TokenKind::RParen))
             .map(|members| {
-                SetExpression::Tuple(
-                    members.into_iter().map(TupleMember::Member).collect(),
-                )
+                SetExpression::Tuple(members.into_iter().map(TupleMember::Member).collect())
             });
 
         // CrossJoin(s1, s2, ...).
@@ -326,14 +354,12 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
             .ignore_then(kw(TokenKind::Empty))
             .ignore_then(kw(TokenKind::LParen))
             .ignore_then(
-                set_expr
-                    .clone()
-                    .then(
-                        kw(TokenKind::Comma)
-                            .ignore_then(member_ref())
-                            .map(|m| m.unique_name)
-                            .or_not(),
-                    ),
+                set_expr.clone().then(
+                    kw(TokenKind::Comma)
+                        .ignore_then(member_ref())
+                        .map(|m| m.unique_name)
+                        .or_not(),
+                ),
             )
             .then_ignore(kw(TokenKind::RParen))
             .map(|(set, measure)| SetExpression::NonEmpty {
@@ -366,41 +392,20 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
             .or(tuple)
             .or(set_literal)
             .or(member_or_suffix)
+            .labelled("set expression")
     });
 
     // WITH MEMBER name AS expr [, FORMAT_STRING = '...'] [, SOLVE_ORDER = n].
     // WITH SET is out of v1 scope (SPEC §4): rejected loudly below.
+    // First item carries the leading WITH; later items reuse with_member_tail().
     let with_member = kw(TokenKind::With)
         .ignore_then(kw(TokenKind::Member))
-        .ignore_then(compound_segments().map(MemberName::new))
-        .then_ignore(kw(TokenKind::As))
-        .then(with_expr_p())
-        .then(
-            kw(TokenKind::Comma)
-                .ignore_then(kw(TokenKind::FormatString))
-                .ignore_then(kw(TokenKind::Eq))
-                .ignore_then(string_lit())
-                .or_not(),
-        )
-        .then(
-            kw(TokenKind::Comma)
-                .ignore_then(kw(TokenKind::SolveOrder))
-                .ignore_then(kw(TokenKind::Eq))
-                .ignore_then(integer_u32())
-                .map(|n| n as i32)
-                .or_not(),
-        )
-        .map(|(((name, expression), format_string), solve_order)| WithItem::Member {
-            name,
-            expression,
-            format_string,
-            solve_order,
-        });
+        .ignore_then(with_member_tail());
 
     let with_clause = with_member
         .then(
             kw(TokenKind::Comma)
-                .ignore_then(with_member_second())
+                .ignore_then(with_member_tail())
                 .repeated()
                 .collect::<Vec<_>>(),
         )
@@ -408,7 +413,8 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
             let mut items = vec![first];
             items.extend(rest);
             WithClause { items }
-        });
+        })
+        .labelled("WITH clause");
 
     // Axis: [NON EMPTY] set ON name.
     let axis_spec = kw(TokenKind::Non)
@@ -423,21 +429,26 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
             non_empty,
             set_expression,
             axis_name,
-        });
+        })
+        .labelled("axis specification");
 
-    let from_clause = bracketed_name().map(FromClause::Cube);
+    let from_clause = bracketed_name_spanned()
+        .map(|(name, start, end)| FromClause::Cube {
+            name,
+            span: crate::error::Span::new(start, end, 0, 0),
+        })
+        .labelled("FROM clause");
 
     let where_clause = kw(TokenKind::Where)
         .ignore_then(set_expr.clone())
-        .map(|set_expression| WhereClause { set_expression });
+        .map(|set_expression| WhereClause { set_expression })
+        .labelled("WHERE slicer");
 
     let cell_properties = kw(TokenKind::Cell)
         .ignore_then(kw(TokenKind::Properties))
         .ignore_then(
             bracketed_name()
-                .or(select_token(|t| {
-                    matches!(t.kind, TokenKind::Identifier(_))
-                }))
+                .or(select_token(|t| matches!(t.kind, TokenKind::Identifier(_))))
                 .separated_by(kw(TokenKind::Comma))
                 .collect::<Vec<_>>(),
         )
@@ -470,11 +481,13 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
         )
 }
 
-/// Second-and-later WITH MEMBER items (same shape, no leading WITH).
-/// WITH SET items are rejected: out of v1 scope (SPEC §4).
-fn with_member_second() -> impl Parser<Token, WithItem, Error = ParserError> {
-    kw(TokenKind::Member)
-        .ignore_then(compound_segments().map(MemberName::new))
+/// Shared tail of a WITH MEMBER item: `name AS expr [, FORMAT_STRING ...]
+/// [, SOLVE_ORDER ...]`. Used for the first item (after WITH MEMBER) and
+/// any comma-separated followers. WITH SET items are rejected outright:
+/// out of v1 scope (SPEC §4).
+fn with_member_tail() -> impl Parser<Token, WithItem, Error = ParserError> {
+    compound_segments()
+        .map(MemberName::new)
         .then_ignore(kw(TokenKind::As))
         .then(with_expr_p())
         .then(
@@ -492,12 +505,15 @@ fn with_member_second() -> impl Parser<Token, WithItem, Error = ParserError> {
                 .map(|n| n as i32)
                 .or_not(),
         )
-        .map(|(((name, expression), format_string), solve_order)| WithItem::Member {
-            name,
-            expression,
-            format_string,
-            solve_order,
-        })
+        .map(
+            |(((name, expression), format_string), solve_order)| WithItem::Member {
+                name,
+                expression,
+                format_string,
+                solve_order,
+            },
+        )
+        .labelled("WITH MEMBER definition")
 }
 
 fn select_token<F>(predicate: F) -> impl Parser<Token, String, Error = ParserError>

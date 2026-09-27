@@ -1,7 +1,6 @@
 //! Error types with span tracking for MDX parser.
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 /// Byte offset + line/column position in source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,7 +13,12 @@ pub struct Span {
 
 impl Span {
     pub fn new(start: usize, end: usize, line: usize, column: usize) -> Self {
-        Self { start, end, line, column }
+        Self {
+            start,
+            end,
+            line,
+            column,
+        }
     }
 
     pub fn merge(&self, other: Span) -> Span {
@@ -31,7 +35,10 @@ impl Span {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MdxErrorKind {
     /// Unexpected token encountered.
-    UnexpectedToken { expected: Vec<String>, found: String },
+    UnexpectedToken {
+        expected: Vec<String>,
+        found: String,
+    },
     /// Unexpected end of input.
     UnexpectedEof,
     /// Invalid identifier.
@@ -45,7 +52,11 @@ pub enum MdxErrorKind {
     /// Expected a specific token.
     ExpectedToken { expected: String, found: String },
     /// Invalid function argument count.
-    InvalidArgCount { function: String, expected: usize, found: usize },
+    InvalidArgCount {
+        function: String,
+        expected: usize,
+        found: usize,
+    },
     /// Custom message.
     Custom(String),
 }

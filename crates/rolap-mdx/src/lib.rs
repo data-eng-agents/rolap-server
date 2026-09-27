@@ -10,10 +10,6 @@
 //! ```
 
 use chumsky::prelude::*;
-use logos::Logos;
-use serde::{Deserialize, Serialize};
-use std::fmt;
-use thiserror::Error;
 
 pub mod ast;
 pub mod error;
@@ -22,7 +18,7 @@ pub mod parser;
 
 pub use ast::*;
 pub use error::{MdxError, MdxErrorKind, Span};
-pub use lexer::{Token, TokenKind, Lexer};
+pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::parser;
 
 /// Parse an MDX query string into an AST.
@@ -34,9 +30,17 @@ pub fn parse_mdx(input: &str) -> Result<SelectStatement, Vec<MdxError>> {
         if errors.is_empty() {
             Ok(ast)
         } else {
-            Err(errors.into_iter().map(|e| MdxError::custom(e.to_string(), Span::new(e.span().start, e.span().end, 0, 0))).collect())
+            Err(errors
+                .into_iter()
+                .map(|e| {
+                    MdxError::custom(e.to_string(), Span::new(e.span().start, e.span().end, 0, 0))
+                })
+                .collect())
         }
     } else {
-        Err(errors.into_iter().map(|e| MdxError::custom(e.to_string(), Span::new(e.span().start, e.span().end, 0, 0))).collect())
+        Err(errors
+            .into_iter()
+            .map(|e| MdxError::custom(e.to_string(), Span::new(e.span().start, e.span().end, 0, 0)))
+            .collect())
     }
 }

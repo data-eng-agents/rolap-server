@@ -11,6 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::Span;
+
 /// Top-level MDX SELECT statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelectStatement {
@@ -85,7 +87,7 @@ impl AxisName {
 /// FROM clause - cube or subquery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FromClause {
-    Cube(String),
+    Cube { name: String, span: Span },
     Subquery(Box<SelectStatement>),
 }
 
@@ -110,10 +112,6 @@ pub struct MemberName {
 impl MemberName {
     pub fn new(segments: Vec<String>) -> Self {
         Self { segments }
-    }
-
-    pub fn to_string(&self) -> String {
-        self.segments.join(".")
     }
 }
 
@@ -177,7 +175,9 @@ pub enum SetExpression {
     CalculatedMember(String),
 }
 
-/// Member reference: [Dimension].[Hierarchy].[Level].[Member] or just [Member]
+/// Member reference: [Dimension].[Hierarchy].[Level].[Member] or just [Member].
+/// Carries its source `Span` so the resolver can report `UnknownMember`
+/// at the right position (SPEC §1.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemberReference {
     pub unique_name: String,
@@ -185,6 +185,7 @@ pub struct MemberReference {
     pub hierarchy: Option<String>,
     pub level: Option<String>,
     pub name: String,
+    pub span: Span,
 }
 
 impl MemberReference {
@@ -195,6 +196,7 @@ impl MemberReference {
             hierarchy: None,
             level: None,
             name: String::new(),
+            span: Span::new(0, 0, 0, 0),
         }
     }
 }
@@ -221,6 +223,252 @@ pub struct FilterPredicate {
     pub expression: String,
 }
 
+// ── Canonical Display (round-trip: parse → Display → parse ≡) ─────────
+
+use std::fmt;
+
+fn bracketed(name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "[{name}]")
+}
+
+impl fmt::Display for SelectStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(with) = &self.with_clause {
+            write!(f, "{with} ")?;
+        }
+        write!(f, "{}", self.select)
+    }
+}
+
+impl fmt::Display for WithClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WITH ")?;
+        for (i, item) in self.items.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{item}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for WithItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WithItem::Member {
+                name,
+                expression,
+                format_string,
+                solve_order,
+            } => {
+                write!(f, "MEMBER {name} AS {expression}")?;
+                if let Some(fmt_str) = format_string {
+                    write!(f, ", FORMAT_STRING = '{fmt_str}'")?;
+                }
+                if let Some(n) = solve_order {
+                    write!(f, ", SOLVE_ORDER = {n}")?;
+                }
+                Ok(())
+            }
+            WithItem::Set { name, expression } => {
+                write!(f, "SET {name} AS {expression}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for SelectBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SELECT ")?;
+        for (i, axis) in self.axes.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{axis}")?;
+        }
+        write!(f, " FROM {}", self.from)?;
+        if let Some(w) = &self.where_clause {
+            write!(f, " {w}")?;
+        }
+        if let Some(c) = &self.cell_properties {
+            write!(f, " {c}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for AxisSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.non_empty {
+            write!(f, "NON EMPTY ")?;
+        }
+        write!(f, "{} ON {}", self.set_expression, self.axis_name)
+    }
+}
+
+impl fmt::Display for AxisName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AxisName::Columns => write!(f, "COLUMNS"),
+            AxisName::Rows => write!(f, "ROWS"),
+            AxisName::Page => write!(f, "PAGE"),
+            AxisName::Chapter => write!(f, "CHAPTER"),
+            AxisName::Sections => write!(f, "SECTIONS"),
+            AxisName::Number(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl fmt::Display for FromClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FromClause::Cube { name, .. } => bracketed(name, f),
+            FromClause::Subquery(q) => write!(f, "( {q} )"),
+        }
+    }
+}
+
+impl fmt::Display for WhereClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WHERE {}", self.set_expression)
+    }
+}
+
+impl fmt::Display for CellProperties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CELL PROPERTIES ")?;
+        for (i, p) in self.properties.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{p}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for MemberName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, s) in self.segments.iter().enumerate() {
+            if i > 0 {
+                write!(f, ".")?;
+            }
+            bracketed(s, f)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for MemberReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.unique_name)
+    }
+}
+
+impl fmt::Display for TupleMember {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TupleMember::Member(m) => write!(f, "{m}"),
+            TupleMember::Calculated(name) => write!(f, "{name}"),
+        }
+    }
+}
+
+impl fmt::Display for OrderDirection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OrderDirection::Asc => write!(f, "ASC"),
+            OrderDirection::Desc => write!(f, "DESC"),
+            OrderDirection::BAsc => write!(f, "BASC"),
+            OrderDirection::BDesc => write!(f, "BDESC"),
+        }
+    }
+}
+
+impl fmt::Display for SetExpression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SetExpression::Members {
+                dimension,
+                hierarchy,
+                level,
+            } => {
+                bracketed(dimension, f)?;
+                if let Some(h) = hierarchy {
+                    write!(f, ".")?;
+                    bracketed(h, f)?;
+                }
+                if let Some(l) = level {
+                    write!(f, ".")?;
+                    bracketed(l, f)?;
+                }
+                write!(f, ".MEMBERS")
+            }
+            SetExpression::Children { member, .. } => write!(f, "{member}.Children"),
+            SetExpression::CrossJoin(sets) => {
+                write!(f, "CrossJoin(")?;
+                for (i, s) in sets.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{s}")?;
+                }
+                write!(f, ")")
+            }
+            SetExpression::Filter { set, predicate } => {
+                write!(f, "Filter({set}, {})", predicate.expression)
+            }
+            SetExpression::Order {
+                set,
+                expression,
+                direction,
+                ..
+            } => write!(f, "Order({set}, {expression}, {direction})"),
+            SetExpression::TopCount {
+                set,
+                count,
+                measure,
+            } => {
+                write!(f, "TopCount({set}, {count}, {measure})")
+            }
+            SetExpression::DrilldownLevel { set, level } => {
+                write!(f, "DrilldownLevel({set}, {level})")
+            }
+            SetExpression::NonEmpty { set, measure } => {
+                write!(f, "NonEmpty({set}")?;
+                if let Some(m) = measure {
+                    write!(f, ", {m}")?;
+                }
+                write!(f, ")")
+            }
+            SetExpression::Member(m) => write!(f, "{m}"),
+            SetExpression::Tuple(members) => {
+                write!(f, "(")?;
+                for (i, m) in members.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{m}")?;
+                }
+                write!(f, ")")
+            }
+            SetExpression::SetLiteral(sets) => {
+                write!(f, "{{")?;
+                for (i, s) in sets.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{s}")?;
+                }
+                write!(f, "}}")
+            }
+            SetExpression::NamedSet(name) => write!(f, "{name}"),
+            SetExpression::CalculatedMember(name) => write!(f, "{name}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,8 +483,12 @@ mod tests {
 
     #[test]
     fn test_member_name() {
-        let m = MemberName::new(vec!["Time".to_string(), "1997".to_string(), "Q1".to_string()]);
-        assert_eq!(m.to_string(), "Time.1997.Q1");
+        let m = MemberName::new(vec![
+            "Time".to_string(),
+            "1997".to_string(),
+            "Q1".to_string(),
+        ]);
+        assert_eq!(m.to_string(), "[Time].[1997].[Q1]");
     }
 
     #[test]
@@ -259,6 +511,7 @@ mod tests {
             hierarchy: None,
             level: Some("Quarter".to_string()),
             name: "Q1".to_string(),
+            span: crate::error::Span::new(10, 28, 0, 0),
         };
         assert_eq!(m.unique_name, "[Time].[1997].[Q1]");
     }

@@ -1,146 +1,106 @@
-# PLAN.md — Phase 1: Semantic foundation
+# PLAN.md — Phase 2: MDX + OLAP IR
 
-This is the actionable build plan for **Phase 1** (`docs/ROADMAP.md`):
-schema parsing, RBAC model, and connector scaffolding — no MDX, no XMLA,
-no query execution yet. For what "done" means, see [`SPEC.md`](SPEC.md).
+This is the actionable build plan for Phase 2 (`docs/ROADMAP.md`):
+MDX lexer/parser → semantic resolver → OLAP IR → security predicate injection.
+For what "done" means, see [`SPEC.md`](SPEC.md).
 
 Read first: `AGENTS.md` (§0 for this machine's verified environment),
-`docs/ARCHITECTURE.md` (§3.3–§3.6), `docs/SPEC.md` (§2.13: YAML-first
-schemas), `crates/rolap-test-harness/PLAN.md` (how Step 0 got built).
+`docs/ARCHITECTURE.md` §3.2–§3.3, `docs/SPEC.md` §4–§5,
+`docs/TESTING.md` §2–§4, `crates/rolap-test-harness/PLAN.md`.
 
-## Current state (honest inventory, 2026-09-26)
+> ** Gianluca: MDX grammar reference only — [`dax-rs`](https://github.com/daxrs/dax-rs)
+> `mdx.pest` informed our grammar scope. Do not copy (AGPL-3.0 vs our
+> Apache-2.0). Our parser is `chumsky` + `logos` with its own AST/IR.
+
+## Current state (honest inventory, 2026-09-27)
 
 | Piece | Status |
-|---|---|
-| `crates/*` (13 crates) | Stubs only: `lib.rs`/`main.rs` with placeholder `Error`, real `Cargo.toml` deps |
-| `schemas/examples/sales_cube.yaml` | Illustrative example (cube, measures, 2 dims, 1 role with `predicate: "true"` TODO) — **not validated by any parser** |
-| `test-workspace/` | **Live Step-0 implementation, green**: compose stack (eMondrian/MySQL/ClickHouse/DuckDB), 20 passing harness tests, 9 golden files, 16-file MDX seed corpus, working Excel workbook |
-| `crates/rolap-test-harness/` | Empty stub (lib + test-file skeletons). The working harness lives in `test-workspace/` instead — see "Harness question" below |
-| `docker/` | Scaffold placeholders (`docker-compose.dev.yml`, test compose, Dockerfiles). The working equivalents live in `test-workspace/` |
-| `sample-data/`, `emondrian-config/`, `tests/` | READMEs/placeholders (`.gitkeep` corpus). Real fixtures live in `test-workspace/` |
-| `.github/` | **Missing** (moved to `test-workspace/.github`, inactive there). No root CI yet |
-| WSL `rolap` distro | Does not exist; all work so far is Windows-native (see `AGENTS.md` §0) |
+|-------|--------|
+| `crates/rolap-mdx` | Lexer (`logos`, 40+ tokens) + AST types + minimal parser compile; 11 tests green. Full v1 grammar NOT yet parsed |
+| `crates/rolap-ir` | Stub (`lib.rs` with `NotImplemented` error) |
+| `crates/rolap-semantic` | **Complete** — types, loader, validator, query API, RBAC predicate AST + default-deny access. 23 tests green |
+| `crates/rolap-sql` | Stub (Phase 3) |
+| `crates/rolap-test-harness` | Scaffold with `capture_*`/`compat_*`; compiles, smoke tests need scaffold stack |
+| `test-workspace/` | Live Step-0 env: 20 green tests, 9 golden snapshots |
+| MDX corpus | **16** hand-authored seed cases in `test-workspace/tests/mdx/` (labeled `# seed`) — the single source of truth for Phase 2. Scaffold's 9 older copies stay frozen (ADR-0004) |
 
-## Steps
+## Step 2.0 — Cargo + module setup (do first)
 
-### Step 1.1 — Root CI + lint baseline
+1. Root `Cargo.toml`: `rolap-mdx`, `rolap-ir` already in workspace `members` ✓ (verify).
+2. `crates/rolap-mdx/Cargo.toml`: `logos`, `chumsky`, `thiserror`, `serde`, `serde_json`, `ordered-float` (for `Hash` on float tokens), `insta` (dev), `rolap-semantic` (dev).
+3. `crates/rolap-ir/Cargo.toml`: `rolap-mdx` (path), `rolap-semantic` (path), `thiserror`, `serde`, `serde_json`, `insta`.
+4. `test-workspace/Cargo.toml` dev-deps: add `rolap-mdx`, `rolap-ir` (path `../crates/...`) for the integration test.
+5. Module layout:
+   - `rolap-mdx`: `lib.rs` (re-exports + `parse_mdx`), `lexer.rs`, `ast.rs`, `error.rs` (`Span`, `MdxError`), `parser.rs`.
+   - `rolap-ir`: `lib.rs` (re-exports), `olap.rs` (OLAP IR types), `resolver.rs` (`Resolver`, `ResolverError`), `normalize.rs` (`normalize_ir` for snapshots).
 
-Create `.github/workflows/ci.yml` (unit `cargo test --workspace`,
-`cargo fmt --check`, `clippy -- -D warnings`, per `docs/TESTING.md` §5).
-Compatibility jobs stay manual/`test-workspace` until Phase 3 — do **not**
-wire golden files into CI yet.
+- **Exit criterion:** `cargo check --workspace` (minus turso-gated crates) green with new deps resolved.
 
-Local toolchain note (verified 2026-09-26): `rolap-server` (via
-`rolap-audit`'s default `turso` feature) needs a C toolchain
-(`turso`/`aegis` build C/C++ via `cc-rs`) that this Windows machine does
-not have — full `cargo check --workspace` fails here on `clang-cl.exe`,
-while `cargo check --workspace --exclude rolap-server --exclude
-rolap-audit` plus `cargo check -p rolap-audit --no-default-features` are
-green. Do **not** "fix" this by dropping the default: the server stub
-deliberately opens the embedded query log (ADR-0003). CI
-(`ubuntu-latest`, has `cc`) is the enforcement point for the full
-workspace; if local Windows builds of the server are needed, install LLVM
-or MSVC Build Tools first.
+## Step 2.1 — `rolap-mdx`: full v1 grammar parser
 
-- **Exit criterion:** a PR touching `crates/` runs lint+unit green.
+**Scope** (per `docs/SPEC.md` §4):
+```
+SELECT <axis_spec> [, <axis_spec>...] FROM <cube> [WHERE <slicer>]
+Members, Children
+CrossJoin, Filter, Order, TopCount, NonEmpty
+WITH MEMBER (basic calculated measures)
+NON EMPTY
+```
 
-### Step 1.2 — `rolap-semantic`: schema model types
+**Out of scope** (`docs/SPEC.md` §6): named sets beyond trivial, MDX scripting, complex recursive calculated members, DAX.
 
-Define the Rust types for cube/dimension/hierarchy/level/measure/
-calculated-member/relationship/role exactly as `schemas/examples/sales_cube.yaml`
-shapes them (that file is the contract, not a sketch — extend it, don't
-drift from it). Closed enums where the domain is closed (`Aggregation`:
-`sum`/`count`/`count_distinct`/`min`/`max`/`avg`; `Relationship`:
-`many_to_one`/`one_to_many`/`one_to_one`).
+**Deliverables**:
+- AST nodes per `SPEC.md` §1.1 (no redundant `FunctionCall` node — functions ARE `SetExpr` variants; `Member` carries `unique_name`; `Tuple` holds members + calculated refs).
+- `chumsky` parser: recursive `set_expr` with correct precedence (functions → member refs → tuples → set literals), axis specs with `non_empty` flag, `WITH MEMBER`/`WITH SET`, `WHERE` slicer, `CELL PROPERTIES` (parsed, stored).
+- `Span` on every AST node (byte offset + line/col) for resolver errors.
+- `Display` (pretty-printer) for round-trip tests.
+- Unit tests: one parser test per seed MDX file (16 files) + negative tests (unclosed brace, unknown axis, bad TopCount arity).
 
-- Test-first: unit tests constructing valid + invalid models.
-- **Exit criterion:** `cargo test -p rolap-semantic` covers every type with
-  at least one positive and one negative case.
+**Test-first**: parser test per seed file before extending grammar to cover it.
 
-### Step 1.3 — `rolap-semantic`: YAML loader + validator
+**Exit criterion**: all 16 seed MDX files parse without error; AST round-trips (`parse → Display → parse` identical); `cargo test -p rolap-mdx` green.
 
-Parse `sales_cube.yaml` into the Step 1.2 types (`serde_yaml`, already a
-dep). Validator rules (additive — each gets its own test):
-unique cube/dimension/level/measure/role names; every `join.fact_column`
-and level/measure `column` non-empty and unique within its table scope;
-`aggregation` from the closed set; calculated measures carry an
-`expression` string (stored opaquely — MDX expression parsing is Phase 2);
-every role's `row_security.dimension` names a real dimension; grain text
-required on the cube.
+## Step 2.2 — `rolap-ir`: OLAP IR types + semantic resolver
 
-- **Exit criterion:** `SemanticModel::load_file("schemas/examples/sales_cube.yaml")`
-  succeeds; a `tests/` fixture with 5+ broken schemas fails with a message
-  naming the exact rule violated (cf. `docs/TESTING.md` test-first rule).
+**OLAP IR** (per `docs/ARCHITECTURE.md` §3.3): the multidimensional query as the client meant it. No backend knowledge.
 
-### Step 1.4 — `rolap-semantic`: queryable Rust API
+**Resolver**: MDX AST → OLAP IR against `SemanticModel` (see `SPEC.md` §1.2–§1.3):
+- Cube → `SemanticModel::cube()`; unknown cube is `ResolverError::UnknownCube` with span.
+- Axes in order (COLUMNS=0, ROWS=1…); `NON EMPTY` → `Axis.non_empty` flag (not a set op).
+- `WHERE` → `Slice` node wrapping the query.
+- `WITH MEMBER` → `CalculatedMember` stored in `With` node AND visible to axis resolution by name.
+- Functions → `MemberSet` kinds (Members/Children/CrossJoin/Filter/Order/TopCount/NonEmpty/Explicit/Tuple).
+- **Security injection (ADR-0001)**: `cube.access(role)` → `Restricted(pred)` wraps root in `Filter`; `Deny` → `ResolverError::AccessDenied`; `Unrestricted` → no-op.
+- Errors carry the AST `Span` that caused them.
 
-Read-only query API over the loaded model, shaped by what Phase 2's
-resolver will need: `cube(name)`, `measures(cube)`, `dimensions(cube)`,
-`levels(dimension)`, `find_member_path(...)` stubs returning model
-references (no data access — member *enumeration* is Phase 3/L1 cache).
-Plus `roles()` and `row_predicate(role, cube)` returning the raw predicate
-string (parsed, not enforced — enforcement is Phase 2 injection per
-ADR-0001).
+**Deliverables**:
+- `olap.rs`: `OlapIr`, `Axis`, `AxisName`, `MemberSet`, `MemberSetKind`, `MemberSetParams`, `CalculatedMember`, `ResolverError` (all variants with `Span`).
+- `resolver.rs`: `Resolver::resolve(ast, model, role)`.
+- `normalize.rs`: `normalize_ir` (redact generated IDs/timestamps for snapshots).
+- Snapshot tests (`insta`): each seed MDX → OLAP IR with `RegionalManager` role, asserting root `Filter` node present.
 
-- **Exit criterion:** ROADMAP's Phase-1 exit verbatim — the example YAML
-  loads, validates, and is queryable via this API. Covered by doc-tests.
+**Exit criterion**: `cargo test -p rolap-ir` green; every seed MDX resolves with a root `Filter` (proving injection); snapshots committed.
 
-### Step 1.5 — RBAC model hardening
+## Step 2.3 — Integration tests in `test-workspace`
 
-Roles beyond the example: multiple roles per cube, default-deny when no
-role matches, predicate promoted from `string` to a small validated AST
-(equality/membership conjunctions over dimension attributes + session
-attributes, e.g. `region = $user.region`). Anything not expressible fails
-validation loudly (fail-safe per `docs/SPEC.md` §3, never silent
-unfiltered).
+New test file `tests/mdx_ir.rs` (or extend harness):
+1. Load `schemas/examples/sales_cube.yaml` (path relative to workspace root — note CWD!).
+2. For each `test-workspace/tests/mdx/**/*.mdx`: parse → resolve (`RegionalManager`) → normalize → `insta` snapshot.
+3. Assert root node is `Filter` for every case (injection proof).
 
-- **Exit criterion:** `RegionalManager`-style fixture with a real predicate
-  validates; adversarial fixtures (unknown attribute, empty predicate,
-  role without cube) are rejected with rule-naming errors.
-
-### Step 1.6 — `rolap-connector`: connectivity scaffolding
-
-`DatabaseConnector` trait (connect, ping, backend `Capabilities`), one
-scaffolded impl per ARCHITECTURE §3.6 row (ClickHouse, Doris, StarRocks,
-DuckDB). **Connectivity only** — no query path. Reuse proven parameters
-from `test-workspace` (native `clickhouse-arrow` for ClickHouse, ADBC with
-the `duckdb_adbc_init` entrypoint for DuckDB, `rolap`-style users — see
-`test-workspace/README.md` § "Environment notes").
-
-- Tests: `#[ignore]`d smoke tests per backend (need a live cluster;
-  ClickHouse/DuckDB runnable today via `test-workspace/`).
-- **Exit criterion:** `cargo test -p rolap-connector` passes (unit);
-  smoke tests are written and individually verified manually at least once.
-
-### Step 1.7 — Harness question (decision, not code)
-
-`crates/rolap-test-harness` (stub) vs `test-workspace/` (live, green).
-Options: (a) keep both — workspace member holds only future `compat_*`
-server-diff tests, environment stays in `test-workspace/`; (b) migrate the
-live harness into the member crate. Decide with an ADR **in this phase**
-(it's a crate-boundary decision), implement the mechanical part now, leave
-`compat_*` ignored until Phase 2/3.
-
-- **Exit criterion:** ADR filed; no duplicated MDX corpus (single source
-  of truth for seed `.mdx` files).
+**Exit criterion**: `cargo test --manifest-path test-workspace/Cargo.toml --test mdx_ir` green with committed snapshots.
 
 ## Explicitly not in this phase
 
-- MDX lexer/parser (`rolap-mdx`), OLAP IR (`rolap-ir`) — Phase 2.
-- SQL compiler (`rolap-sql`), cellsets, `/xmla` serving — Phase 3.
-- Doris backend beyond scaffolded trait impl — Phase 4.
-- License enforcement, governor, cache, audit sinks beyond stubs — Phase 5.
-- Power BI — Phase 6. `tests/compat_corpus/` stays `.gitkeep` until
-  Phase-0 mitmproxy captures land (hand-authored seed stays in
-  `test-workspace/tests/mdx/`, labeled).
+- SQL compiler (`rolap-sql`), Relational IR lowering → Phase 3.
+- Cellset materializer / MDDataSet encoder (`rolap-xmla`) → Phase 3.
+- `rolap-server` `/xmla` endpoint → Phase 3.
+- Real mitmproxy captures (Phase 0, parallel track — seed corpus only here).
+- Doris connector → Phase 4. Power BI / DAX → Phase 6.
 
 ## Ordering risks
 
-- **Validation strictness vs. example drift.** If a new schema need appears,
-  extend `sales_cube.yaml` + validator + tests together; never loosen the
-  validator to fit one file.
-- **Predicate AST scope creep.** Phase 1 predicates stay conjunctions of
-  attribute comparisons. Anything richer is Phase 2 grammar work — say no.
-- **WSL vs Windows-native.** All commands below assume `AGENTS.md` §0
-  (Windows-native, verified). If the `rolap` WSL distro gets created,
-  update `AGENTS.md` and re-verify this plan's commands there.
+- **Parser scope creep** — corpus-driven, not spec-driven (`docs/TESTING.md` §2). Out-of-scope syntax gets a documented skip, not a silent extension.
+- **Resolver vs parser boundary** — syntax errors in parser (with spans); semantic errors (unknown cube/member, bad arity, denied role) in resolver. Never validate names in the parser.
+- **Security injection placement** — OLAP IR root wrap in the resolver (ADR-0001). Never in SQL lowering (Phase 3 must receive an already-secured tree).
+- **`chumsky` combinator pitfalls** — no `.clone()` on parsers; `filter::<Token, _, E>` needs explicit error type; `TokenKind::Float` must stay `Hash` (keep `ordered-float`).

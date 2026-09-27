@@ -3,6 +3,9 @@ name = "rolap-test-suite"
 version = "0.1.0"
 edition = "2021"
 
+# Standalone companion crate (ADR-0004): opted out of the root workspace.
+[workspace]
+
 [dependencies]
 # Core
 tokio = { version = "1", features = ["full"] }
@@ -46,3 +49,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 rstest = "0.23"
 pretty_assertions = "1"
+
+# Phase 2: MDX parser + OLAP IR under test (path deps into the workspace).
+# The test-workspace crate itself stays standalone (ADR-0004); these are
+# dev-only so unit/integration tests can parse + resolve the seed corpus.
+rolap-mdx = { path = "../crates/rolap-mdx" }
+rolap-ir = { path = "../crates/rolap-ir" }
+rolap-semantic = { path = "../crates/rolap-semantic" }

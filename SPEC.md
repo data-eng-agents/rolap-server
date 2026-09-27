@@ -1,78 +1,137 @@
-# SPEC.md — What "done" means for Phase 1 (semantic foundation)
+# SPEC.md — What "done" means for Phase 2 (MDX + OLAP IR)
 
-Scope: Phase 1 of `docs/ROADMAP.md` — `rolap-semantic` (schema model,
-loader, validator, query API, RBAC model) plus `rolap-connector`
-connectivity scaffolding. It does **not** redefine v1 — see
+Scope: Phase 2 of `docs/ROADMAP.md` — `rolap-mdx` (lexer/parser) and `rolap-ir`
+(OLAP IR types + semantic resolver). It does **not** redefine v1 — see
 [`docs/SPEC.md`](docs/SPEC.md) for the product scope. Companion plan:
-[`PLAN.md`](PLAN.md).
+[`PLAN.md`](PLAN_PHASE2.md).
 
 ## 1. Functional requirements
 
-1. `rolap-semantic` defines Rust types for every concept in
-   `schemas/examples/sales_cube.yaml`: cube (name, description,
-   datasource, fact table, grain), measures (plain + calculated),
-   dimensions with hierarchies and levels, joins with explicit
-   `relationship`, roles with `row_security`.
-2. `SemanticModel::load_file` parses that YAML shape; unknown fields are
-   rejected (no silent misconfiguration), missing required fields name
-   the field.
-3. Validation enforces, at minimum: unique names at every scope; closed
-   `aggregation` set (`sum`, `count`, `count_distinct`, `min`, `max`,
-   `avg`); calculated measures require an `expression`; joins require
-   `fact_column`, `dim_column`, `relationship`; grain is required;
-   `row_security.dimension` must reference a real dimension.
-4. Read-only query API: `cube(name)`, `measures()`, `dimensions()`,
-   `hierarchies()`, `levels()`, `roles()`,
-   `row_predicate(role, cube)` — sufficient for Phase 2's resolver to
-   locate every MDX-referencable object without touching a database.
-5. RBAC model: multiple roles per cube; default-deny with no matching
-   role; row predicates as a validated AST limited to conjunctions of
-   attribute comparisons over dimension attributes and session attributes
-   (e.g. `region = $user.region`). Anything outside that grammar is a
-   validation error, never silently dropped (fail-safe,
-   `docs/SPEC.md` §3).
-6. `rolap-connector` exposes a `DatabaseConnector` trait (`connect`,
-   `ping`, `capabilities()`) with stub impls for ClickHouse, Doris,
-   StarRocks, DuckDB per `docs/ARCHITECTURE.md` §3.6. Connectivity only —
-   no query execution path in this phase.
-7. Root CI (`.github/workflows/ci.yml`) runs fmt, clippy, and
-   `cargo test --workspace` on every push/PR (compatibility suites stay
-   in `test-workspace/`, manual until Phase 3).
+### 1.1 MDX lexer (`rolap-mdx::lexer`, `logos`)
+
+Tokenizes the v1 grammar (`docs/SPEC.md` §4): statement keywords
+(`SELECT`/`FROM`/`WHERE`/`WITH`/`MEMBER`/`SET`/`ON`/`CELL`/`PROPERTIES`),
+axis keywords (`COLUMNS`/`ROWS`/`PAGE`/`CHAPTER`/`SECTIONS`), set functions
+(`MEMBERS`/`CHILDREN`/`CROSSJOIN`/`FILTER`/`ORDER`/`TOPCOUNT`/`NON`/`EMPTY`),
+modifiers (`ASC`/`DESC`/`BASC`/`BDESC`, `FORMAT_STRING`, `SOLVE_ORDER`),
+punctuation, string/number literals, identifiers, `$` session variables.
+
+Constraint: every token kind must derive `Hash + Eq` (required by
+chumsky's error type) — float literals use `ordered_float::NotNan<f64>`.
+
+### 1.2 MDX AST (`rolap-mdx::ast`)
+
+```rust
+struct SelectStatement { with_clause: Option<WithClause>, select: SelectBody }
+struct WithClause { items: Vec<WithItem> }
+enum WithItem {
+    Member { name: MemberName, expression: String, format_string: Option<String>, solve_order: Option<i32> },
+    Set { name: MemberName, expression: String },
+}
+struct SelectBody { axes: Vec<AxisSpec>, from: FromClause, where_clause: Option<WhereClause>, cell_properties: Option<CellProperties> }
+struct AxisSpec { non_empty: bool, set_expression: SetExpression, axis_name: AxisName }
+enum AxisName { Columns, Rows, Page, Chapter, Sections, Number(u32) } // + ordinal()
+enum FromClause { Cube(String), Subquery(Box<SelectStatement>) }
+struct WhereClause { set_expression: SetExpression }
+struct CellProperties { properties: Vec<String> }
+struct MemberName { segments: Vec<String> } // + to_string()
+enum SetExpression {
+    Members { dimension: String, hierarchy: Option<String>, level: Option<String> },
+    Children { dimension: String, hierarchy: Option<String>, level: Option<String>, member: MemberReference },
+    CrossJoin(Vec<SetExpression>),
+    Filter { set: Box<SetExpression>, predicate: FilterPredicate },
+    Order { set: Box<SetExpression>, expression: String, direction: OrderDirection, numeric: bool },
+    TopCount { set: Box<SetExpression>, count: u32, measure: String },
+    NonEmpty { set: Box<SetExpression>, measure: Option<String> },
+    Member(MemberReference),
+    Tuple(Vec<MemberReference>),
+    SetLiteral(Vec<SetExpression>),
+    NamedSet(String),
+    CalculatedMember(String),
+}
+struct MemberReference { unique_name: String, dimension: Option<String>, hierarchy: Option<String>, level: Option<String>, name: String }
+enum OrderDirection { Asc, Desc, BAsc, BDesc }
+struct FilterPredicate { expression: String } // opaque in Phase 2; parsed in rolap-ir/rbac style later if needed
+```
+
+Notes:
+- No separate `FunctionCall` node — functions ARE `SetExpression` variants.
+- `Member.unique_name` is the MDX unique-name form (`[Time].[1997].[Q1]`).
+- `WITH MEMBER` expressions are stored opaquely (parsed in a later phase).
+- Every node that the resolver reports errors against carries a `Span`
+  (byte offset + line/col) — see `rolap-mdx::error::Span`.
+
+### 1.3 MDX parser (`rolap-mdx::parser`, `chumsky`)
+
+- Recursive `set_expr` with priority: functions → member refs → tuples → set literals.
+- Axis specs: optional `NON EMPTY` + set + `ON` + axis name.
+- `WHERE` slicer, `CELL PROPERTIES` (parsed and stored).
+- Errors: `MdxError { kind, span }`, recovery at SELECT/FROM/WHERE/WITH boundaries.
+- `Display` (pretty-printer) for round-trip tests: `parse → Display → parse` must be identical.
+- Public entry: `parse_mdx(&str) -> Result<SelectStatement, Vec<MdxError>>` (chumsky errors converted).
+
+### 1.4 OLAP IR (`rolap-ir::olap`)
+
+The multidimensional query as the client meant it — zero backend knowledge.
+
+```rust
+enum OlapIr {
+    CubeScan { cube: String, role: Option<String> },
+    Slice { source: Box<OlapIr>, slicer: MemberSet },
+    Project { source: Box<OlapIr>, axes: Vec<Axis> },
+    Filter { source: Box<OlapIr>, predicate: rolap_semantic::rbac::Predicate },
+    With { members: Vec<CalculatedMember>, body: Box<OlapIr> },
+}
+struct Axis { name: AxisName, set: MemberSet, non_empty: bool }
+enum MemberSetKind { Members, Children, CrossJoin, Filter, Order, TopCount, NonEmpty, Explicit, Tuple }
+struct MemberSet { kind: MemberSetKind, dimension: Option<String>, hierarchy: Option<String>, level: Option<String>, member: Option<MemberRef>, children: Vec<MemberSet>, top_n: Option<u32>, measure: Option<String>, order_dir: Option<OrderDir>, filter_expr: Option<String> }
+struct CalculatedMember { name: String, expression: String, format_string: Option<String> }
+struct MemberRef { unique_name: String, dimension: Option<String>, name: String }
+```
+
+Security predicates reuse `rolap_semantic::rbac::Predicate` (no second predicate type).
+
+### 1.5 Semantic resolver (`rolap-ir::resolver`)
+
+`Resolver::resolve(ast: &SelectStatement, model: &SemanticModel, role: Option<&str>) -> Result<OlapIr, ResolverError>`
+
+Rules:
+1. **Cube**: `model.cube(name)` else `UnknownCube { name, span }`.
+2. **Axes** in source order; `NON EMPTY` → `Axis.non_empty`.
+3. **Slicer**: `WHERE` set → wrap query in `Slice`.
+4. **WITH MEMBER/SET**: collect into `With`; calculated names visible to axis resolution.
+5. **Set exprs** (recursive): `Members/Children/CrossJoin/Filter/Order/TopCount/NonEmpty/Member/Tuple/SetLiteral/NamedSet` → matching `MemberSetKind`; unknown names resolved against model dimensions/members else `UnknownMember { name, span }`; wrong arity → `InvalidArgCount { function, expected, found, span }`.
+6. **Security injection (ADR-0001)**: `cube.access(role)` → `Restricted(pred)` wraps root in `Filter`; `Deny` → `AccessDenied { role, span }`; `Unrestricted`/None → no-op.
+7. **Errors** (`ResolverError`, all with `Span`): `UnknownCube`, `UnknownMember`, `UnknownFunction`, `TypeMismatch`, `AccessDenied`, `InvalidArgCount`, `InvalidPredicate`.
+
+### 1.6 Snapshots (`rolap-ir::normalize`)
+
+`normalize_ir(&OlapIr) -> String` (or serde JSON): redact generated IDs/timestamps; deterministic member ordering. `insta` snapshots per seed case.
+
+### 1.7 Integration (`test-workspace/tests/mdx_ir.rs`)
+
+For each `test-workspace/tests/mdx/**/*.mdx`: parse → resolve (`RegionalManager`) → normalize → snapshot; assert root node is `Filter` (injection proof).
 
 ## 2. Non-functional requirements
 
-- **Test-first** per `AGENTS.md`: every type, rule, and API has its unit
-  test written before/with the implementation; bug fixes reproduce first.
-- **No database required for unit tests.** Loader/validator/API tests run
-  on fixture YAML files; backend smoke tests are `#[ignore]`d without a
-  cluster (runnable via `test-workspace/`).
-- **Error messages name the rule.** A failed load must say which
-  validation rule fired and where (file, cube, object), not just
-  "invalid schema".
-- **Single source of schema truth.** `schemas/examples/sales_cube.yaml`
-  is the contract: types, loader, and docs all trace to it. Extending the
-  model means extending that file plus its tests together.
+- **Test-first** per `AGENTS.md`: parser test per seed file before grammar work; resolver rule per test.
+- **Corpus-driven grammar** — out-of-scope syntax gets a documented skip, never a silent extension.
+- **Parser/resolver split** — syntax in parser (spans), semantics in resolver. No name validation in the parser.
+- **No backend leakage** — OLAP IR mentions no ClickHouse/Doris/DuckDB.
+- **Snapshot stability** — `normalize_ir` before `insta`; no hand-edited snapshots.
 
-## 3. Acceptance criteria for "Phase 1 is done"
+## 3. Acceptance criteria for "Phase 2 is done"
 
-All of the following, together:
-
-1. Every exit criterion in `PLAN.md` (Steps 1.1–1.7) is met.
-2. This Rust session passes against `schemas/examples/sales_cube.yaml`:
-   load → validate → enumerate cubes/measures/dimensions/levels/roles →
-   return the `RegionalManager` row predicate — with no MDX, no XMLA, and
-   no database connection.
-3. `cargo test --workspace` is green (unit), `cargo clippy --workspace
-   --all-targets -- -D warnings` is clean, root CI is green on a real PR.
-4. The harness ADR (Step 1.7) is filed and new MDX seed cases go only
-   in `test-workspace/tests/mdx/` (scaffold stub corpus frozen).
-5. No Phase-2+ code (MDX parsing, IR, SQL, `/xmla`) beyond the existing
-   stubs — verified by `cargo build` producing no new public API outside
-   `rolap-semantic` and `rolap-connector`.
+1. Every exit criterion in `PLAN.md` (Steps 2.0–2.3) is met.
+2. `cargo test -p rolap-mdx` green (lexer + AST + ≥16 parser tests + round-trips).
+3. `cargo test -p rolap-ir` green (IR unit + resolver + snapshot tests).
+4. `cargo test --manifest-path test-workspace/Cargo.toml --test mdx_ir` green with committed snapshots.
+5. For every seed MDX: parses, resolves with `RegionalManager`, root node is `Filter`, snapshot matches.
+6. `cargo test --workspace --exclude rolap-server --exclude rolap-audit` green; fmt + clippy clean (same scope).
+7. No Phase-3+ code (SQL, cellset, `/xmla`) beyond existing stubs.
 
 ## 4. Explicit non-goals
 
-Same list as `PLAN.md`'s "Explicitly not in this phase" — plus: no
-`rolap-server`/`rolap-cli` behavior changes, no `tests/compat_corpus`
-captures (Phase 0 work continues in parallel in `test-workspace/`), no
-performance work.
+- SQL generation, Relational IR lowering, cellsets, MDDataSet, `/xmla` → Phase 3.
+- Real mitmproxy captures (Phase 0 parallel track; seed corpus only here).
+- Power BI / DAX → Phase 6. Doris/StarRocks specifics → Phase 4+.

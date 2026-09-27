@@ -15,6 +15,8 @@ members = [
     "crates/rolap-audit",
     "crates/rolap-test-harness",
 ]
+# test-workspace/ is a standalone companion crate (ADR-0004), not a member.
+exclude = ["test-workspace"]
 
 [workspace.package]
 version = "0.1.0"

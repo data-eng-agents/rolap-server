@@ -11,6 +11,10 @@
 //! reconstruct row-security-restricted values by querying around a
 //! predicate applied only at the SQL layer).
 
+pub mod normalize;
+pub mod olap;
+pub mod resolver;
+
 /// A node in the OLAP IR: the multidimensional query as the client meant
 /// it, prior to relational lowering.
 ///

@@ -10,10 +10,9 @@
 
 use std::sync::Arc;
 
-use rolap_connector::{Capabilities, ClickHouseConnector, DatabaseConnector};
+use rolap_connector::ClickHouseConnector;
 use rolap_semantic::SemanticModel;
 
-pub use rolap_xmla::execute::{run_mdx, ExecuteError, QueryResult};
 pub use rolap_xmla::routes::AppState;
 
 /// Load the semantic model from a schema file path (env `ROLAP_SCHEMA`,
@@ -49,14 +48,4 @@ pub fn app_state() -> anyhow::Result<AppState> {
         model,
         connector: Arc::new(connector),
     })
-}
-
-/// Default ClickHouse capabilities (used by `rolap explain` when no
-/// connector is constructed).
-pub fn default_capabilities() -> Capabilities {
-    Capabilities {
-        exact_distinct_count: true,
-        materialized_view_rewrite: true,
-        approx_aggregations: true,
-    }
 }

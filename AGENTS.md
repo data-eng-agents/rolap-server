@@ -17,6 +17,15 @@ below (no `rolap` WSL distro exists on this machine yet).
   ```powershell
   $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test
   ```
+- **MSVC C compiler** (Visual Studio 2022 Community) is installed at
+  `C:\Program Files\Microsoft Visual Studio\2022\Community`. `cl.exe` is at
+  `VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cl.exe`. To build crates that
+  need a C compiler (e.g. `rolap-server` via `rolap-audit`→`turso`), run
+  cargo from a shell with MSVC environment initialized **and** `CC=cl`:
+  ```powershell
+  cmd /c "`"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat`" x64 >nul 2>&1 && set CC=cl && set CXX=cl && cargo check -p rolap-server"
+  ```
+  Without this, `cc-rs` fails with `failed to find tool "clang-cl.exe"`.
 - **Docker Desktop + Compose v5** work directly from PowerShell:
   `docker compose -f test-workspace/docker-compose.test.yml ps`.
 - **System proxy**: this host runs a local proxy that intercepts even

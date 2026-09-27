@@ -11,57 +11,59 @@ use std::fmt;
 #[logos(skip r"--[^\n]*")] // skip single-line comments
 pub enum TokenKind {
     // Keywords
-    #[token("SELECT", |_| ())]
+    #[token("SELECT", |_| (), ignore(case))]
     Select,
-    #[token("FROM", |_| ())]
+    #[token("FROM", |_| (), ignore(case))]
     From,
-    #[token("WHERE", |_| ())]
+    #[token("WHERE", |_| (), ignore(case))]
     Where,
-    #[token("WITH", |_| ())]
+    #[token("WITH", |_| (), ignore(case))]
     With,
-    #[token("MEMBER", |_| ())]
+    #[token("MEMBER", |_| (), ignore(case))]
     Member,
-    #[token("ON", |_| ())]
+    #[token("ON", |_| (), ignore(case))]
     On,
-    #[token("COLUMNS", |_| ())]
+    #[token("COLUMNS", |_| (), ignore(case))]
     Columns,
-    #[token("ROWS", |_| ())]
+    #[token("ROWS", |_| (), ignore(case))]
     Rows,
-    #[token("PAGE", |_| ())]
+    #[token("PAGE", |_| (), ignore(case))]
     Page,
-    #[token("CHAPTER", |_| ())]
+    #[token("CHAPTER", |_| (), ignore(case))]
     Chapter,
-    #[token("SECTIONS", |_| ())]
+    #[token("SECTIONS", |_| (), ignore(case))]
     Sections,
-    #[token("SET", |_| ())]
+    #[token("SET", |_| (), ignore(case))]
     Set,
-    #[token("AXIS", |_| ())]
+    #[token("AS", |_| (), ignore(case))]
+    As,
+    #[token("AXIS", |_| (), ignore(case))]
     Axis,
 
     // Functions
-    #[token("MEMBERS", |_| ())]
+    #[token("MEMBERS", |_| (), ignore(case))]
     Members,
-    #[token("CHILDREN", |_| ())]
+    #[token("CHILDREN", |_| (), ignore(case))]
     Children,
-    #[token("CROSSJOIN", |_| ())]
+    #[token("CROSSJOIN", |_| (), ignore(case))]
     CrossJoin,
-    #[token("FILTER", |_| ())]
+    #[token("FILTER", |_| (), ignore(case))]
     Filter,
-    #[token("ORDER", |_| ())]
+    #[token("ORDER", |_| (), ignore(case))]
     Order,
-    #[token("TOPCOUNT", |_| ())]
+    #[token("TOPCOUNT", |_| (), ignore(case))]
     TopCount,
-    #[token("NON", |_| ())]
+    #[token("NON", |_| (), ignore(case))]
     Non,
-    #[token("EMPTY", |_| ())]
+    #[token("EMPTY", |_| (), ignore(case))]
     Empty,
-    #[token("ASC", |_| ())]
+    #[token("ASC", |_| (), ignore(case))]
     Asc,
-    #[token("DESC", |_| ())]
+    #[token("DESC", |_| (), ignore(case))]
     Desc,
-    #[token("BASC", |_| ())]
+    #[token("BASC", |_| (), ignore(case))]
     BAsc,
-    #[token("BDESC", |_| ())]
+    #[token("BDESC", |_| (), ignore(case))]
     BDesc,
 
     // Operators / punctuation
@@ -87,6 +89,24 @@ pub enum TokenKind {
     Semicolon,
     #[token("=", |_| ())]
     Eq,
+    #[token("<>", |_| ())]
+    Neq,
+    #[token("<", |_| ())]
+    Lt,
+    #[token("<=", |_| ())]
+    Lte,
+    #[token(">", |_| ())]
+    Gt,
+    #[token(">=", |_| ())]
+    Gte,
+    #[token("+", |_| ())]
+    Plus,
+    #[token("-", |_| ())]
+    Minus,
+    #[token("*", |_| ())]
+    Star,
+    #[token("/", |_| ())]
+    Slash,
     #[regex(r#""([^"\\]|\\.)*""#, |lex| lex.slice().to_string())]
     String(String),
     #[regex(r"'([^'\\]|\\.)*'", |lex| lex.slice().to_string())]
@@ -105,19 +125,19 @@ pub enum TokenKind {
     Dollar,
 
     // Cell Properties
-    #[token("CELL", |_| ())]
+    #[token("CELL", |_| (), ignore(case))]
     Cell,
-    #[token("PROPERTIES", |_| ())]
+    #[token("PROPERTIES", |_| (), ignore(case))]
     Properties,
-    #[token("CELL_PROPERTIES", |_| ())]
+    #[token("CELL_PROPERTIES", |_| (), ignore(case))]
     CellProperties,
 
     // Format string
-    #[token("FORMAT_STRING", |_| ())]
+    #[token("FORMAT_STRING", |_| (), ignore(case))]
     FormatString,
 
     // Solve order
-    #[token("SOLVE_ORDER", |_| ())]
+    #[token("SOLVE_ORDER", |_| (), ignore(case))]
     SolveOrder,
 }
 

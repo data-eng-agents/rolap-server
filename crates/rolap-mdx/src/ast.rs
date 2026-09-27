@@ -153,6 +153,13 @@ pub enum SetExpression {
         count: u32,
         measure: String,
     },
+    /// DRILLDOWNLEVEL(set, level) — corpus-driven (drilldown-*.mdx); not in
+    /// the SPEC §4 function list, supported because the corpus uses it
+    /// (corpus-driven scope per docs/TESTING.md §2).
+    DrilldownLevel {
+        set: Box<SetExpression>,
+        level: MemberReference,
+    },
     /// NONEMPTY(set, measure?)
     NonEmpty {
         set: Box<SetExpression>,

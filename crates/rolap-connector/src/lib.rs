@@ -48,6 +48,12 @@ pub trait DatabaseConnector: Send + Sync {
     /// approximate `COUNT(DISTINCT ...)`, or use materialized-view rewrites.
     fn capabilities(&self) -> Capabilities;
 
+    /// Backend name for SQL compilation (`"clickhouse"` / `"duckdb"`).
+    /// Defaults to the type name; backends override with the dialect key.
+    fn name(&self) -> &'static str {
+        "clickhouse"
+    }
+
     /// Cancel an in-flight query, given the token returned when it was
     /// started. Required for `rolap-governor`'s cancellation support.
     async fn cancel(&self, query_id: &str) -> Result<(), Error>;

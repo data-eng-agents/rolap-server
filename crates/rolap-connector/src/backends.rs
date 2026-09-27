@@ -45,7 +45,7 @@ impl Endpoint {
 }
 
 macro_rules! backend {
-    ($name:ident, $doc:expr, $caps:expr) => {
+    ($name:ident, $doc:expr, $dialect:expr, $caps:expr) => {
         #[doc = $doc]
         #[derive(Debug, Clone)]
         pub struct $name {
@@ -76,6 +76,11 @@ macro_rules! backend {
             pub fn profile() -> Capabilities {
                 $caps
             }
+
+            /// Backend dialect key for the SQL compiler.
+            pub fn dialect() -> &'static str {
+                $dialect
+            }
         }
     };
 }
@@ -83,6 +88,7 @@ macro_rules! backend {
 backend!(
     ClickHouseConnector,
     "ClickHouse (v1 production target). ADBC-first, native fallback.",
+    "clickhouse",
     Capabilities {
         exact_distinct_count: true,
         materialized_view_rewrite: true,
@@ -93,6 +99,7 @@ backend!(
 backend!(
     DorisConnector,
     "Apache Doris (Phase 4). Flight SQL/ADBC with mandatory MySQL-protocol fallback.",
+    "doris",
     Capabilities {
         exact_distinct_count: true,
         materialized_view_rewrite: false,
@@ -103,6 +110,7 @@ backend!(
 backend!(
     StarRocksConnector,
     "StarRocks (post-v1). Flight SQL/ADBC with MySQL-protocol fallback.",
+    "starrocks",
     Capabilities {
         exact_distinct_count: true,
         materialized_view_rewrite: true,
@@ -113,6 +121,7 @@ backend!(
 backend!(
     DuckDBConnector,
     "DuckDB (CI/test-only second backend — ADR-0002, never a product target). Embedded/ADBC, no server process.",
+    "duckdb",
     Capabilities {
         exact_distinct_count: true,
         materialized_view_rewrite: false,
@@ -132,6 +141,10 @@ impl DatabaseConnector for ClickHouseConnector {
         Self::profile()
     }
 
+    fn name(&self) -> &'static str {
+        Self::dialect()
+    }
+
     async fn cancel(&self, query_id: &str) -> Result<(), Error> {
         super::clickhouse::cancel(&self.endpoint, query_id).await
     }
@@ -145,6 +158,10 @@ impl DatabaseConnector for DuckDBConnector {
 
     fn capabilities(&self) -> Capabilities {
         Self::profile()
+    }
+
+    fn name(&self) -> &'static str {
+        Self::dialect()
     }
 
     async fn cancel(&self, query_id: &str) -> Result<(), Error> {
@@ -165,6 +182,10 @@ macro_rules! stubbed_backend {
 
             fn capabilities(&self) -> Capabilities {
                 Self::profile()
+            }
+
+            fn name(&self) -> &'static str {
+                Self::dialect()
             }
 
             async fn cancel(&self, _query_id: &str) -> Result<(), Error> {

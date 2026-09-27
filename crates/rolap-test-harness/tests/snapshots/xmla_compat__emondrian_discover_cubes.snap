@@ -1,0 +1,86 @@
+---
+source: crates/rolap-test-harness/tests/xmla_compat.rs
+expression: normalize_xmla_response(&response)
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" >
+<SOAP-ENV:Header>
+</SOAP-ENV:Header>
+<SOAP-ENV:Body>
+<DiscoverResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
+  <return>
+    <root xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:EX="urn:schemas-microsoft-com:xml-analysis:exception">
+      <xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
+        <xsd:element name="root">
+          <xsd:complexType>
+            <xsd:sequence>
+              <xsd:element name="row" type="row" minOccurs="0" maxOccurs="unbounded"/>
+            </xsd:sequence>
+          </xsd:complexType>
+        </xsd:element>
+        <xsd:simpleType name="uuid">
+          <xsd:restriction base="xsd:string">
+            <xsd:pattern value="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"/>
+          </xsd:restriction>
+        </xsd:simpleType>
+        <xsd:complexType name="row">
+          <xsd:sequence>
+            <xsd:element sql:field="CATALOG_NAME" name="CATALOG_NAME" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="SCHEMA_NAME" name="SCHEMA_NAME" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="CUBE_NAME" name="CUBE_NAME" type="xsd:string"/>
+            <xsd:element sql:field="CUBE_TYPE" name="CUBE_TYPE" type="xsd:string"/>
+            <xsd:element sql:field="CUBE_GUID" name="CUBE_GUID" type="uuid" minOccurs="0"/>
+            <xsd:element sql:field="CREATED_ON" name="CREATED_ON" type="xsd:dateTime" minOccurs="0"/>
+            <xsd:element sql:field="LAST_SCHEMA_UPDATE" name="LAST_SCHEMA_UPDATE" type="xsd:dateTime" minOccurs="0"/>
+            <xsd:element sql:field="SCHEMA_UPDATED_BY" name="SCHEMA_UPDATED_BY" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="LAST_DATA_UPDATE" name="LAST_DATA_UPDATE" type="xsd:dateTime" minOccurs="0"/>
+            <xsd:element sql:field="DATA_UPDATED_BY" name="DATA_UPDATED_BY" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="DESCRIPTION" name="DESCRIPTION" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="IS_DRILLTHROUGH_ENABLED" name="IS_DRILLTHROUGH_ENABLED" type="xsd:boolean"/>
+            <xsd:element sql:field="IS_LINKABLE" name="IS_LINKABLE" type="xsd:boolean"/>
+            <xsd:element sql:field="IS_WRITE_ENABLED" name="IS_WRITE_ENABLED" type="xsd:boolean"/>
+            <xsd:element sql:field="IS_SQL_ENABLED" name="IS_SQL_ENABLED" type="xsd:boolean"/>
+            <xsd:element sql:field="CUBE_CAPTION" name="CUBE_CAPTION" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="BASE_CUBE_NAME" name="BASE_CUBE_NAME" type="xsd:string" minOccurs="0"/>
+            <xsd:element sql:field="DIMENSIONS" name="DIMENSIONS" minOccurs="0"/>
+            <xsd:element sql:field="SETS" name="SETS" minOccurs="0"/>
+            <xsd:element sql:field="MEASURES" name="MEASURES" minOccurs="0"/>
+            <xsd:element sql:field="CUBE_SOURCE" name="CUBE_SOURCE" type="xsd:int" minOccurs="0"/>
+          </xsd:sequence>
+        </xsd:complexType>
+      </xsd:schema>
+      <row>
+        <CATALOG_NAME>FoodMart</CATALOG_NAME>
+        <SCHEMA_NAME>FoodMart</SCHEMA_NAME>
+        <CUBE_NAME>Inventory</CUBE_NAME>
+        <CUBE_TYPE>CUBE</CUBE_TYPE>
+        <LAST_SCHEMA_UPDATE>REDACTED</LAST_SCHEMA_UPDATE>
+        <LAST_DATA_UPDATE>REDACTED</LAST_DATA_UPDATE>
+        <DESCRIPTION>FoodMart Schema - Inventory Cube</DESCRIPTION>
+        <IS_DRILLTHROUGH_ENABLED>true</IS_DRILLTHROUGH_ENABLED>
+        <IS_LINKABLE>false</IS_LINKABLE>
+        <IS_WRITE_ENABLED>false</IS_WRITE_ENABLED>
+        <IS_SQL_ENABLED>false</IS_SQL_ENABLED>
+        <CUBE_CAPTION>Inventory</CUBE_CAPTION>
+        <CUBE_SOURCE>1</CUBE_SOURCE>
+      </row>
+      <row>
+        <CATALOG_NAME>FoodMart</CATALOG_NAME>
+        <SCHEMA_NAME>FoodMart</SCHEMA_NAME>
+        <CUBE_NAME>Sales</CUBE_NAME>
+        <CUBE_TYPE>CUBE</CUBE_TYPE>
+        <LAST_SCHEMA_UPDATE>REDACTED</LAST_SCHEMA_UPDATE>
+        <LAST_DATA_UPDATE>REDACTED</LAST_DATA_UPDATE>
+        <DESCRIPTION>FoodMart Schema - Sales Cube</DESCRIPTION>
+        <IS_DRILLTHROUGH_ENABLED>true</IS_DRILLTHROUGH_ENABLED>
+        <IS_LINKABLE>false</IS_LINKABLE>
+        <IS_WRITE_ENABLED>false</IS_WRITE_ENABLED>
+        <IS_SQL_ENABLED>false</IS_SQL_ENABLED>
+        <CUBE_CAPTION>Sales</CUBE_CAPTION>
+        <CUBE_SOURCE>1</CUBE_SOURCE>
+      </row>
+    </root>
+  </return>
+</DiscoverResponse>
+</SOAP-ENV:Body>
+</SOAP-ENV:Envelope>

@@ -16,6 +16,13 @@ separately-versioned external harness would.
 means), and `How-To-Test.md` (hands-on commands) are the operational
 companions to this section.
 
+> **Live layout note (ADR-0005):** the paths below describe the target
+> layout. The actually-running implementation today is `test-workspace/`
+> (see `test-workspace/README.md`): same services, same fixtures, ports
+> 8080/3306/8123/9000. The workspace member (`crates/rolap-test-harness`)
+> runs against it via env overrides. Root `docker/`, `sample-data/`,
+> `emondrian-config/` stay frozen until a later ADR consolidates them.
+
 `docker/docker-compose.test.yml` is the **single** source of truth for every
 container the test harness uses. It brings up:
 

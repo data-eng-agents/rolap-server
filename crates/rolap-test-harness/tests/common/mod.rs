@@ -102,10 +102,25 @@ impl TestEnvironment {
             })
             .await?;
 
-        let duckdb_path = PathBuf::from(
-            std::env::var("ROLAP_DUCKDB_SAMPLE")
-                .unwrap_or_else(|_| "sample-data/duckdb/sample.duckdb".to_string()),
-        );
+        // CWD when `cargo test -p` runs is THIS package's dir
+        // (crates/rolap-test-harness), never the repo root — so bare
+        // relative defaults like "sample-data/..." cannot work. Resolve
+        // from the compile-time manifest dir, trying the scaffold layout
+        // first, then the live test-workspace layout (ADR-0005).
+        let duckdb_path = match std::env::var("ROLAP_DUCKDB_SAMPLE") {
+            Ok(p) => PathBuf::from(p),
+            Err(_) => {
+                let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                let candidates = [
+                    manifest.join("../../sample-data/duckdb/sample.duckdb"),
+                    manifest.join("../../test-workspace/sample-data/duckdb/sample.duckdb"),
+                ];
+                match candidates.iter().find(|p| p.exists()) {
+                    Some(p) => p.clone(),
+                    None => candidates[0].clone(),
+                }
+            }
+        };
         if !duckdb_path.exists() {
             anyhow::bail!(
                 "DuckDB sample not found at {}. Run: \
@@ -119,12 +134,26 @@ impl TestEnvironment {
         // backend smoke tests) doesn't need the server running at all, and
         // failing eagerly here would block those on work not yet done.
 
+        // Ports are env-overridable so this suite runs against the live
+        // test-workspace stack (8123/9000) as well as the scaffold layout
+        // (8124/9001, matching docker/docker-compose.test.yml) — ADR-0005.
+        // e.g.: CLICKHOUSE_HTTP_PORT=8123 CLICKHOUSE_NATIVE_PORT=9000
+        //       ROLAP_DUCKDB_SAMPLE=test-workspace/sample-data/duckdb/sample.duckdb
+        let clickhouse_http_port: u16 = std::env::var("CLICKHOUSE_HTTP_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8124);
+        let clickhouse_native_port: u16 = std::env::var("CLICKHOUSE_NATIVE_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(9001);
+
         Ok(Self {
             http,
             emondrian_url: EMONDRIAN_URL.to_string(),
             rolap_url: rolap_server_url(),
-            clickhouse_http_port: 8124, // matches docker/docker-compose.test.yml
-            clickhouse_native_port: 9001,
+            clickhouse_http_port,
+            clickhouse_native_port,
             duckdb_path,
         })
     }

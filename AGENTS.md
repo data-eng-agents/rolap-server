@@ -93,19 +93,20 @@ Then, task-specific:
   inside the query path. See `docs/LICENSING.md`.
 - **MDX grammar scope is corpus-driven, not spec-driven.** If you're adding
   grammar support, point to the corpus case
-  (`crates/rolap-test-harness/mdx/`) that needs it. "The spec allows it" is
+  (`test-workspace/tests/mdx/`) that needs it. "The spec allows it" is
   not sufficient justification on its own — see `docs/TESTING.md §2`.
 - **Don't `curl | sh` an installer in CI**, or add any dependency-fetch step
   without a pinned version/checksum. See `docs/TESTING.md §5`.
 - **Dax-rs reference**: [`dax-rs`](https://github.com/daxrs/dax-rs) — Rust DAX engine with XMLA server and MDX→DAX translator (AGPL-3.0). We reference their `mdx.pest` grammar for completeness, but **do not copy code or depend on it** (license incompatibility: AGPL-3.0 vs our Apache-2.0). Our MDX parser uses `chumsky` + `logos` with its own AST/IR.
+- **Test cluster: consolidated logically, not physically (ADR-0005).**
   `test-workspace/` is the only live environment; the root `docker/`,
   `sample-data/`, `emondrian-config/`, `tests/compat_corpus/` placeholders
-  are frozen stubs for future phases. Never edit both sides independently —
-  fix the live copy in `test-workspace/`; the ADR (see `PLAN.md` Step 1.7)
-  decides the single source of truth before Phase 3. Merging them back now
-  was explicitly rejected: it would force re-verifying the whole green
-  stack for zero Phase-1 gain (different ports, different harness designs,
-  unbuilt scaffold stack).
+  stay frozen. Never edit both sides independently — fix the live copy in
+  `test-workspace/`. The workspace member (`crates/rolap-test-harness`)
+  runs against the live stack via env overrides
+  (`CLICKHOUSE_HTTP_PORT=8123`, `CLICKHOUSE_NATIVE_PORT=9000`,
+  `ROLAP_DUCKDB_SAMPLE=test-workspace/sample-data/duckdb/sample.duckdb`).
+  New MDX seed cases go only in `test-workspace/tests/mdx/`.
 
 ## Architecture Decision Records
 
@@ -130,7 +131,7 @@ way around. Carry that same discipline into ordinary feature and bug-fix
 work:
 
 1. **New MDX grammar or XMLA behavior:** add the corpus case
-   (`crates/rolap-test-harness/mdx/`) and a `capture_*`/`compat_*` test
+   (`test-workspace/tests/mdx/`) and a `capture_*`/`compat_*` test
    case *before* writing the parser/resolver/compiler code that makes it
    pass. If the corpus case doesn't exist, that's the first commit.
 2. **New crate-level functionality (OLAP IR node type, SQL compiler rule, a
@@ -170,6 +171,7 @@ section and `PLAN.md` to say so.
 | Bring up dev backend (ClickHouse) | `docker compose -f docker/docker-compose.dev.yml up -d` |
 | Bring up compatibility environment | `docker compose -f test-workspace/docker-compose.test.yml up -d emondrian foodmart-db clickhouse` |
 | Run the compatibility/harness suite | `cargo test --manifest-path test-workspace/Cargo.toml` |
+| Run the member harness vs live stack | `CLICKHOUSE_HTTP_PORT=8123 CLICKHOUSE_NATIVE_PORT=9000 ROLAP_DUCKDB_SAMPLE=test-workspace/sample-data/duckdb/sample.duckdb cargo test -p rolap-test-harness` |
 | Review golden-file changes | `cargo insta review` (run with CWD=`test-workspace`) |
 | Run the server locally | `cargo run -p rolap-server` |
 | Run the CLI | `cargo run -p rolap-cli -- <subcommand>` |

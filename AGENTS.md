@@ -45,7 +45,7 @@ below (no `rolap` WSL distro exists on this machine yet).
    what it explicitly does not (`§6 Non-goals`).
 3. [`docs/ROADMAP.md`](docs/ROADMAP.md) — which phase the project is in.
 4. [`PLAN.md`](PLAN.md) / [`SPEC.md`](SPEC.md) — the current phase plan and
-   its acceptance spec (Phase 1: semantic foundation).
+   its acceptance spec (Phase 3: ClickHouse execution).
 5. [`docs/adr/`](docs/adr/) — every non-obvious technical decision and why
    it was made. If you're about to make a decision an ADR would cover
    (§"Architecture Decision Records" below), check here first — it may

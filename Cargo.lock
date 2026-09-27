@@ -3335,6 +3335,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rolap-connector",
+ "rolap-ir",
+ "rolap-mdx",
+ "rolap-semantic",
+ "rolap-sql",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -3343,8 +3349,11 @@ dependencies = [
 name = "rolap-connector"
 version = "0.1.0"
 dependencies = [
+ "adbc_core",
+ "adbc_driver_manager",
  "arrow",
  "async-trait",
+ "clickhouse-arrow",
  "serde",
  "thiserror 1.0.69",
  "tokio",
@@ -3418,8 +3427,11 @@ dependencies = [
  "rolap-cache",
  "rolap-connector",
  "rolap-governor",
+ "rolap-ir",
  "rolap-license",
+ "rolap-mdx",
  "rolap-semantic",
+ "rolap-sql",
  "rolap-xmla",
  "tokio",
  "tracing",
@@ -3430,7 +3442,9 @@ dependencies = [
 name = "rolap-sql"
 version = "0.1.0"
 dependencies = [
+ "rolap-connector",
  "rolap-ir",
+ "rolap-semantic",
  "serde",
  "sqlparser",
  "thiserror 1.0.69",
@@ -3469,7 +3483,11 @@ dependencies = [
  "arrow",
  "axum",
  "quick-xml",
+ "rolap-connector",
  "rolap-ir",
+ "rolap-mdx",
+ "rolap-semantic",
+ "rolap-sql",
  "serde",
  "thiserror 1.0.69",
  "tokio",

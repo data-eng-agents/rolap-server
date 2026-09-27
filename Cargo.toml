@@ -42,6 +42,12 @@ chumsky = "0.9"
 arrow = "57"
 arrow-flight = "57"
 
+# execution backends (versions proven in test-workspace; adbc 0.21 has an
+# upstream Windows packaging bug, 0.22 fixes it)
+clickhouse-arrow = "0.2"
+adbc_core = "0.22"
+adbc_driver_manager = "0.22"
+
 # caching
 moka = { version = "0.12", features = ["future"] }
 

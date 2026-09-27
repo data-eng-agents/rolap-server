@@ -12,5 +12,11 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 anyhow = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+rolap-mdx = { path = "../rolap-mdx" }
+rolap-ir = { path = "../rolap-ir" }
+rolap-semantic = { path = "../rolap-semantic" }
+rolap-sql = { path = "../rolap-sql" }
+rolap-connector = { path = "../rolap-connector" }

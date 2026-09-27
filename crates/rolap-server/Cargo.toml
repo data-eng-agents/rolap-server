@@ -16,6 +16,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 rolap-xmla = { path = "../rolap-xmla" }
+rolap-mdx = { path = "../rolap-mdx" }
+rolap-ir = { path = "../rolap-ir" }
+rolap-sql = { path = "../rolap-sql" }
 rolap-semantic = { path = "../rolap-semantic" }
 rolap-connector = { path = "../rolap-connector" }
 rolap-cache = { path = "../rolap-cache" }

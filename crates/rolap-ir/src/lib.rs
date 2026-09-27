@@ -13,6 +13,7 @@
 
 pub mod normalize;
 pub mod olap;
+pub mod rel;
 pub mod resolver;
 
 pub use normalize::normalize_ir;

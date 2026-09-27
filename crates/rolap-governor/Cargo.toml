@@ -10,3 +10,6 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+rolap-ir = { path = "../rolap-ir" }
+rolap-connector = { path = "../rolap-connector" }
+arrow = { workspace = true }

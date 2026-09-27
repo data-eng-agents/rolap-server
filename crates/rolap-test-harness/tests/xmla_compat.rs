@@ -13,6 +13,7 @@
 mod common;
 use common::*;
 use insta::assert_snapshot;
+use rolap_connector::DatabaseConnector;
 
 #[tokio::test]
 async fn capture_discover_cubes() {
@@ -122,3 +123,80 @@ capture_mdx!(
      SELECT {[Measures].[Store Sales], [Measures].[Store Cost], [Measures].[Profit]} \
      ON COLUMNS, {[Time].[1997].[Q1]} ON ROWS FROM [Sales]"
 );
+
+// ── DuckDB corpus run (Phase 3 Step 3.6) ─────────────────────────────
+//
+// All 16 seed queries compile against DuckDB — the backend-agnosticism
+// proof (ADR-0002: DuckDB is CI/test-only, never a product target).
+// Execution against the synthetic DuckDB sample is not possible (different
+// schema: db.sales vs foodmart.sales_fact_1997); a FoodMart-shaped DuckDB
+// database would be needed for that.
+
+fn foodmart_model() -> rolap_semantic::SemanticModel {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rolap-ir/tests/fixtures/foodmart.yaml"
+    );
+    let text = std::fs::read_to_string(path).expect("foodmart fixture must exist");
+    rolap_semantic::SemanticModel::load_str(&text, "foodmart.yaml").expect("fixture must validate")
+}
+
+/// All 16 seeds compile against DuckDB (backend-agnostic compilation).
+#[tokio::test]
+async fn duckdb_corpus_all_seeds_compile() {
+    let model = foodmart_model();
+    let connector = rolap_connector::DuckDBConnector::connect(
+        &std::env::var("ROLAP_DUCKDB_SAMPLE").unwrap_or_else(|_| {
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test-workspace/sample-data/duckdb/sample.duckdb"
+            )
+            .to_string()
+        }),
+        "",
+        "",
+        "",
+    )
+    .expect("duckdb connector");
+    let session =
+        std::collections::BTreeMap::from([("$user.store_country".to_string(), "USA".to_string())]);
+
+    for path in SEED_PATHS {
+        let mdx_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-workspace/tests/mdx/"
+        );
+        let text = std::fs::read_to_string(format!("{mdx_path}{path}"))
+            .unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+        let ast = rolap_mdx::parse_mdx(text.trim())
+            .unwrap_or_else(|e| panic!("parse failed for {path}: {e:?}"));
+        let ir = rolap_ir::Resolver::new(&model)
+            .resolve(&ast, Some("RegionalManager"))
+            .unwrap_or_else(|e| panic!("resolve failed for {path}: {e}"));
+        let plan = rolap_ir::lower(&ir, &model, &session)
+            .unwrap_or_else(|e| panic!("lower failed for {path}: {e}"));
+        let caps = connector.capabilities();
+        let sql = rolap_sql::compile(&plan.root, "duckdb", &caps)
+            .unwrap_or_else(|e| panic!("compile failed for {path}: {e}"));
+        assert!(sql.contains("SELECT"), "{path}: {sql}");
+    }
+}
+
+const SEED_PATHS: &[&str] = &[
+    "01-basic/select-measure-on-columns.mdx",
+    "01-basic/select-measure-on-rows.mdx",
+    "01-basic/select-two-measures.mdx",
+    "02-dimensions/crossjoin-year-product.mdx",
+    "02-dimensions/product-category-members.mdx",
+    "03-filters/where-country-usa.mdx",
+    "03-filters/where-year-1997.mdx",
+    "04-functions/nonempty.mdx",
+    "04-functions/topcount.mdx",
+    "04-functions/order.mdx",
+    "05-calculated-members/simple-arithmetic.mdx",
+    "05-calculated-members/ratio.mdx",
+    "06-subtotals/subtotal-by-year.mdx",
+    "06-subtotals/grand-total.mdx",
+    "07-drilldown/drilldown-year-quarter.mdx",
+    "07-drilldown/drilldown-product-family.mdx",
+];

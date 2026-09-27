@@ -3366,6 +3366,9 @@ dependencies = [
 name = "rolap-governor"
 version = "0.1.0"
 dependencies = [
+ "arrow",
+ "rolap-connector",
+ "rolap-ir",
  "serde",
  "thiserror 1.0.69",
  "tokio",
@@ -3472,6 +3475,7 @@ dependencies = [
  "rolap-mdx",
  "rolap-semantic",
  "rolap-sql",
+ "rolap-xmla",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

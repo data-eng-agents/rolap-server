@@ -1,17 +1,626 @@
-//! Capability-aware SQL compiler: Relational IR -> dialect-specific SQL for ClickHouse and Apache Doris (and future backends).
+//! Capability-aware SQL compiler: Relational IR → ClickHouse / DuckDB SQL.
 //!
-//! See `docs/ARCHITECTURE.md` for how this crate fits into the overall
-//! system, and `docs/SPEC.md` for the v1 scope this crate is responsible
-//! for implementing.
+//! Entry points: [`compile`] (SQL string) and [`explain`] (SQL + backend +
+//! capabilities consulted — consumed by `rolap explain`). Same `RelNode`
+//! in, dialect out: every backend difference lives in a dialect rule
+//! ([`clickhouse`] / [`duckdb`]), never in an IR fork (SPEC §1.2).
+//!
+//! Compilation strategy: the lowering (Step 3.1) emits regular spines —
+//! `Sort → Limit → Project → Aggregate → Filter* → Join* → Scan`, with
+//! `Union` of such chains for mixed-level sets. One spine folds into a
+//! single flat `SELECT` (no nested subqueries except union branches), which
+//! is what columnar engines plan best. Anything outside those shapes — a
+//! `Filter` above an `Aggregate` (would be `HAVING`), a join of non-scans,
+//! nested `Project`s — is [`SqlError::UnsupportedShape`], never silently
+//! miscompiled.
+//!
+//! Output column names always equal the plan's canonical names: references
+//! split dotted names into quoted parts (`"a"."b"."c"`) while aliases quote
+//! the whole name (`"a.b.c"`), so result headers match
+//! [`RelPlan`](rolap_ir::RelPlan) `axis_columns` / `measure_columns`
+//! exactly (the cellset layer depends on this in Step 3.4).
+
+use rolap_connector::Capabilities;
+use rolap_ir::{AggExpr, BinOp, Expr, RelNode, SortDir};
 
 pub mod clickhouse;
 pub mod duckdb;
 
-/// Placeholder error type for this crate. Replace with a proper
-/// `thiserror`-derived enum once the real API surface is defined.
+/// SQL compilation failures: unknown backends and plan shapes outside the
+/// lowering's spine grammar (see module docs).
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// Catch-all until crate-specific error variants are designed.
-    #[error("not yet implemented: {0}")]
-    NotImplemented(&'static str),
+pub enum SqlError {
+    /// `backend` is not `"clickhouse"` or `"duckdb"` (Doris arrives in
+    /// Phase 4, not as a surprise string — SPEC §1.2 item 4).
+    #[error("unknown backend '{0}' (v1 supports 'clickhouse' and 'duckdb')")]
+    UnknownBackend(String),
+    /// Plan shape the flat spine compiler cannot represent faithfully.
+    #[error("unsupported plan shape for SQL compilation: {0}")]
+    UnsupportedShape(String),
+}
+
+/// Compiled SQL plus its provenance: which backend string produced it and
+/// which capability flags were consulted (SPEC §1.2 item 7).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Explained {
+    pub sql: String,
+    pub backend: String,
+    pub capabilities_used: Vec<String>,
+}
+
+/// Compile a relational plan node to a SQL string for `backend`
+/// (`"clickhouse"` | `"duckdb"`).
+pub fn compile(rel: &RelNode, backend: &str, caps: &Capabilities) -> Result<String, SqlError> {
+    let explained = explain(rel, backend, caps)?;
+    tracing::debug!(backend, sql_len = explained.sql.len(), "compiled SQL");
+    Ok(explained.sql)
+}
+
+/// Compile like [`compile`], also reporting provenance.
+pub fn explain(rel: &RelNode, backend: &str, caps: &Capabilities) -> Result<Explained, SqlError> {
+    let dialect = Dialect::parse(backend)?;
+    let mut used = Vec::new();
+    let sql = compile_top(rel, dialect, caps, &mut used)?;
+    Ok(Explained {
+        sql,
+        backend: backend.to_string(),
+        capabilities_used: used,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    ClickHouse,
+    DuckDB,
+}
+
+impl Dialect {
+    fn parse(backend: &str) -> Result<Self, SqlError> {
+        match backend {
+            "clickhouse" => Ok(Self::ClickHouse),
+            "duckdb" => Ok(Self::DuckDB),
+            other => Err(SqlError::UnknownBackend(other.to_string())),
+        }
+    }
+
+    fn render_agg(
+        self,
+        agg: &AggExpr,
+        caps: &Capabilities,
+        used: &mut Vec<String>,
+    ) -> Result<String, SqlError> {
+        match self {
+            Self::ClickHouse => clickhouse::render_agg(agg, caps, used),
+            Self::DuckDB => duckdb::render_agg(agg, caps, used),
+        }
+    }
+}
+
+fn mark_used(used: &mut Vec<String>, cap: &str) {
+    if !used.iter().any(|c| c == cap) {
+        used.push(cap.to_string());
+    }
+}
+
+// ── Spine compiler ───────────────────────────────────────────────────
+
+/// One flat SELECT under construction.
+#[derive(Default)]
+struct Select {
+    /// `(expr_sql, alias_sql)` from `Project` (absent → derived from
+    /// `Aggregate`, or `*` when neither exists).
+    select: Option<Vec<(String, String)>>,
+    from: Option<String>,
+    joins: Vec<(String, Vec<(String, String)>)>,
+    /// `(below_aggregation, predicate_sql)`: a filter visited before any
+    /// `Aggregate` sits *above* it in the tree (`HAVING`) unless the plan
+    /// has no aggregation at all — checked at render time.
+    wheres: Vec<(bool, String)>,
+    /// `(ref_sql, alias_sql)` group columns.
+    group_by: Vec<(String, String)>,
+    /// `(agg_sql, alias_sql)` measures.
+    aggs: Vec<(String, String)>,
+    aggregated: bool,
+}
+
+fn compile_top(
+    rel: &RelNode,
+    dialect: Dialect,
+    caps: &Capabilities,
+    used: &mut Vec<String>,
+) -> Result<String, SqlError> {
+    // Top-level Sort/Limit apply above a Union too
+    // (`... UNION ALL ... ORDER BY ... LIMIT ...`).
+    let mut order: Option<Vec<(String, String)>> = None;
+    let mut limit: Option<u32> = None;
+    let mut node = rel;
+    loop {
+        match node {
+            RelNode::Sort { source, keys } => {
+                if order.is_some() {
+                    return Err(SqlError::UnsupportedShape("nested Sort".to_string()));
+                }
+                order = Some(
+                    keys.iter()
+                        .map(|(c, d)| {
+                            (
+                                quote_alias(c),
+                                match d {
+                                    SortDir::Asc => "ASC",
+                                    SortDir::Desc => "DESC",
+                                }
+                                .to_string(),
+                            )
+                        })
+                        .collect(),
+                );
+                node = source;
+            }
+            RelNode::Limit { source, n } => {
+                if limit.is_some() {
+                    return Err(SqlError::UnsupportedShape("nested Limit".to_string()));
+                }
+                limit = Some(*n);
+                node = source;
+            }
+            _ => break,
+        }
+    }
+    let mut sql = match node {
+        RelNode::Union { inputs } => {
+            if inputs.is_empty() {
+                return Err(SqlError::UnsupportedShape("empty Union".to_string()));
+            }
+            let mut branches = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                branches.push(format!("({})", compile_select(input, dialect, caps, used)?));
+            }
+            branches.join("\nUNION ALL\n")
+        }
+        _ => compile_select(node, dialect, caps, used)?,
+    };
+    if let Some(keys) = order {
+        let list = keys
+            .iter()
+            .map(|(c, d)| format!("{c} {d}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!("\nORDER BY {list}"));
+    }
+    if let Some(n) = limit {
+        sql.push_str(&format!("\nLIMIT {n}"));
+    }
+    Ok(sql)
+}
+
+fn compile_select(
+    rel: &RelNode,
+    dialect: Dialect,
+    caps: &Capabilities,
+    used: &mut Vec<String>,
+) -> Result<String, SqlError> {
+    let mut sel = Select::default();
+    walk(rel, &mut sel, dialect, caps, used)?;
+    render_select(&sel)
+}
+
+/// Fold one spine into a [`Select`]. `Sort`/`Limit` are rejected here — they
+/// live at the plan top (`compile_top`); a sort buried mid-spine would need
+/// subquery semantics this flat compiler does not model.
+fn walk(
+    node: &RelNode,
+    sel: &mut Select,
+    dialect: Dialect,
+    caps: &Capabilities,
+    used: &mut Vec<String>,
+) -> Result<(), SqlError> {
+    match node {
+        RelNode::Sort { .. } => Err(SqlError::UnsupportedShape(
+            "Sort below plan top (subquery ordering out of scope)".to_string(),
+        )),
+        RelNode::Limit { .. } => Err(SqlError::UnsupportedShape(
+            "Limit below plan top (subquery limiting out of scope)".to_string(),
+        )),
+        RelNode::Project { source, columns } => {
+            if sel.select.is_some() {
+                return Err(SqlError::UnsupportedShape("nested Project".to_string()));
+            }
+            sel.select = Some(
+                columns
+                    .iter()
+                    .map(|(alias, e)| (render_expr(e), quote_alias(alias)))
+                    .collect(),
+            );
+            walk(source, sel, dialect, caps, used)
+        }
+        RelNode::Aggregate {
+            source,
+            group_by,
+            measures,
+        } => {
+            if sel.aggregated {
+                return Err(SqlError::UnsupportedShape("nested Aggregate".to_string()));
+            }
+            sel.aggregated = true;
+            sel.group_by = group_by
+                .iter()
+                .map(|c| (quote_ref(c), quote_alias(c)))
+                .collect();
+            let mut aggs = Vec::with_capacity(measures.len());
+            for m in measures {
+                aggs.push((dialect.render_agg(m, caps, used)?, quote_alias(&m.alias)));
+            }
+            sel.aggs = aggs;
+            walk(source, sel, dialect, caps, used)
+        }
+        RelNode::Filter { source, predicate } => {
+            sel.wheres.push((sel.aggregated, render_expr(predicate)));
+            walk(source, sel, dialect, caps, used)
+        }
+        RelNode::Scan { .. } | RelNode::Join { .. } => walk_factor(node, sel),
+        RelNode::Union { .. } => Err(SqlError::UnsupportedShape(
+            "Union below plan top".to_string(),
+        )),
+    }
+}
+
+/// Fold the `Join* → Scan` chain into `FROM` + `INNER JOIN`s. The left spine
+/// must bottom out at the fact scan; join inputs must be scans (exactly what
+/// the lowering emits).
+fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
+    match node {
+        RelNode::Scan { table } => {
+            if sel.from.is_some() {
+                return Err(SqlError::UnsupportedShape(
+                    "multiple Scan roots".to_string(),
+                ));
+            }
+            sel.from = Some(quote_ref(table));
+            Ok(())
+        }
+        RelNode::Join { left, right, keys } => {
+            walk_factor(left, sel)?;
+            let RelNode::Scan { table } = right.as_ref() else {
+                return Err(SqlError::UnsupportedShape(
+                    "join of non-scan input".to_string(),
+                ));
+            };
+            sel.joins.push((
+                quote_ref(table),
+                keys.iter()
+                    .map(|(l, r)| (quote_ref(l), quote_ref(r)))
+                    .collect(),
+            ));
+            Ok(())
+        }
+        _ => Err(SqlError::UnsupportedShape(
+            "non-scan node below filter/join spine".to_string(),
+        )),
+    }
+}
+
+fn render_select(sel: &Select) -> Result<String, SqlError> {
+    let items: Vec<String> = match (&sel.select, sel.aggregated) {
+        (Some(cols), _) => cols.iter().map(|(e, a)| format!("{e} AS {a}")).collect(),
+        (None, true) => {
+            let mut items: Vec<String> = sel
+                .group_by
+                .iter()
+                .map(|(r, a)| format!("{r} AS {a}"))
+                .collect();
+            items.extend(sel.aggs.iter().map(|(e, a)| format!("{e} AS {a}")));
+            items
+        }
+        (None, false) => vec!["*".to_string()],
+    };
+    let from = sel
+        .from
+        .as_ref()
+        .ok_or_else(|| SqlError::UnsupportedShape("plan without Scan".to_string()))?;
+    let mut sql = format!("SELECT {}", items.join(", "));
+    sql.push_str(&format!("\nFROM {from}"));
+    for (table, keys) in &sel.joins {
+        let cond = keys
+            .iter()
+            .map(|(l, r)| format!("{l} = {r}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        sql.push_str(&format!("\nINNER JOIN {table} ON {cond}"));
+    }
+    if !sel.wheres.is_empty() {
+        if sel.aggregated && sel.wheres.iter().any(|(below, _)| !below) {
+            return Err(SqlError::UnsupportedShape(
+                "Filter above Aggregate (HAVING out of scope)".to_string(),
+            ));
+        }
+        let cond = sel
+            .wheres
+            .iter()
+            .map(|(_, w)| w.clone())
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        sql.push_str(&format!("\nWHERE {cond}"));
+    }
+    if sel.aggregated && !sel.group_by.is_empty() {
+        let groups = sel
+            .group_by
+            .iter()
+            .map(|(r, _)| r.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!("\nGROUP BY {groups}"));
+    }
+    Ok(sql)
+}
+
+// ── Shared rendering ─────────────────────────────────────────────────
+
+/// Quote a dotted reference part-by-part: `a.b.c` → `"a"."b"."c"`.
+fn quote_ref(name: &str) -> String {
+    name.split('.')
+        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Quote an output alias as one identifier: `a.b` → `"a.b"`, so result
+/// headers equal the plan's canonical names exactly.
+fn quote_alias(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn render_expr(e: &Expr) -> String {
+    match e {
+        Expr::Column(c) => quote_ref(c),
+        Expr::Str(s) => format!("'{}'", s.replace('\'', "''")),
+        Expr::Num(n) => format!("{n}"),
+        Expr::Bool(b) => format!("{b}"),
+        Expr::Null => "NULL".to_string(),
+        Expr::List(items) => {
+            let inner = items.iter().map(render_expr).collect::<Vec<_>>().join(", ");
+            format!("({inner})")
+        }
+        Expr::Binary { left, op, right } => {
+            let l = render_expr(left);
+            let r = render_expr(right);
+            if *op == BinOp::In {
+                format!("({l} IN {r})")
+            } else {
+                format!("({l} {} {r})", render_binop(*op))
+            }
+        }
+        Expr::Paren(inner) => format!("({})", render_expr(inner)),
+    }
+}
+
+fn render_binop(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Eq => "=",
+        BinOp::NotEq => "<>",
+        BinOp::Lt => "<",
+        BinOp::LtEq => "<=",
+        BinOp::Gt => ">",
+        BinOp::GtEq => ">=",
+        BinOp::And => "AND",
+        BinOp::Or => "OR",
+        BinOp::In => "IN",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rolap_ir::{AggExpr, Aggregation, RelNode};
+
+    fn caps_exact() -> Capabilities {
+        Capabilities {
+            exact_distinct_count: true,
+            ..Default::default()
+        }
+    }
+
+    fn caps_approx() -> Capabilities {
+        Capabilities {
+            exact_distinct_count: false,
+            approx_aggregations: true,
+            ..Default::default()
+        }
+    }
+
+    fn scan_agg_plan() -> RelNode {
+        RelNode::Aggregate {
+            source: Box::new(RelNode::Filter {
+                source: Box::new(RelNode::Scan {
+                    table: "foodmart.sales_fact_1997".to_string(),
+                }),
+                predicate: Expr::Binary {
+                    left: Box::new(Expr::Column("the_year".to_string())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Num(1997.0)),
+                },
+            }),
+            group_by: vec!["foodmart.time_by_day.the_year".to_string()],
+            measures: vec![AggExpr {
+                alias: "Unit Sales".to_string(),
+                aggregation: Aggregation::Sum,
+                column: Some("foodmart.sales_fact_1997.unit_sales".to_string()),
+            }],
+        }
+    }
+
+    #[test]
+    fn quoting_splits_refs_but_not_aliases() {
+        assert_eq!(quote_ref("a.b.c"), "\"a\".\"b\".\"c\"");
+        assert_eq!(quote_alias("a.b.c"), "\"a.b.c\"");
+        assert_eq!(quote_alias("Store Sales"), "\"Store Sales\"");
+        assert_eq!(quote_ref("we\"ird.x"), "\"we\"\"ird\".\"x\"");
+    }
+
+    #[test]
+    fn string_literals_escape_quotes() {
+        assert_eq!(render_expr(&Expr::Str("O'Brien".to_string())), "'O''Brien'");
+    }
+
+    #[test]
+    fn aggregate_plan_compiles_both_dialects() {
+        let plan = scan_agg_plan();
+        for backend in ["clickhouse", "duckdb"] {
+            let sql = compile(&plan, backend, &caps_exact()).unwrap();
+            assert!(
+                sql.contains("FROM \"foodmart\".\"sales_fact_1997\""),
+                "{sql}"
+            );
+            assert!(
+                sql.contains("GROUP BY \"foodmart\".\"time_by_day\".\"the_year\""),
+                "{sql}"
+            );
+            assert!(
+                sql.contains("sum(\"foodmart\".\"sales_fact_1997\".\"unit_sales\")"),
+                "{sql}"
+            );
+            assert!(sql.contains("WHERE (\"the_year\" = 1997)"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn output_aliases_match_plan_names() {
+        let sql = compile(&scan_agg_plan(), "clickhouse", &caps_exact()).unwrap();
+        assert!(
+            sql.contains("AS \"foodmart.time_by_day.the_year\""),
+            "{sql}"
+        );
+        assert!(sql.contains("AS \"Unit Sales\""), "{sql}");
+    }
+
+    #[test]
+    fn count_star_differs_by_dialect() {
+        let plan = RelNode::Aggregate {
+            source: Box::new(RelNode::Scan {
+                table: "f".to_string(),
+            }),
+            group_by: vec![],
+            measures: vec![AggExpr {
+                alias: "N".to_string(),
+                aggregation: Aggregation::Count,
+                column: None,
+            }],
+        };
+        let ch = compile(&plan, "clickhouse", &caps_exact()).unwrap();
+        assert!(ch.contains("count()"), "{ch}");
+        let dd = compile(&plan, "duckdb", &caps_exact()).unwrap();
+        assert!(dd.contains("count(*)"), "{dd}");
+    }
+
+    #[test]
+    fn distinct_count_exact_vs_approx() {
+        let plan = RelNode::Aggregate {
+            source: Box::new(RelNode::Scan {
+                table: "foodmart.sales_fact_1997".to_string(),
+            }),
+            group_by: vec![],
+            measures: vec![AggExpr {
+                alias: "Customer Count".to_string(),
+                aggregation: Aggregation::CountDistinct,
+                column: Some("foodmart.sales_fact_1997.customer_id".to_string()),
+            }],
+        };
+        let exact = compile(&plan, "clickhouse", &caps_exact()).unwrap();
+        assert!(exact.contains("uniqExact("), "{exact}");
+        let approx = compile(&plan, "clickhouse", &caps_approx()).unwrap();
+        assert!(approx.contains("uniq("), "{approx}");
+        assert!(!approx.contains("uniqExact("), "{approx}");
+        let dd = compile(&plan, "duckdb", &caps_exact()).unwrap();
+        assert!(dd.contains("count(DISTINCT "), "{dd}");
+    }
+
+    #[test]
+    fn explain_reports_capabilities_used() {
+        let plan = RelNode::Aggregate {
+            source: Box::new(RelNode::Scan {
+                table: "f".to_string(),
+            }),
+            group_by: vec![],
+            measures: vec![AggExpr {
+                alias: "C".to_string(),
+                aggregation: Aggregation::CountDistinct,
+                column: Some("f.c".to_string()),
+            }],
+        };
+        let exact = explain(&plan, "clickhouse", &caps_exact()).unwrap();
+        assert_eq!(exact.backend, "clickhouse");
+        assert_eq!(exact.capabilities_used, vec!["exact_distinct_count"]);
+        let approx = explain(&plan, "clickhouse", &caps_approx()).unwrap();
+        assert_eq!(approx.capabilities_used, vec!["approx_aggregations"]);
+        let plain = explain(&scan_agg_plan(), "clickhouse", &caps_exact()).unwrap();
+        assert!(plain.capabilities_used.is_empty(), "{plain:?}");
+    }
+
+    #[test]
+    fn unknown_backend_is_an_error() {
+        let err = compile(&scan_agg_plan(), "doris", &caps_exact()).unwrap_err();
+        assert!(matches!(err, SqlError::UnknownBackend(_)));
+    }
+
+    #[test]
+    fn union_sort_limit_layout() {
+        let branch = |group: &str| RelNode::Project {
+            source: Box::new(RelNode::Aggregate {
+                source: Box::new(RelNode::Scan {
+                    table: "f".to_string(),
+                }),
+                group_by: vec![group.to_string()],
+                measures: vec![],
+            }),
+            columns: vec![(group.to_string(), Expr::Column(group.to_string()))],
+        };
+        let plan = RelNode::Limit {
+            source: Box::new(RelNode::Sort {
+                source: Box::new(RelNode::Union {
+                    inputs: vec![branch("a"), branch("b")],
+                }),
+                keys: vec![("a".to_string(), SortDir::Desc)],
+            }),
+            n: 10,
+        };
+        let sql = compile(&plan, "duckdb", &caps_exact()).unwrap();
+        assert!(sql.contains("UNION ALL"), "{sql}");
+        let order_pos = sql.find("ORDER BY").expect("ORDER BY");
+        let union_pos = sql.find("UNION ALL").expect("UNION ALL");
+        assert!(order_pos > union_pos, "{sql}");
+        assert!(sql.contains("LIMIT 10"), "{sql}");
+    }
+
+    #[test]
+    fn misplaced_nodes_fail_closed() {
+        // Filter above Aggregate (would need HAVING).
+        let having = RelNode::Filter {
+            source: Box::new(scan_agg_plan()),
+            predicate: Expr::Bool(true),
+        };
+        assert!(compile(&having, "clickhouse", &caps_exact()).is_err());
+        // Join of non-scans.
+        let bad_join = RelNode::Join {
+            left: Box::new(scan_agg_plan()),
+            right: Box::new(scan_agg_plan()),
+            keys: vec![],
+        };
+        assert!(compile(&bad_join, "clickhouse", &caps_exact()).is_err());
+    }
+
+    #[test]
+    fn emitted_sql_parses() {
+        // Self-check: representative outputs must be syntactically valid SQL.
+        let dialect = sqlparser::dialect::GenericDialect {};
+        for sql in [
+            compile(&scan_agg_plan(), "clickhouse", &caps_exact()).unwrap(),
+            compile(&scan_agg_plan(), "duckdb", &caps_exact()).unwrap(),
+        ] {
+            sqlparser::parser::Parser::parse_sql(&dialect, &sql)
+                .unwrap_or_else(|e| panic!("unparsable SQL: {e}\n{sql}"));
+        }
+    }
 }

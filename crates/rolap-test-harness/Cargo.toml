@@ -40,3 +40,7 @@ pretty_assertions = "1"
 rolap-ir = { path = "../rolap-ir" }
 rolap-sql = { path = "../rolap-sql" }
 rolap-connector = { path = "../rolap-connector" }
+# Needed by sql_compiler.rs, which exercises the real pipeline
+# (parse -> resolve -> lower -> compile) against the seed corpus.
+rolap-mdx = { path = "../rolap-mdx" }
+rolap-semantic = { path = "../rolap-semantic" }

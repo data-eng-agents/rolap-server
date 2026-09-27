@@ -1,0 +1,18 @@
+---
+source: crates/rolap-ir/tests/lower_seed.rs
+expression: plan.render()
+---
+fact: foodmart.sales_fact_1997
+axis[0]: (none)
+axis[1]: foodmart.product.product_family, foodmart.time_by_day.the_year, foodmart.time_by_day.quarter
+measures: Unit Sales
+Aggregate by [foodmart.product.product_family, foodmart.time_by_day.the_year, foodmart.time_by_day.quarter] measures [Sum(foodmart.sales_fact_1997.unit_sales) AS Unit Sales]
+  Filter (foodmart.store.store_country Eq 'USA')
+    Filter (((foodmart.time_by_day.the_year Eq 1997) And (foodmart.time_by_day.quarter Eq 'Q1')) Or ((foodmart.time_by_day.the_year Eq 1997) And (foodmart.time_by_day.quarter Eq 'Q2')))
+      Join on foodmart.sales_fact_1997.store_id=foodmart.store.store_id
+        Join on foodmart.sales_fact_1997.product_id=foodmart.product.product_id
+          Join on foodmart.sales_fact_1997.time_id=foodmart.time_by_day.time_id
+            Scan foodmart.sales_fact_1997
+            Scan foodmart.time_by_day
+          Scan foodmart.product
+        Scan foodmart.store

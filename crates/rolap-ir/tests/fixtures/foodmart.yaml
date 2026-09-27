@@ -24,6 +24,13 @@ cube:
     - name: Customer Count
       column: customer_id
       aggregation: count_distinct
+    # Cube-level calculated measure (Phase 3 Step 3.1): `ratio.mdx` inlines
+    # WITH member `[Measures].[Margin Ratio]` over this name, so it must
+    # resolve here. Validated: calculated requires expression, no
+    # column/aggregation (fails closed otherwise).
+    - name: Profit
+      calculated: true
+      expression: "[Measures].[Store Sales] - [Measures].[Store Cost]"
 
   dimensions:
     - name: Time

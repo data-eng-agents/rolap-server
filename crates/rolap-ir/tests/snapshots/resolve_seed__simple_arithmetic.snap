@@ -1,0 +1,164 @@
+---
+source: crates/rolap-ir/tests/resolve_seed.rs
+expression: normalize_ir(&ir)
+---
+{
+  "Filter": {
+    "source": {
+      "With": {
+        "members": [
+          {
+            "name": "[Measures].[Profit]",
+            "expression": "[Measures].[Store Sales] - [Measures].[Store Cost]",
+            "format_string": null
+          }
+        ],
+        "body": {
+          "Project": {
+            "source": {
+              "CubeScan": {
+                "cube": "Sales",
+                "role": "RegionalManager"
+              }
+            },
+            "axes": [
+              {
+                "name": "Columns",
+                "set": {
+                  "kind": "Tuple",
+                  "dimension": null,
+                  "hierarchy": null,
+                  "level": null,
+                  "member": null,
+                  "children": [
+                    {
+                      "kind": "Explicit",
+                      "dimension": "Measures",
+                      "hierarchy": null,
+                      "level": null,
+                      "member": {
+                        "unique_name": "[Measures].[Store Sales]",
+                        "dimension": "Measures",
+                        "name": "Store Sales",
+                        "span": {
+                          "start": 94,
+                          "end": 118,
+                          "line": 0,
+                          "column": 0
+                        }
+                      },
+                      "children": [],
+                      "top_n": null,
+                      "measure": null,
+                      "order_dir": null,
+                      "filter_expr": null
+                    },
+                    {
+                      "kind": "Explicit",
+                      "dimension": "Measures",
+                      "hierarchy": null,
+                      "level": null,
+                      "member": {
+                        "unique_name": "[Measures].[Store Cost]",
+                        "dimension": "Measures",
+                        "name": "Store Cost",
+                        "span": {
+                          "start": 120,
+                          "end": 143,
+                          "line": 0,
+                          "column": 0
+                        }
+                      },
+                      "children": [],
+                      "top_n": null,
+                      "measure": null,
+                      "order_dir": null,
+                      "filter_expr": null
+                    },
+                    {
+                      "kind": "Explicit",
+                      "dimension": "Measures",
+                      "hierarchy": null,
+                      "level": null,
+                      "member": {
+                        "unique_name": "[Measures].[Profit]",
+                        "dimension": "Measures",
+                        "name": "Profit",
+                        "span": {
+                          "start": 145,
+                          "end": 164,
+                          "line": 0,
+                          "column": 0
+                        }
+                      },
+                      "children": [],
+                      "top_n": null,
+                      "measure": null,
+                      "order_dir": null,
+                      "filter_expr": null
+                    }
+                  ],
+                  "top_n": null,
+                  "measure": null,
+                  "order_dir": null,
+                  "filter_expr": null
+                },
+                "non_empty": false
+              },
+              {
+                "name": "Rows",
+                "set": {
+                  "kind": "Tuple",
+                  "dimension": null,
+                  "hierarchy": null,
+                  "level": null,
+                  "member": null,
+                  "children": [
+                    {
+                      "kind": "Explicit",
+                      "dimension": "Time",
+                      "hierarchy": null,
+                      "level": null,
+                      "member": {
+                        "unique_name": "[Time].[1997].[Q1]",
+                        "dimension": "Time",
+                        "name": "Q1",
+                        "span": {
+                          "start": 179,
+                          "end": 197,
+                          "line": 0,
+                          "column": 0
+                        }
+                      },
+                      "children": [],
+                      "top_n": null,
+                      "measure": null,
+                      "order_dir": null,
+                      "filter_expr": null
+                    }
+                  ],
+                  "top_n": null,
+                  "measure": null,
+                  "order_dir": null,
+                  "filter_expr": null
+                },
+                "non_empty": false
+              }
+            ]
+          }
+        }
+      }
+    },
+    "predicate": {
+      "Comparison": {
+        "left": {
+          "Attr": "store_country"
+        },
+        "op": "Eq",
+        "right": {
+          "Session": "$user.store_country"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,131 @@
+---
+source: crates/rolap-ir/tests/resolve_seed.rs
+expression: normalize_ir(&ir)
+---
+{
+  "Filter": {
+    "source": {
+      "Project": {
+        "source": {
+          "CubeScan": {
+            "cube": "Sales",
+            "role": "RegionalManager"
+          }
+        },
+        "axes": [
+          {
+            "name": "Columns",
+            "set": {
+              "kind": "Tuple",
+              "dimension": null,
+              "hierarchy": null,
+              "level": null,
+              "member": null,
+              "children": [
+                {
+                  "kind": "Explicit",
+                  "dimension": "Measures",
+                  "hierarchy": null,
+                  "level": null,
+                  "member": {
+                    "unique_name": "[Measures].[Unit Sales]",
+                    "dimension": "Measures",
+                    "name": "Unit Sales",
+                    "span": {
+                      "start": 8,
+                      "end": 31,
+                      "line": 0,
+                      "column": 0
+                    }
+                  },
+                  "children": [],
+                  "top_n": null,
+                  "measure": null,
+                  "order_dir": null,
+                  "filter_expr": null
+                }
+              ],
+              "top_n": null,
+              "measure": null,
+              "order_dir": null,
+              "filter_expr": null
+            },
+            "non_empty": false
+          },
+          {
+            "name": "Rows",
+            "set": {
+              "kind": "Tuple",
+              "dimension": null,
+              "hierarchy": null,
+              "level": null,
+              "member": null,
+              "children": [
+                {
+                  "kind": "Children",
+                  "dimension": "Time",
+                  "hierarchy": null,
+                  "level": null,
+                  "member": {
+                    "unique_name": "[Time].[1997]",
+                    "dimension": "Time",
+                    "name": "1997",
+                    "span": {
+                      "start": 46,
+                      "end": 59,
+                      "line": 0,
+                      "column": 0
+                    }
+                  },
+                  "children": [],
+                  "top_n": null,
+                  "measure": null,
+                  "order_dir": null,
+                  "filter_expr": null
+                },
+                {
+                  "kind": "Explicit",
+                  "dimension": "Time",
+                  "hierarchy": null,
+                  "level": null,
+                  "member": {
+                    "unique_name": "[Time].[1997]",
+                    "dimension": "Time",
+                    "name": "1997",
+                    "span": {
+                      "start": 70,
+                      "end": 83,
+                      "line": 0,
+                      "column": 0
+                    }
+                  },
+                  "children": [],
+                  "top_n": null,
+                  "measure": null,
+                  "order_dir": null,
+                  "filter_expr": null
+                }
+              ],
+              "top_n": null,
+              "measure": null,
+              "order_dir": null,
+              "filter_expr": null
+            },
+            "non_empty": false
+          }
+        ]
+      }
+    },
+    "predicate": {
+      "Comparison": {
+        "left": {
+          "Attr": "store_country"
+        },
+        "op": "Eq",
+        "right": {
+          "Session": "$user.store_country"
+        }
+      }
+    }
+  }
+}

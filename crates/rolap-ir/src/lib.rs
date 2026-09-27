@@ -15,6 +15,8 @@ pub mod normalize;
 pub mod olap;
 pub mod resolver;
 
+pub use normalize::normalize_ir;
+
 pub use olap::{
     Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr, ResolverError,
 };

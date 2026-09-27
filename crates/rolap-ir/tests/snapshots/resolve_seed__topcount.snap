@@ -1,0 +1,99 @@
+---
+source: crates/rolap-ir/tests/resolve_seed.rs
+expression: normalize_ir(&ir)
+---
+{
+  "Filter": {
+    "source": {
+      "Project": {
+        "source": {
+          "CubeScan": {
+            "cube": "Sales",
+            "role": "RegionalManager"
+          }
+        },
+        "axes": [
+          {
+            "name": "Columns",
+            "set": {
+              "kind": "Tuple",
+              "dimension": null,
+              "hierarchy": null,
+              "level": null,
+              "member": null,
+              "children": [
+                {
+                  "kind": "Explicit",
+                  "dimension": "Measures",
+                  "hierarchy": null,
+                  "level": null,
+                  "member": {
+                    "unique_name": "[Measures].[Store Sales]",
+                    "dimension": "Measures",
+                    "name": "Store Sales",
+                    "span": {
+                      "start": 8,
+                      "end": 32,
+                      "line": 0,
+                      "column": 0
+                    }
+                  },
+                  "children": [],
+                  "top_n": null,
+                  "measure": null,
+                  "order_dir": null,
+                  "filter_expr": null
+                }
+              ],
+              "top_n": null,
+              "measure": null,
+              "order_dir": null,
+              "filter_expr": null
+            },
+            "non_empty": false
+          },
+          {
+            "name": "Rows",
+            "set": {
+              "kind": "TopCount",
+              "dimension": null,
+              "hierarchy": null,
+              "level": null,
+              "member": null,
+              "children": [
+                {
+                  "kind": "Members",
+                  "dimension": "Product",
+                  "hierarchy": null,
+                  "level": "Product Name",
+                  "member": null,
+                  "children": [],
+                  "top_n": null,
+                  "measure": null,
+                  "order_dir": null,
+                  "filter_expr": null
+                }
+              ],
+              "top_n": 10,
+              "measure": "[Measures].[Store Sales]",
+              "order_dir": null,
+              "filter_expr": null
+            },
+            "non_empty": false
+          }
+        ]
+      }
+    },
+    "predicate": {
+      "Comparison": {
+        "left": {
+          "Attr": "store_country"
+        },
+        "op": "Eq",
+        "right": {
+          "Session": "$user.store_country"
+        }
+      }
+    }
+  }
+}

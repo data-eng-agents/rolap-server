@@ -12,6 +12,7 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 arrow = { workspace = true }
 tokio = { workspace = true }
+futures-util = "0.3"
 clickhouse-arrow = { workspace = true }
 adbc_core = { workspace = true }
 adbc_driver_manager = { workspace = true }

@@ -7,6 +7,10 @@
 use async_trait::async_trait;
 
 pub mod backends;
+pub mod clickhouse;
+pub mod duckdb;
+
+pub use backends::Endpoint;
 
 /// Errors surfaced by connector implementations.
 #[derive(Debug, thiserror::Error)]

@@ -8,9 +8,10 @@
 //! (ADR-0001); this module only parses, validates, and resolves.
 
 use crate::{Cube, ValidationError};
+use serde::{Deserialize, Serialize};
 
 /// A literal value in a predicate.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Literal {
     Str(String),
     Num(f64),
@@ -20,7 +21,7 @@ pub enum Literal {
 /// Left/right side of a comparison: a dimension attribute (`category`), a
 /// session attribute (`$user.region`, `$session.year`), a literal, or — for
 /// `IN` — a literal list.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operand {
     Attr(String),
     Session(String),
@@ -29,7 +30,7 @@ pub enum Operand {
 }
 
 /// Comparison operators (closed set — extending it is a grammar change).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CmpOp {
     Eq,
     NotEq,
@@ -42,7 +43,7 @@ pub enum CmpOp {
 
 /// A parsed row-security predicate: conjunctions only (Phase 1 scope —
 /// anything richer is Phase 2 grammar work; see `PLAN.md`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Predicate {
     And(Vec<Predicate>),
     Comparison {
@@ -54,7 +55,7 @@ pub enum Predicate {
 }
 
 /// Access resolution for one role on one cube.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Access {
     /// Role has no row-security rule: full access.
     Unrestricted,
@@ -159,7 +160,7 @@ pub fn validate_predicate(
 
 // ── Parser (hand-rolled recursive descent; no new deps) ──────────────
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Tok {
     Ident(String),
     Session(String),

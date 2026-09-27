@@ -1,0 +1,82 @@
+# FoodMart-shaped test fixture (Phase 2 Step 2.2).
+#
+# Mirrors the dimensions/measures the MDX seed corpus
+# (`test-workspace/tests/mdx/`) references, so resolver and integration
+# tests resolve against a realistic model. This is a TEST FIXTURE, not the
+# schema contract — that stays `schemas/examples/sales_cube.yaml`.
+cube:
+  name: Sales
+  description: "FoodMart sales facts (test fixture)."
+  datasource: clickhouse_test
+  fact_table: foodmart.sales_fact_1997
+  grain: "one row per sales fact"
+
+  measures:
+    - name: Unit Sales
+      column: unit_sales
+      aggregation: sum
+    - name: Store Sales
+      column: store_sales
+      aggregation: sum
+    - name: Store Cost
+      column: store_cost
+      aggregation: sum
+    - name: Customer Count
+      column: customer_id
+      aggregation: count_distinct
+
+  dimensions:
+    - name: Time
+      table: foodmart.time_by_day
+      join:
+        fact_column: time_id
+        dim_column: time_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: the_year
+            - name: Quarter
+              column: quarter
+            - name: Month
+              column: month_of_year
+    - name: Product
+      table: foodmart.product
+      join:
+        fact_column: product_id
+        dim_column: product_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Product Family
+              column: product_family
+            - name: Product Department
+              column: product_department
+            - name: Product Category
+              column: product_category
+            - name: Product Name
+              column: product_name
+    - name: Store
+      table: foodmart.store
+      join:
+        fact_column: store_id
+        dim_column: store_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Store
+          levels:
+            - name: Store Country
+              column: store_country
+            - name: Store State
+              column: store_state
+            - name: Store Name
+              column: store_name
+
+  roles:
+    - name: RegionalManager
+      description: "Can only see their own country's stores."
+      row_security:
+        dimension: Store
+        predicate: "store_country = $user.store_country"

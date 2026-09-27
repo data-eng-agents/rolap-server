@@ -160,8 +160,8 @@ pub enum SetExpression {
     },
     /// Explicit member reference: [Dim].[Hier].[Member]
     Member(MemberReference),
-    /// Tuple: (member1, member2, ...)
-    Tuple(Vec<MemberReference>),
+    /// Tuple: (member1, member2, ...) — may mix plain and calculated refs.
+    Tuple(Vec<TupleMember>),
     /// Set literal: { expr1, expr2, ... }
     SetLiteral(Vec<SetExpression>),
     /// Named set reference: [Cube].[SetName]
@@ -190,6 +190,13 @@ impl MemberReference {
             name: String::new(),
         }
     }
+}
+
+/// One element of an MDX tuple: a plain member or a calculated reference.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TupleMember {
+    Member(MemberReference),
+    Calculated(String),
 }
 
 /// Order direction.
@@ -223,5 +230,29 @@ mod tests {
     fn test_member_name() {
         let m = MemberName::new(vec!["Time".to_string(), "1997".to_string(), "Q1".to_string()]);
         assert_eq!(m.to_string(), "Time.1997.Q1");
+    }
+
+    #[test]
+    fn test_tuple_mixes_plain_and_calculated() {
+        let t = SetExpression::Tuple(vec![
+            TupleMember::Member(MemberReference::new("[Time].[1997]".to_string())),
+            TupleMember::Calculated("[Measures].[Profit]".to_string()),
+        ]);
+        match t {
+            SetExpression::Tuple(members) => assert_eq!(members.len(), 2),
+            _ => panic!("expected Tuple"),
+        }
+    }
+
+    #[test]
+    fn test_member_carries_unique_name() {
+        let m = MemberReference {
+            unique_name: "[Time].[1997].[Q1]".to_string(),
+            dimension: Some("Time".to_string()),
+            hierarchy: None,
+            level: Some("Quarter".to_string()),
+            name: "Q1".to_string(),
+        };
+        assert_eq!(m.unique_name, "[Time].[1997].[Q1]");
     }
 }

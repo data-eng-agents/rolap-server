@@ -25,6 +25,11 @@ fn http_client() -> Client {
 static DUCKDB_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
+/// Serializes eMondrian access: concurrent XMLA requests race its
+/// server-side session map (`Session with id ... does not exist` faults).
+/// The oracle is a correctness reference, not a load target.
+static EMONDRIAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Shared dev-cluster environment.
 ///
 /// NOTE (2026-09-26): deviates from test-suit.md §8.2, which spins a
@@ -108,6 +113,7 @@ impl TestEnvironment {
     // ── eMondrian XMLA ────────────────────────────────────────
 
     pub async fn execute_mdx_emondrian(&self, mdx: &str, catalog: &str) -> Result<String> {
+        let _guard = EMONDRIAN_LOCK.lock().await;
         let soap = build_xmla_execute(mdx, catalog);
         let client = http_client();
         let resp = client
@@ -134,6 +140,7 @@ impl TestEnvironment {
         request_type: &str,
         restrictions: &[(&str, &str)],
     ) -> Result<String> {
+        let _guard = EMONDRIAN_LOCK.lock().await;
         let soap = build_xmla_discover(request_type, restrictions);
         let client = http_client();
         let resp = client

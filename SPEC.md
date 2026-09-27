@@ -3,18 +3,20 @@
 Scope: Phase 2 of `docs/ROADMAP.md` — `rolap-mdx` (lexer/parser) and `rolap-ir`
 (OLAP IR types + semantic resolver). It does **not** redefine v1 — see
 [`docs/SPEC.md`](docs/SPEC.md) for the product scope. Companion plan:
-[`PLAN.md`](PLAN_PHASE2.md).
+[`PLAN.md`](PLAN.md).
 
 ## 1. Functional requirements
 
 ### 1.1 MDX lexer (`rolap-mdx::lexer`, `logos`)
 
 Tokenizes the v1 grammar (`docs/SPEC.md` §4): statement keywords
-(`SELECT`/`FROM`/`WHERE`/`WITH`/`MEMBER`/`SET`/`ON`/`CELL`/`PROPERTIES`),
+(`SELECT`/`FROM`/`WHERE`/`WITH`/`MEMBER`/`SET`/`AS`/`ON`/`CELL`/`PROPERTIES`),
 axis keywords (`COLUMNS`/`ROWS`/`PAGE`/`CHAPTER`/`SECTIONS`), set functions
 (`MEMBERS`/`CHILDREN`/`CROSSJOIN`/`FILTER`/`ORDER`/`TOPCOUNT`/`NON`/`EMPTY`),
 modifiers (`ASC`/`DESC`/`BASC`/`BDESC`, `FORMAT_STRING`, `SOLVE_ORDER`),
-punctuation, string/number literals, identifiers, `$` session variables.
+arithmetic/comparison operators, punctuation, string/number literals,
+identifiers, `$` session variables. All keyword tokens are
+case-insensitive (`ignore(case)`).
 
 Constraint: every token kind must derive `Hash + Eq` (required by
 chumsky's error type) — float literals use `ordered_float::NotNan<f64>`.
@@ -31,10 +33,10 @@ enum WithItem {
 struct SelectBody { axes: Vec<AxisSpec>, from: FromClause, where_clause: Option<WhereClause>, cell_properties: Option<CellProperties> }
 struct AxisSpec { non_empty: bool, set_expression: SetExpression, axis_name: AxisName }
 enum AxisName { Columns, Rows, Page, Chapter, Sections, Number(u32) } // + ordinal()
-enum FromClause { Cube(String), Subquery(Box<SelectStatement>) }
+enum FromClause { Cube { name: String, span: Span }, Subquery(Box<SelectStatement>) }
 struct WhereClause { set_expression: SetExpression }
 struct CellProperties { properties: Vec<String> }
-struct MemberName { segments: Vec<String> } // + to_string()
+struct MemberName { segments: Vec<String> } // Display renders canonical [a].[b]
 enum SetExpression {
     Members { dimension: String, hierarchy: Option<String>, level: Option<String> },
     Children { dimension: String, hierarchy: Option<String>, level: Option<String>, member: MemberReference },
@@ -44,12 +46,13 @@ enum SetExpression {
     TopCount { set: Box<SetExpression>, count: u32, measure: String },
     NonEmpty { set: Box<SetExpression>, measure: Option<String> },
     Member(MemberReference),
-    Tuple(Vec<MemberReference>),
+    Tuple(Vec<TupleMember>), // TupleMember::{Member, Calculated}
     SetLiteral(Vec<SetExpression>),
     NamedSet(String),
     CalculatedMember(String),
+    DrilldownLevel { set: Box<SetExpression>, level: MemberReference }, // corpus-driven (drilldown-*.mdx), absent from SPEC §4
 }
-struct MemberReference { unique_name: String, dimension: Option<String>, hierarchy: Option<String>, level: Option<String>, name: String }
+struct MemberReference { unique_name: String, dimension: Option<String>, hierarchy: Option<String>, level: Option<String>, name: String, span: Span }
 enum OrderDirection { Asc, Desc, BAsc, BDesc }
 struct FilterPredicate { expression: String } // opaque in Phase 2; parsed in rolap-ir/rbac style later if needed
 ```
@@ -58,8 +61,9 @@ Notes:
 - No separate `FunctionCall` node — functions ARE `SetExpression` variants.
 - `Member.unique_name` is the MDX unique-name form (`[Time].[1997].[Q1]`).
 - `WITH MEMBER` expressions are stored opaquely (parsed in a later phase).
-- Every node that the resolver reports errors against carries a `Span`
-  (byte offset + line/col) — see `rolap-mdx::error::Span`.
+- Every member ref and cube name carries a byte-offset `Span`
+  (`rolap-mdx::error::Span`; line/col reserved as 0) — see
+  `rolap-mdx::error::Span`.
 
 ### 1.3 MDX parser (`rolap-mdx::parser`, `chumsky`)
 
@@ -83,8 +87,8 @@ enum OlapIr {
     With { members: Vec<CalculatedMember>, body: Box<OlapIr> },
 }
 struct Axis { name: AxisName, set: MemberSet, non_empty: bool }
-enum MemberSetKind { Members, Children, CrossJoin, Filter, Order, TopCount, NonEmpty, Explicit, Tuple }
-struct MemberSet { kind: MemberSetKind, dimension: Option<String>, hierarchy: Option<String>, level: Option<String>, member: Option<MemberRef>, children: Vec<MemberSet>, top_n: Option<u32>, measure: Option<String>, order_dir: Option<OrderDir>, filter_expr: Option<String> }
+enum MemberSetKind { Members, Children, CrossJoin, Filter, Order, TopCount, NonEmpty, Explicit, Tuple, Drilldown }
+struct MemberSet { kind: MemberSetKind, dimension: Option<String>, hierarchy: Option<String>, level: Option<String>, member: Option<MemberRef>, children: Vec<MemberSet>, top_n: Option<u32>, measure: Option<String>, order_dir: Option<OrderDirection>, filter_expr: Option<String> }
 struct CalculatedMember { name: String, expression: String, format_string: Option<String> }
 struct MemberRef { unique_name: String, dimension: Option<String>, name: String }
 ```
@@ -110,7 +114,7 @@ Rules:
 
 ### 1.7 Integration (`test-workspace/tests/mdx_ir.rs`)
 
-For each `test-workspace/tests/mdx/**/*.mdx`: parse → resolve (`RegionalManager`) → normalize → snapshot; assert root node is `Filter` (injection proof).
+For each `test-workspace/tests/mdx/**/*.mdx`: parse → resolve (`RegionalManager`) → assert root node is `Filter` (injection proof). Canonical IR golden files live in `crates/rolap-ir/tests/snapshots/` (single source, ADR-0004) — this suite asserts structure, not snapshots.
 
 ## 2. Non-functional requirements
 
@@ -125,7 +129,7 @@ For each `test-workspace/tests/mdx/**/*.mdx`: parse → resolve (`RegionalManage
 1. Every exit criterion in `PLAN.md` (Steps 2.0–2.3) is met.
 2. `cargo test -p rolap-mdx` green (lexer + AST + ≥16 parser tests + round-trips).
 3. `cargo test -p rolap-ir` green (IR unit + resolver + snapshot tests).
-4. `cargo test --manifest-path test-workspace/Cargo.toml --test mdx_ir` green with committed snapshots.
+4. `cargo test --manifest-path test-workspace/Cargo.toml --test mdx_ir` green (16 structural cases; IR snapshots canonical in `rolap-ir`).
 5. For every seed MDX: parses, resolves with `RegionalManager`, root node is `Filter`, snapshot matches.
 6. `cargo test --workspace --exclude rolap-server --exclude rolap-audit` green; fmt + clippy clean (same scope).
 7. No Phase-3+ code (SQL, cellset, `/xmla`) beyond existing stubs.

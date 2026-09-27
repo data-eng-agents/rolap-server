@@ -179,8 +179,8 @@ expression: normalize_xmla_response(& response)
         <CubeInfo>
           <Cube>
             <CubeName>Sales</CubeName>
-            <LastDataUpdate xmlns="http://schemas.microsoft.com/analysisservices/2003/engine">2026-09-26T17:54:49</LastDataUpdate>
-            <LastSchemaUpdate xmlns="http://schemas.microsoft.com/analysisservices/2003/engine">2026-09-26T17:54:49</LastSchemaUpdate>
+            <LastDataUpdate>REDACTED</LastDataUpdate>
+            <LastSchemaUpdate>REDACTED</LastSchemaUpdate>
           </Cube>
         </CubeInfo>
         <AxesInfo>

@@ -3,21 +3,40 @@ use common::*;
 use insta::assert_snapshot;
 
 fn redact_tag(out: &mut String, tag: &str) {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let replacement = format!("<{}>REDACTED</{}>", tag, tag);
-    // NOTE: search must resume AFTER each replacement — the replacement
-    // itself contains the open/close tags, so re-scanning from 0 loops forever.
+    // Matches `<TAG>…</TAG>` AND `<TAG xmlns="…">…</TAG>` (eMondrian emits
+    // namespaced LastDataUpdate/LastSchemaUpdate in Execute responses).
+    let open_prefix = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let replacement = format!("<{tag}>REDACTED</{tag}>");
     let mut search_from = 0;
-    while let Some(rel_start) = out[search_from..].find(&open) {
+    while search_from <= out.len() {
+        let rel_start = match out[search_from..].find(&open_prefix) {
+            Some(i) => i,
+            None => break,
+        };
         let start = search_from + rel_start;
-        if let Some(rel_end) = out[start..].find(&close) {
-            let end = start + rel_end + close.len();
-            out.replace_range(start..end, &replacement);
-            search_from = start + replacement.len();
-        } else {
-            break;
+        // Boundary check: the char after the tag name must end the name
+        // (`>` or whitespace before attributes).
+        let after = &out[start + open_prefix.len()..];
+        match after.chars().next() {
+            Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('\r') => {}
+            _ => {
+                search_from = start + open_prefix.len();
+                continue;
+            }
         }
+        let open_end = match after.find('>') {
+            Some(i) => i,
+            None => break,
+        };
+        let content_start = start + open_prefix.len() + open_end + 1;
+        let rel_end = match out[content_start..].find(&close) {
+            Some(i) => i,
+            None => break,
+        };
+        let end = content_start + rel_end + close.len();
+        out.replace_range(start..end, &replacement);
+        search_from = start + replacement.len();
     }
 }
 
@@ -36,6 +55,9 @@ fn normalize_xmla_response(xml: &str) -> String {
         "CREATED_ON",
         "LAST_UPDATED",
         "CUBE_GUID",
+        // Execute-response variants (namespaced in raw XML)
+        "LastDataUpdate",
+        "LastSchemaUpdate",
     ] {
         redact_tag(&mut out, tag);
     }

@@ -19,10 +19,13 @@ services:
       # Tomcat from unpacking emondrian.war — see docker-entrypoint.sh)
       - ./emondrian-config:/emondrian-config:ro
     healthcheck:
-      # NOTE: deviates from test-suit.md (GET /emondrian/xmla is 404 — the
-      # servlet only answers SOAP POST), so probe via Discover instead.
-      test: ["CMD", "/usr/local/bin/xmla-healthcheck.sh"]
-      interval: 10s
+      # NOTE: probes a bogus path expecting HTTP 404. That proves Tomcat +
+      # the emondrian context are serving, WITHOUT touching Mondrian (a SOAP
+      # Discover/Execute healthcheck creates server-side sessions that race
+      # the test suite: "Session with id ... does not exist" faults).
+      # The SOAP-level oracle check lives in scripts/discover-example.xml.
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/emondrian/__health__ | grep -q '^404$'"]
+      interval: 15s
       retries: 10
       start_period: 60s
 

@@ -60,6 +60,11 @@ fn rolap_server_url() -> String {
 
 static REACHABILITY_CHECK: OnceCell<()> = OnceCell::const_new();
 
+/// Serializes XMLA access: concurrent requests race Mondrian's
+/// server-side session map (`Session with id ... does not exist` faults).
+/// The oracle is a correctness reference, not a load target.
+static XMLA_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct TestEnvironment {
     http: Client,
     pub emondrian_url: String,
@@ -136,6 +141,7 @@ impl TestEnvironment {
         request_type: &str,
         restrictions: &[(&str, &str)],
     ) -> Result<String> {
+        let _guard = XMLA_LOCK.lock().await;
         let soap = build_xmla_discover(request_type, restrictions);
         let resp = self
             .http
@@ -167,6 +173,7 @@ impl TestEnvironment {
     }
 
     async fn execute_mdx_against(&self, url: &str, mdx: &str, catalog: &str) -> Result<String> {
+        let _guard = XMLA_LOCK.lock().await;
         let soap = build_xmla_execute(mdx, catalog);
         let resp = self
             .http
@@ -390,29 +397,48 @@ pub fn normalize_xmla_response(xml: &str) -> String {
         "CREATED_ON",
         "LAST_UPDATED",
         "CUBE_GUID",
+        // Execute-response variants (namespaced in raw XML)
+        "LastDataUpdate",
+        "LastSchemaUpdate",
     ] {
         redact_tag(&mut out, tag);
     }
     out
 }
 
-/// Replaces every `<TAG>…</TAG>` span with `<TAG>REDACTED</TAG>`.
+/// Replaces every `<TAG>…</TAG>` span with `<TAG>REDACTED</TAG>`,
+/// including namespaced opens (`<TAG xmlns="…">`, as eMondrian emits for
+/// LastDataUpdate/LastSchemaUpdate in Execute responses).
 /// NOTE: the scan resumes AFTER each replacement — the replacement itself
 /// contains the open/close tags, so re-scanning from 0 loops forever.
 fn redact_tag(out: &mut String, tag: &str) {
-    let open = format!("<{tag}>");
+    let open_prefix = format!("<{tag}");
     let close = format!("</{tag}>");
     let replacement = format!("<{tag}>REDACTED</{tag}>");
     let mut search_from = 0;
     while search_from <= out.len() {
-        let Some(rel_start) = out[search_from..].find(&open) else {
+        let Some(rel_start) = out[search_from..].find(&open_prefix) else {
             break;
         };
         let start = search_from + rel_start;
-        let Some(rel_end) = out[start..].find(&close) else {
+        // Boundary check: the char after the tag name must end the name
+        // (`>` or whitespace before attributes).
+        let after = &out[start + open_prefix.len()..];
+        match after.chars().next() {
+            Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('\r') => {}
+            _ => {
+                search_from = start + open_prefix.len();
+                continue;
+            }
+        }
+        let Some(open_end) = after.find('>') else {
             break;
         };
-        let end = start + rel_end + close.len();
+        let content_start = start + open_prefix.len() + open_end + 1;
+        let Some(rel_end) = out[content_start..].find(&close) else {
+            break;
+        };
+        let end = content_start + rel_end + close.len();
         out.replace_range(start..end, &replacement);
         search_from = start + replacement.len();
     }

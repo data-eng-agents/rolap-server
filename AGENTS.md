@@ -26,6 +26,13 @@ below (no `rolap` WSL distro exists on this machine yet).
   cmd /c "`"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat`" x64 >nul 2>&1 && set CC=cl && set CXX=cl && cargo check -p rolap-server"
   ```
   Without this, `cc-rs` fails with `failed to find tool "clang-cl.exe"`.
+  Full build + run samples:
+  ```powershell
+  cmd /c "`"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat`" x64 >nul 2>&1 && set CC=cl && set CXX=cl && cargo run -p rolap-server"
+  # then in another shell:
+  curl.exe -X POST http://localhost:8081/xmla -H "Content-Type: text/xml" -H "SOAPAction: `"urn:schemas-microsoft-com:xml-analysis:Discover`"" -d "@discover-soap.xml"
+  ```
+  Server binds `0.0.0.0:8081` by default (override with `ROLAP_SERVER_PORT`).
 - **Docker Desktop + Compose v5** work directly from PowerShell:
   `docker compose -f test-workspace/docker-compose.test.yml ps`.
 - **System proxy**: this host runs a local proxy that intercepts even

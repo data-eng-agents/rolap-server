@@ -1,0 +1,227 @@
+//! MDX Abstract Syntax Tree (AST) for v1 grammar.
+//!
+//! Grammar scope per `docs/SPEC.md` §4:
+//! ```text
+//! SELECT <axis_spec> [, <axis_spec>...] FROM <cube> [WHERE <slicer>]
+//! Members, Children
+//! CrossJoin, Filter, Order, TopCount, NonEmpty
+//! WITH MEMBER (basic calculated measures)
+//! NON EMPTY
+//! ```
+
+use serde::{Deserialize, Serialize};
+
+/// Top-level MDX SELECT statement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelectStatement {
+    pub with_clause: Option<WithClause>,
+    pub select: SelectBody,
+}
+
+/// Optional WITH clause for calculated members/sets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WithClause {
+    pub items: Vec<WithItem>,
+}
+
+/// Item in WITH clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WithItem {
+    /// WITH MEMBER [Cube].[Name] AS 'expression'
+    Member {
+        name: MemberName,
+        expression: String,
+        format_string: Option<String>,
+        solve_order: Option<i32>,
+    },
+    /// WITH SET [Cube].[Name] AS 'expression'
+    Set {
+        name: MemberName,
+        expression: String,
+    },
+}
+
+/// Main SELECT body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelectBody {
+    pub axes: Vec<AxisSpec>,
+    pub from: FromClause,
+    pub where_clause: Option<WhereClause>,
+    pub cell_properties: Option<CellProperties>,
+}
+
+/// Axis specification: NON EMPTY? expr ON COLUMNS|ROWS|...
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AxisSpec {
+    pub non_empty: bool,
+    pub set_expression: SetExpression,
+    pub axis_name: AxisName,
+}
+
+/// Axis name: COLUMNS (0), ROWS (1), PAGE (2), CHAPTER (3), SECTIONS (4), or integer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AxisName {
+    Columns,
+    Rows,
+    Page,
+    Chapter,
+    Sections,
+    Number(u32),
+}
+
+impl AxisName {
+    pub fn ordinal(&self) -> u32 {
+        match self {
+            AxisName::Columns => 0,
+            AxisName::Rows => 1,
+            AxisName::Page => 2,
+            AxisName::Chapter => 3,
+            AxisName::Sections => 4,
+            AxisName::Number(n) => *n,
+        }
+    }
+}
+
+/// FROM clause - cube or subquery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FromClause {
+    Cube(String),
+    Subquery(Box<SelectStatement>),
+}
+
+/// WHERE clause (slicer axis).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WhereClause {
+    pub set_expression: SetExpression,
+}
+
+/// CELL PROPERTIES clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CellProperties {
+    pub properties: Vec<String>,
+}
+
+/// Member name with optional qualified path: [Dim].[Hier].[Level].[Member]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemberName {
+    pub segments: Vec<String>,
+}
+
+impl MemberName {
+    pub fn new(segments: Vec<String>) -> Self {
+        Self { segments }
+    }
+
+    pub fn to_string(&self) -> String {
+        self.segments.join(".")
+    }
+}
+
+/// Set expression - the core recursive type for all set operations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SetExpression {
+    /// [Dimension].[Hierarchy].[Level].MEMBERS
+    Members {
+        dimension: String,
+        hierarchy: Option<String>,
+        level: Option<String>,
+    },
+    /// [Dimension].[Hierarchy].[Level].CHILDREN
+    Children {
+        dimension: String,
+        hierarchy: Option<String>,
+        level: Option<String>,
+        member: MemberReference,
+    },
+    /// CROSSJOIN(set1, set2, ...)
+    CrossJoin(Vec<SetExpression>),
+    /// FILTER(set, predicate)
+    Filter {
+        set: Box<SetExpression>,
+        predicate: FilterPredicate,
+    },
+    /// ORDER(set, expression, ASC|DESC|BASC|BDESC)
+    Order {
+        set: Box<SetExpression>,
+        expression: String,
+        direction: OrderDirection,
+        numeric: bool,
+    },
+    /// TOPCOUNT(set, n, measure)
+    TopCount {
+        set: Box<SetExpression>,
+        count: u32,
+        measure: String,
+    },
+    /// NONEMPTY(set, measure?)
+    NonEmpty {
+        set: Box<SetExpression>,
+        measure: Option<String>,
+    },
+    /// Explicit member reference: [Dim].[Hier].[Member]
+    Member(MemberReference),
+    /// Tuple: (member1, member2, ...)
+    Tuple(Vec<MemberReference>),
+    /// Set literal: { expr1, expr2, ... }
+    SetLiteral(Vec<SetExpression>),
+    /// Named set reference: [Cube].[SetName]
+    NamedSet(String),
+    /// Calculated member reference
+    CalculatedMember(String),
+}
+
+/// Member reference: [Dimension].[Hierarchy].[Level].[Member] or just [Member]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemberReference {
+    pub unique_name: String,
+    pub dimension: Option<String>,
+    pub hierarchy: Option<String>,
+    pub level: Option<String>,
+    pub name: String,
+}
+
+impl MemberReference {
+    pub fn new(unique_name: String) -> Self {
+        Self {
+            unique_name,
+            dimension: None,
+            hierarchy: None,
+            level: None,
+            name: String::new(),
+        }
+    }
+}
+
+/// Order direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderDirection {
+    Asc,
+    Desc,
+    BAsc,
+    BDesc,
+}
+
+/// Filter predicate (simplified - full predicate AST in rolap-ir/rbac).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilterPredicate {
+    pub expression: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_axis_name_ordinal() {
+        assert_eq!(AxisName::Columns.ordinal(), 0);
+        assert_eq!(AxisName::Rows.ordinal(), 1);
+        assert_eq!(AxisName::Page.ordinal(), 2);
+        assert_eq!(AxisName::Number(5).ordinal(), 5);
+    }
+
+    #[test]
+    fn test_member_name() {
+        let m = MemberName::new(vec!["Time".to_string(), "1997".to_string(), "Q1".to_string()]);
+        assert_eq!(m.to_string(), "Time.1997.Q1");
+    }
+}

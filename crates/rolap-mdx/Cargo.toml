@@ -3,11 +3,23 @@ name = "rolap-mdx"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "MDX lexer and parser: tokenizes and parses MDX queries into an AST (logos + chumsky), scoped to the v1 grammar subset defined in docs/SPEC.md."
+description = "MDX lexer/parser (logos + chumsky) for v1 grammar. See docs/SPEC.md §4."
 
 [dependencies]
 thiserror = { workspace = true }
 serde = { workspace = true }
-tracing = { workspace = true }
+serde_json = { workspace = true }
 logos = { workspace = true }
 chumsky = { workspace = true }
+ordered-float = { version = "4", features = ["serde"] }
+
+# Semantic model dependency for AST validation (Phase 2.2 will use this)
+rolap-semantic = { path = "../rolap-semantic", optional = true }
+
+[dev-dependencies]
+insta = { version = "1", features = ["yaml", "redactions"] }
+rolap-semantic = { path = "../rolap-semantic" }
+
+[features]
+default = ["semantic"]
+semantic = ["dep:rolap-semantic"]

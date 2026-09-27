@@ -97,7 +97,7 @@ Then, task-specific:
   not sufficient justification on its own — see `docs/TESTING.md §2`.
 - **Don't `curl | sh` an installer in CI**, or add any dependency-fetch step
   without a pinned version/checksum. See `docs/TESTING.md §5`.
-- **Test cluster duplication is intentional until the Step 1.7 ADR.**
+- **Dax-rs reference**: [`dax-rs`](https://github.com/daxrs/dax-rs) — Rust DAX engine with XMLA server and MDX→DAX translator (AGPL-3.0). We reference their `mdx.pest` grammar for completeness, but **do not copy code or depend on it** (license incompatibility: AGPL-3.0 vs our Apache-2.0). Our MDX parser uses `chumsky` + `logos` with its own AST/IR.
   `test-workspace/` is the only live environment; the root `docker/`,
   `sample-data/`, `emondrian-config/`, `tests/compat_corpus/` placeholders
   are frozen stubs for future phases. Never edit both sides independently —

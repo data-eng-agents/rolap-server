@@ -1,19 +1,42 @@
-//! MDX lexer and parser: tokenizes and parses MDX queries into an AST (logos + chumsky), scoped to the v1 grammar subset defined in docs/SPEC.md.
+//! MDX lexer/parser (logos + chumsky) for v1 grammar.
 //!
-//! See `docs/ARCHITECTURE.md` for how this crate fits into the overall
-//! system, and `docs/SPEC.md` for the v1 scope this crate is responsible
-//! for implementing.
-//!
-//! This crate is currently a scaffold: the public API below is a
-//! placeholder establishing the crate boundary, not a working
-//! implementation. Fill in per the roadmap phase that owns this crate
-//! (see `docs/ROADMAP.md`).
+//! Grammar scope per `docs/SPEC.md` §4:
+//! ```text
+//! SELECT <axis_spec> [, <axis_spec>...] FROM <cube> [WHERE <slicer>]
+//! Members, Children
+//! CrossJoin, Filter, Order, TopCount, NonEmpty
+//! WITH MEMBER (basic calculated measures)
+//! NON EMPTY
+//! ```
 
-/// Placeholder error type for this crate. Replace with a proper
-/// `thiserror`-derived enum once the real API surface is defined.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// Catch-all until crate-specific error variants are designed.
-    #[error("not yet implemented: {0}")]
-    NotImplemented(&'static str),
+use chumsky::prelude::*;
+use logos::Logos;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use thiserror::Error;
+
+pub mod ast;
+pub mod error;
+pub mod lexer;
+pub mod parser;
+
+pub use ast::*;
+pub use error::{MdxError, MdxErrorKind, Span};
+pub use lexer::{Token, TokenKind, Lexer};
+pub use parser::parser;
+
+/// Parse an MDX query string into an AST.
+/// Returns a vector of errors if parsing fails (parser recovers).
+pub fn parse_mdx(input: &str) -> Result<SelectStatement, Vec<MdxError>> {
+    let tokens = Lexer::new(input).collect::<Vec<_>>();
+    let (ast, errors) = parser().parse_recovery(tokens);
+    if let Some(ast) = ast {
+        if errors.is_empty() {
+            Ok(ast)
+        } else {
+            Err(errors.into_iter().map(|e| MdxError::custom(e.to_string(), Span::new(e.span().start, e.span().end, 0, 0))).collect())
+        }
+    } else {
+        Err(errors.into_iter().map(|e| MdxError::custom(e.to_string(), Span::new(e.span().start, e.span().end, 0, 0))).collect())
+    }
 }

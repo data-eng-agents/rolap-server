@@ -201,6 +201,39 @@ Redpanda), not a thin wrapper over REST. See `docs/CLI.md` for the full
 command tree (`init`, `install`, `migrate`, `schema`, `cube`, `datasource`,
 `user`/`role`, `query`, `explain`, `license`, `cluster`, `backup`, `doctor`).
 
+### 3.10 `rolap-desktop` — OlapAssist Studio
+
+Tauri 2 desktop app (ADR-0006). Vue 3 + Vite + Pinia frontend, Rust/Tauri
+backend.
+
+**Frontend** (`crates/rolap-desktop/apps/desktop/`):
+
+| Layer | Technology | Purpose |
+|-------|-----------|---------|
+| Routing | Vue Router 4 (hash) | Six views: Dashboard, Connections, Schema, Query, XMLA, Settings |
+| State | Pinia | `server`, `query`, `schema` stores |
+| Data grid | TanStack Vue Table | Sortable/paginated results grid |
+| Code editor | Monaco Editor (`@monaco-editor/loader`) | MDX + YAML with syntax highlighting |
+| Schema tree | Recursive Vue component | YAML outline (cube/dim/hierarchy/level/measure) |
+| Forms | vee-validate + Zod | Connection form validation |
+| Notifications | vue-sonner | Toast notifications |
+| Clipboard | `useClipboard` composable | Copy query results, schema content |
+
+**Backend** (`crates/rolap-desktop/src/`):
+
+| Module | Purpose |
+|--------|---------|
+| `config.rs` | `OlapAssist.yaml` loader (databases + `server.url`) |
+| `xmla.rs` | SOAP client: `execute_mdx`, `xmla_discover`, MDDataSet parser |
+| `commands/mod.rs` | Tauri commands (health, schema, DB CRUD, execute, discover) |
+| `ipc.rs` | Management IPC client (Unix socket / TCP loopback) |
+| `mgmt.rs` | Management IPC server (local stub) |
+
+**Key design decisions:**
+- Desktop talks to the server's public `/xmla` HTTP endpoint (not a private IPC) — enables remote OlapAssistServer support via `server.url` in OlapAssist.yaml.
+- `reqwest::Client::builder().no_proxy()` — required on this host (proxy intercepts localhost).
+- MDDataSet parsing: Axis0 = columns, Axis1 = rows, cell ordinals row-major with Axis0 fastest.
+
 ## 4. Compatibility strategy
 
 XMLA-compliance is **not** the same thing as Power BI-compatibility, and Excel

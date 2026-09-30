@@ -90,11 +90,31 @@ capture_mdx!(
     "SELECT {[Measures].[Unit Sales]} ON COLUMNS, \
      {[Time].[1997].Children} ON ROWS FROM [Sales]"
 );
-compat_mdx!(
-    compat_basic_measure_on_columns,
-    "SELECT {[Measures].[Unit Sales]} ON COLUMNS, \
-     {[Time].[1997].Children} ON ROWS FROM [Sales]"
-);
+#[tokio::test]
+async fn compat_basic_measure_on_columns() {
+    let env = TestEnvironment::start().await.expect("env start failed");
+    let reference = env
+        .execute_mdx_emondrian(
+            "SELECT {[Measures].[Unit Sales]} ON COLUMNS, \
+             {[Time].[1997].Children} ON ROWS FROM [Sales]",
+            "FoodMart",
+        )
+        .await
+        .expect("MDX execute against eMondrian failed");
+    let under_test = env
+        .execute_mdx_rolap(
+            "SELECT {[Measures].[Unit Sales]} ON COLUMNS, \
+             {[Time].[1997].Children} ON ROWS FROM [Sales]",
+            "FoodMart",
+        )
+        .await
+        .expect("MDX execute against rolap-server failed");
+    pretty_assertions::assert_eq!(
+        normalize_xmla_response(&reference),
+        normalize_xmla_response(&under_test),
+        "rolap-server's MDDataSet must match eMondrian's for: basic measure on columns"
+    );
+}
 
 capture_mdx!(
     crossjoin_year_product,

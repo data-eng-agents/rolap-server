@@ -54,8 +54,8 @@ services:
       - "9000:9000"   # Native TCP
     environment:
       CLICKHOUSE_DB: foodmart
-      CLICKHOUSE_USER: default
-      CLICKHOUSE_PASSWORD: ""
+      CLICKHOUSE_USER: rolap
+      CLICKHOUSE_PASSWORD: rolap
     volumes:
       - ./sample-data/foodmart/clickhouse:/docker-entrypoint-initdb.d
       - ./docker/clickhouse/config.d/listen.xml:/etc/clickhouse-server/config.d/listen.xml:ro

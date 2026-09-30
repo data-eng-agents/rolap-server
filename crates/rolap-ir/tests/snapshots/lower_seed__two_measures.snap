@@ -2,9 +2,12 @@
 source: crates/rolap-ir/tests/lower_seed.rs
 expression: plan.render()
 ---
+cube: Sales
 fact: foodmart.sales_fact_1997
 axis[0]: (none)
 axis[1]: foodmart.time_by_day.the_year, foodmart.time_by_day.quarter
+hierarchy[0]: [Measures]
+hierarchy[1]: Time
 measures: Unit Sales, Store Sales
 Aggregate by [foodmart.time_by_day.the_year, foodmart.time_by_day.quarter] measures [Sum(foodmart.sales_fact_1997.unit_sales) AS Unit Sales, Sum(foodmart.sales_fact_1997.store_sales) AS Store Sales]
   Filter (foodmart.store.store_country Eq 'USA')

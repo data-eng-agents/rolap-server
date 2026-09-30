@@ -39,6 +39,11 @@ below (no `rolap` WSL distro exists on this machine yet).
   `localhost` literals for some HTTP clients. Rust code that talks to the
   dev cluster **must** use `reqwest::Client::builder().no_proxy()`
   (see `test-workspace/tests/common/mod.rs`). `curl.exe`/Python go direct.
+- **ClickHouse native endpoint: `127.0.0.1`, never `localhost`.** On
+  Windows `localhost` resolves to `::1` first and the `clickhouse-arrow`
+  native client fails (`Could not resolve destination` / os error 10060)
+  while HTTP :8123 answers fine. Use `ROLAP_CLICKHOUSE_ENDPOINT=127.0.0.1:9000`
+  (see ADR-0010). HTTP URLs are unaffected — only the native driver path.
 - **Test cluster** lives in `test-workspace/` (compose stack + harness +
   Excel workbook). Bring-up and Excel guide:
   [`test-workspace/README.md`](test-workspace/README.md).
@@ -81,6 +86,8 @@ Then, task-specific:
   [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md).
 - Touching the CLI → [`docs/CLI.md`](docs/CLI.md).
 - Touching licensing/entitlement code → [`docs/LICENSING.md`](docs/LICENSING.md).
+- Touching the desktop app → [`docs/ARCHITECTURE.md §3.10`](docs/ARCHITECTURE.md#310-rolap-desktop--olapassist-studio) and [`HOW-To-Guides.md`](HOW-To-Guides.md).
+- Touching the desktop UI → the component library, layout system, and theming come from **shadcn-vue-admin** ([https://github.com/Whbbit1999/shadcn-vue-admin](https://github.com/Whbbit1999/shadcn-vue-admin)). This repo is updated regularly — check for new components, patterns, and features before building UI. Additional component references: [ui.shadcn.com/blocks](https://ui.shadcn.com/blocks) and [blocks.so](https://blocks.so/).
 - Anything else → [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Hard rules (violating these is a correctness or trust problem, not a style one)
@@ -115,6 +122,7 @@ Then, task-specific:
   without a pinned version/checksum. See `docs/TESTING.md §5`.
 - **Dax-rs reference**: [`dax-rs`](https://github.com/daxrs/dax-rs) — Rust DAX engine with XMLA server and MDX→DAX translator (AGPL-3.0). We reference their `mdx.pest` grammar for completeness, but **do not copy code or depend on it** (license incompatibility: AGPL-3.0 vs our Apache-2.0). Our MDX parser uses `chumsky` + `logos` with its own AST/IR.
 - **Test cluster: consolidated logically, not physically (ADR-0005).**
+- **Event tracking in metadata DB (Turso).** All system events (schema changes, dimension/cube modifications, user actions) go to an `events` table in the metadata database (Turso, per ADR-0003). All executed queries (MDX + generated SQL + bound parameters) go to a `query_events` / `log_query` table. This is the single source of truth for audit and debugging — never log only to files or stdout.
   `test-workspace/` is the only live environment; the root `docker/`,
   `sample-data/`, `emondrian-config/`, `tests/compat_corpus/` placeholders
   stay frozen. Never edit both sides independently — fix the live copy in
@@ -191,3 +199,22 @@ section and `PLAN.md` to say so.
 | Review golden-file changes | `cargo insta review` (run with CWD=`test-workspace`) |
 | Run the server locally | `cargo run -p rolap-server` |
 | Run the CLI | `cargo run -p rolap-cli -- <subcommand>` |
+| Run the desktop app | `cmd /c "...vcvarsall.bat x64 ... && set CC=cl && set CXX=cl && cargo run -p rolap-desktop"` (see HOW-To-Guides.md) |
+| Type-check frontend | `cd crates/rolap-desktop/apps/desktop; npx vue-tsc -b` |
+| Build frontend | `cd crates/rolap-desktop/apps/desktop; npx vite build` |
+
+## Future work (desktop query console)
+
+- **True server-side query cancellation**: the frontend Cancel currently
+  detaches from the in-flight request (`cancelled` flag in the `queryTabs`
+  store, late responses discarded). Needs a `cancel_query` Tauri command
+  wired to `rolap-connector::clickhouse::cancel` (server-side query id is
+  already generated per execution) so Cancel also kills the ClickHouse query.
+- **Workspace persistence in `OlapAssist.yaml`**: open tabs, saved queries,
+  and history currently persist to WebView localStorage. The professional
+  path is a `workspace:` section in `OlapAssist.yaml` with
+  `get_workspace`/`save_workspace` Tauri commands (same pattern as the
+  existing config commands in `crates/rolap-desktop/src/commands/mod.rs`).
+- **Results virtualization**: the results grid renders at most 500 rows
+  client-side (full data stays available for CSV export). Beyond that, use
+  server-side pagination or a virtualized grid.

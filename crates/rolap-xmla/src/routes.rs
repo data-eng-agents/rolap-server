@@ -34,46 +34,6 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename = "Discover")]
-struct DiscoverRequest {
-    #[serde(rename = "RequestType")]
-    request_type: String,
-    #[serde(rename = "Restrictions", default)]
-    restrictions: Option<Restrictions>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct Restrictions {
-    #[serde(rename = "RestrictionList", default)]
-    restriction_list: Vec<RestrictionList>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct RestrictionList {
-    #[serde(rename = "$value", default)]
-    entries: Vec<RestrictionEntry>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct RestrictionEntry {
-    #[serde(rename = "$value")]
-    value: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename = "Execute")]
-struct ExecuteRequest {
-    #[serde(rename = "Command")]
-    command: Command,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct Command {
-    #[serde(rename = "Statement")]
-    statement: String,
-}
-
 /// POST /xmla — dispatch Discover vs Execute.
 pub async fn handle_xmla(
     State(state): State<AppState>,
@@ -104,30 +64,9 @@ pub async fn handle_xmla(
 }
 
 async fn discover_handler(state: AppState, body: String) -> Response<Body> {
-    let req: DiscoverRequest = match serde_xml_rs::from_str(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header(header::CONTENT_TYPE, "text/xml")
-                .body(Body::from(soap::fault(
-                    "XMLA",
-                    &format!("Bad Discover: {e}"),
-                )))
-                .unwrap();
-        }
-    };
-    let restrictions: Vec<(&str, &str)> = req
-        .restrictions
-        .iter()
-        .flat_map(|r| &r.restriction_list)
-        .flat_map(|rl| &rl.entries)
-        .filter_map(|e| {
-            let (key, val) = e.value.split_once('=')?;
-            Some((key, val))
-        })
-        .collect();
-    match discover::rowset(&state.model, &req.request_type, &restrictions) {
+    let request_type = extract_tag(&body, "RequestType").unwrap_or_default();
+    let restrictions = extract_restrictions(&body);
+    match discover::rowset(&state.model, &request_type, &restrictions) {
         Ok(rowset) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/xml")
@@ -142,24 +81,12 @@ async fn discover_handler(state: AppState, body: String) -> Response<Body> {
 }
 
 async fn execute_handler(state: AppState, body: String) -> Response<Body> {
-    let req: ExecuteRequest = match serde_xml_rs::from_str(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header(header::CONTENT_TYPE, "text/xml")
-                .body(Body::from(soap::fault(
-                    "XMLA",
-                    &format!("Bad Execute: {e}"),
-                )))
-                .unwrap();
-        }
-    };
+    let statement = extract_tag(&body, "Statement").unwrap_or_default();
     let session = std::collections::BTreeMap::new();
     match execute::run_mdx(
         &state.model,
         state.connector.as_ref(),
-        &req.command.statement,
+        &statement,
         None,
         &session,
     )
@@ -181,6 +108,49 @@ async fn execute_handler(state: AppState, body: String) -> Response<Body> {
                 .unwrap()
         }
     }
+}
+
+/// Extract `<TAG>value</TAG>` from an XML string (first occurrence).
+fn extract_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let tag_start = xml.find(&open)?;
+    // Find the end of the opening tag (the `>` after the tag name).
+    let after_open = &xml[tag_start + open.len()..];
+    let gt_offset = after_open.find('>')?;
+    let value_start = tag_start + open.len() + gt_offset + 1;
+    let end = xml[value_start..].find(&close)? + value_start;
+    Some(xml[value_start..end].to_string())
+}
+
+/// Extract `<RestrictionList><KEY>value</KEY></RestrictionList>` pairs.
+fn extract_restrictions(xml: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<RestrictionList>") {
+        rest = &rest[start + "<RestrictionList>".len()..];
+        let end = match rest.find("</RestrictionList>") {
+            Some(e) => e,
+            None => break,
+        };
+        let inner = &rest[..end];
+        if let Some(kstart) = inner.find('<') {
+            let kend = match inner[kstart..].find('>') {
+                Some(k) => k + kstart,
+                None => break,
+            };
+            let key = &inner[kstart + 1..kend];
+            let vstart = kend + 1;
+            let vend = match inner[vstart..].find('<') {
+                Some(v) => v + vstart,
+                None => break,
+            };
+            let value = &inner[vstart..vend];
+            out.push((key, value));
+        }
+        rest = &rest[end + "</RestrictionList>".len()..];
+    }
+    out
 }
 
 /// Map an ExecuteError to a SOAP fault + HTTP status.
@@ -289,16 +259,29 @@ mod tests {
     }
 
     #[test]
-    fn discover_request_parses() {
+    fn extract_tag_finds_request_type() {
         let xml = r#"<Discover><RequestType>MDSCHEMA_CUBES</RequestType></Discover>"#;
-        let req: DiscoverRequest = serde_xml_rs::from_str(xml).unwrap();
-        assert_eq!(req.request_type, "MDSCHEMA_CUBES");
+        assert_eq!(
+            extract_tag(xml, "RequestType"),
+            Some("MDSCHEMA_CUBES".to_string())
+        );
     }
 
     #[test]
-    fn execute_request_parses_statement() {
+    fn extract_tag_finds_statement() {
         let xml = r#"<Execute><Command><Statement>SELECT 1</Statement></Command></Execute>"#;
-        let req: ExecuteRequest = serde_xml_rs::from_str(xml).unwrap();
-        assert_eq!(req.command.statement, "SELECT 1");
+        assert_eq!(extract_tag(xml, "Statement"), Some("SELECT 1".to_string()));
+    }
+
+    #[test]
+    fn extract_restrictions_parses_pairs() {
+        let xml = r#"<Restrictions><RestrictionList><CUBE_NAME>Sales</CUBE_NAME></RestrictionList></Restrictions>"#;
+        let r = extract_restrictions(xml);
+        assert_eq!(r, vec![("CUBE_NAME", "Sales")]);
+    }
+
+    #[test]
+    fn extract_restrictions_empty_when_absent() {
+        assert!(extract_restrictions("<Discover/>").is_empty());
     }
 }

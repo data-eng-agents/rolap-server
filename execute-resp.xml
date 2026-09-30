@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<SOAP-ENV:Body>
+<ExecuteResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
+  <return>
+    <root xmlns="urn:schemas-microsoft-com:xml-analysis:mddataset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:EX="urn:schemas-microsoft-com:xml-analysis:exception"><xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:schemas-microsoft-com:xml-analysis:mddataset" xmlns="urn:schemas-microsoft-com:xml-analysis:mddataset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" elementFormDefault="qualified">
+<xsd:complexType name="MemberType">
+<xsd:sequence>
+<xsd:element name="UName" type="xsd:string"/>
+<xsd:element name="Caption" type="xsd:string"/>
+<xsd:element name="LName" type="xsd:string"/>
+<xsd:element name="LNum" type="xsd:unsignedInt"/>
+<xsd:element name="DisplayInfo" type="xsd:unsignedInt"/>
+<xsd:sequence maxOccurs="unbounded" minOccurs="0">
+<xsd:any processContents="lax" maxOccurs="unbounded"/>
+</xsd:sequence>
+</xsd:sequence>
+<xsd:attribute name="Hierarchy" type="xsd:string"/>
+</xsd:complexType>
+<xsd:element name="root">
+<xsd:complexType>
+<xsd:sequence maxOccurs="unbounded">
+<xsd:element name="OlapInfo"/>
+<xsd:element name="Axes"/>
+<xsd:element name="CellData"/>
+</xsd:sequence>
+</xsd:complexType>
+</xsd:element>
+</xsd:schema>
+<OlapInfo>
+<CubeInfo>
+<Cube>
+<CubeName>Sales</CubeName>
+</Cube>
+</CubeInfo>
+<AxesInfo>
+<AxisInfo name="Axis0">
+<HierarchyInfo name="Measures">
+<UName name="[Measures].[MEMBER_UNIQUE_NAME]" type="xsd:string"/>
+<Caption name="[Measures].[MEMBER_CAPTION]" type="xsd:string"/>
+<LName name="[Measures].[LEVEL_UNIQUE_NAME]" type="xsd:string"/>
+<LNum name="[Measures].[LEVEL_NUMBER]" type="xsd:unsignedInt"/>
+<DisplayInfo name="[Measures].[DISPLAY_INFO]" type="xsd:unsignedInt"/>
+</HierarchyInfo>
+</AxisInfo>
+<AxisInfo name="Axis1">
+<HierarchyInfo name="Time">
+<UName name="[Measures].[MEMBER_UNIQUE_NAME]" type="xsd:string"/>
+<Caption name="[Measures].[MEMBER_CAPTION]" type="xsd:string"/>
+<LName name="[Measures].[LEVEL_UNIQUE_NAME]" type="xsd:string"/>
+<LNum name="[Measures].[LEVEL_NUMBER]" type="xsd:unsignedInt"/>
+<DisplayInfo name="[Measures].[DISPLAY_INFO]" type="xsd:unsignedInt"/>
+</HierarchyInfo>
+</AxisInfo>
+<AxisInfo name="SlicerAxis"/>
+</AxesInfo>
+<CellInfo>
+<Value name="VALUE"/>
+<FmtValue name="FORMATTED_VALUE" type="xsd:string"/>
+</CellInfo>
+</OlapInfo>
+<Axes>
+<Axis name="Axis0">
+<Tuples>
+<Tuple>
+</Tuple>
+</Tuples>
+</Axis>
+<Axis name="Axis1">
+<Tuples>
+<Tuple>
+<Member Hierarchy="Time">
+<UName>[Time].[1997]</UName>
+<Caption>1997</Caption>
+<LName>[Time].Level0</LName>
+<LNum>0</LNum>
+<DisplayInfo>0</DisplayInfo>
+</Member>
+<Member Hierarchy="Time">
+<UName></UName>
+<Caption></Caption>
+<LName></LName>
+<LNum>0</LNum>
+<DisplayInfo>0</DisplayInfo>
+</Member>
+</Tuple>
+</Tuples>
+</Axis>
+</Axes>
+<CellData>
+<Cell CellOrdinal="0">
+<Value xsi:type="xsd:double">15</Value>
+<FmtValue>15</FmtValue>
+</Cell>
+<Cell CellOrdinal="1">
+<Value xsi:type="xsd:double">16</Value>
+<FmtValue>16</FmtValue>
+</Cell>
+</CellData>
+</root>
+  </return>
+</ExecuteResponse>
+</SOAP-ENV:Body>
+</SOAP-ENV:Envelope>

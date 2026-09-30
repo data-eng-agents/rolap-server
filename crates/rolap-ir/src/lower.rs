@@ -154,6 +154,23 @@ pub fn lower(
     let axis_columns: Vec<Vec<String>> =
         axes_branches.iter().map(|b| union_group_cols(b)).collect();
 
+    // Hierarchy (dimension) name per axis — from the axis sets' dimension.
+    // Measures axes report "[Measures]" (eMondrian's hierarchy name).
+    let axis_hierarchies: Vec<String> = axes
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            axis_hierarchy_name(&a.set).unwrap_or_else(|| {
+                let cols = axis_columns.get(i).cloned().unwrap_or_default();
+                if cols.is_empty() {
+                    "[Measures]".to_string()
+                } else {
+                    cols.first().cloned().unwrap_or_default()
+                }
+            })
+        })
+        .collect();
+
     // Cross product of per-axis branches: every axis combination is a group.
     let mut combined = vec![Branch::empty()];
     for branches in &axes_branches {
@@ -216,7 +233,9 @@ pub fn lower(
 
     Ok(RelPlan {
         root: top,
+        cube_name: cube.name.clone(),
         axis_columns,
+        axis_hierarchies,
         measure_columns,
         fact_table: cube.fact_table.clone(),
     })
@@ -312,6 +331,29 @@ impl Branch {
             group_cols: Vec::new(),
         }
     }
+}
+
+/// The hierarchy (dimension) name an axis set belongs to, if it declares
+/// one. Explicit sets carry it on the member; function sets on the set.
+fn axis_hierarchy_name(set: &MemberSet) -> Option<String> {
+    if let Some(m) = &set.member {
+        if let Some(d) = &m.dimension {
+            if !d.eq_ignore_ascii_case("measures") {
+                return Some(d.clone());
+            }
+        }
+    }
+    set.dimension
+        .as_ref()
+        .filter(|d| !d.eq_ignore_ascii_case("measures"))
+        .cloned()
+        .or_else(|| {
+            // Members/Children sets carry the dimension on the set itself.
+            set.children
+                .first()
+                .and_then(|c| c.dimension.clone())
+                .filter(|d| !d.eq_ignore_ascii_case("measures"))
+        })
 }
 
 /// Cartesian product of branch lists (axes, crossjoins, tuples).

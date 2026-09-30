@@ -8,7 +8,7 @@ version: "3.8"
 
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:24-alpine
+    image: docker.arvancloud.ir/clickhouse:latest
     container_name: rolap-dev-clickhouse
     ports:
       - "8123:8123" # HTTP interface

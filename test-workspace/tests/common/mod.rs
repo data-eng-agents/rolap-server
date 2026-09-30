@@ -163,7 +163,7 @@ impl TestEnvironment {
         use futures_util::StreamExt;
 
         let client = Client::<ArrowFormat>::builder()
-            .with_endpoint(format!("localhost:{}", self.clickhouse_native_port))
+            .with_endpoint(format!("127.0.0.1:{}", self.clickhouse_native_port))
             .with_username(self.clickhouse_user.clone())
             .with_password(self.clickhouse_password.clone())
             .with_database("foodmart")

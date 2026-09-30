@@ -241,7 +241,7 @@ impl TestEnvironment {
         // with a network-enabled user (recent images restrict passwordless
         // `default` to localhost).
         let client = Client::<ArrowFormat>::builder()
-            .with_endpoint(format!("localhost:{}", self.clickhouse_native_port))
+            .with_endpoint(format!("127.0.0.1:{}", self.clickhouse_native_port))
             .with_username(
                 std::env::var("CLICKHOUSE_USER").unwrap_or_else(|_| "default".to_string()),
             )

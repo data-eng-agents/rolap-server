@@ -52,7 +52,7 @@ services:
 
   # ── ClickHouse (v1 production target) ───────────────────────────────
   clickhouse:
-    image: clickhouse/clickhouse-server:24.3
+    image: docker.arvancloud.ir/clickhouse:latest
     ports:
       - "8124:8123" # HTTP — distinct from docker-compose.dev.yml's 8123
       - "9001:9000" # native TCP — distinct from dev's 9000

@@ -124,8 +124,12 @@ pub enum Aggregation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelPlan {
     pub root: RelNode,
+    /// Cube this plan queries (for MDDataSet `CubeName` + EXPLAIN/debug).
+    pub cube_name: String,
     /// Output columns per axis (axis 0 = columns), in tuple order.
     pub axis_columns: Vec<Vec<String>>,
+    /// Hierarchy (dimension) name per axis, for MDDataSet encoding.
+    pub axis_hierarchies: Vec<String>,
     /// Measure output aliases in projection order.
     pub measure_columns: Vec<String>,
     /// Fact table (for EXPLAIN/debug).
@@ -137,6 +141,7 @@ impl RelPlan {
     /// Mirrors `normalize_ir` discipline: stable, no addresses.
     pub fn render(&self) -> String {
         let mut out = String::new();
+        out.push_str(&format!("cube: {}\n", self.cube_name));
         out.push_str(&format!("fact: {}\n", self.fact_table));
         for (i, axis) in self.axis_columns.iter().enumerate() {
             if axis.is_empty() {
@@ -144,6 +149,9 @@ impl RelPlan {
             } else {
                 out.push_str(&format!("axis[{i}]: {}\n", axis.join(", ")));
             }
+        }
+        for (i, h) in self.axis_hierarchies.iter().enumerate() {
+            out.push_str(&format!("hierarchy[{i}]: {}\n", h));
         }
         out.push_str(&format!("measures: {}\n", self.measure_columns.join(", ")));
         out.push_str(&render_node(&self.root, 0));

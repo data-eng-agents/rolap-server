@@ -13,6 +13,13 @@ is, and you can see when and why that changed.
 | [0001](0001-olap-ir-as-architectural-center.md) | OLAP IR (not the MDX parser or SQL generator) is the architectural center | Accepted |
 | [0002](0002-duckdb-ci-only-test-backend.md) | DuckDB is a CI/test-only second backend, not a v1 product target | Accepted |
 | [0003](0003-turso-default-control-plane-store.md) | Embedded Turso is the default control-plane store; Postgres is the HA upgrade path | Accepted |
+| [0004](0004-test-workspace-live-harness.md) | test-workspace is the live harness | Accepted |
+| [0005](0005-harness-logical-consolidation.md) | Harness logical consolidation | Accepted |
+| [0006](0006-tauri-desktop-app.md) | Tauri desktop app for server management | Proposed |
+| [0007](0007-desktop-queries-over-public-xmla.md) | Desktop query path uses the public XMLA HTTP endpoint | Accepted |
+| [0008](0008-vue3-component-stack.md) | Vue 3 component stack for OlapAssist Studio | Accepted |
+| [0009](0009-mddataset-parsing-in-rust-backend.md) | MDDataSet-to-grid parsing lives in the Rust backend | Accepted |
+| [0010](0010-clickhouse-endpoint-127001.md) | Use `127.0.0.1`, never `localhost`, for ClickHouse native endpoints | Accepted |
 
 ## When to write one
 

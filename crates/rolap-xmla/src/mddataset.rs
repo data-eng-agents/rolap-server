@@ -45,11 +45,15 @@ pub fn encode(cs: &Cellset) -> String {
 
 fn encode_olap_info(cs: &Cellset) -> String {
     let mut out = String::new();
-    out.push_str("<CubeInfo>\n<Cube>\n<CubeName>Sales</CubeName>\n</Cube>\n</CubeInfo>\n");
+    out.push_str(&format!(
+        "<CubeInfo>\n<Cube>\n<CubeName>{}</CubeName>\n</Cube>\n</CubeInfo>\n",
+        xml_escape(&cs.cube_name)
+    ));
     out.push_str("<AxesInfo>\n");
     for axis in cs.axes.iter() {
         out.push_str(&format!("<AxisInfo name=\"{}\">\n", axis.name));
-        out.push_str(&format!("<HierarchyInfo name=\"{}\">\n", axis.hierarchy));
+        let hierarchy = axis.hierarchy.trim_start_matches('[').trim_end_matches(']');
+    out.push_str(&format!("<HierarchyInfo name=\"{}\">\n", hierarchy));
         out.push_str("<UName name=\"[Measures].[MEMBER_UNIQUE_NAME]\" type=\"xsd:string\"/>\n");
         out.push_str("<Caption name=\"[Measures].[MEMBER_CAPTION]\" type=\"xsd:string\"/>\n");
         out.push_str("<LName name=\"[Measures].[LEVEL_UNIQUE_NAME]\" type=\"xsd:string\"/>\n");
@@ -83,12 +87,27 @@ fn encode_axis(axis: &Axis) -> String {
 }
 
 fn encode_member(m: &Member) -> String {
+    // eMondrian format: hierarchy without brackets, level name uses Level{N}
+    let hierarchy = m.hierarchy.trim_start_matches('[').trim_end_matches(']');
+    let level_name = if m.level_name.contains(".[") {
+        // Convert [Hierarchy].[Level] to [Hierarchy].Level{N}
+        let parts: Vec<&str> = m.level_name.split(".").collect();
+        if parts.len() >= 2 {
+            let h = parts[0].trim_start_matches('[').trim_end_matches(']');
+            let lvl = m.level_number;
+            format!("[{h}].Level{lvl}")
+        } else {
+            m.level_name.clone()
+        }
+    } else {
+        m.level_name.clone()
+    };
     format!(
         "<Member Hierarchy=\"{}\">\n<UName>{}</UName>\n<Caption>{}</Caption>\n<LName>{}</LName>\n<LNum>{}</LNum>\n<DisplayInfo>0</DisplayInfo>\n</Member>\n",
-        xml_escape_attr(&m.hierarchy),
+        xml_escape_attr(hierarchy),
         xml_escape(&m.unique_name),
         xml_escape(&m.caption),
-        xml_escape(&m.level_name),
+        xml_escape(&level_name),
         m.level_number,
     )
 }
@@ -174,6 +193,7 @@ mod tests {
 
     fn cellset() -> Cellset {
         Cellset {
+            cube_name: "Sales".to_string(),
             axes: vec![
                 Axis {
                     name: "Axis0".to_string(),
@@ -231,6 +251,7 @@ mod tests {
     #[test]
     fn empty_member_encodes_empty_tags() {
         let cs = Cellset {
+            cube_name: "Sales".to_string(),
             axes: vec![Axis {
                 name: "Axis0".to_string(),
                 hierarchy: "[Time]".to_string(),

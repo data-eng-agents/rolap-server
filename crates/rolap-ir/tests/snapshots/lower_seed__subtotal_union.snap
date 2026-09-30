@@ -2,9 +2,12 @@
 source: crates/rolap-ir/tests/lower_seed.rs
 expression: plan.render()
 ---
+cube: Sales
 fact: foodmart.sales_fact_1997
 axis[0]: (none)
 axis[1]: foodmart.time_by_day.the_year, foodmart.time_by_day.quarter
+hierarchy[0]: [Measures]
+hierarchy[1]: Time
 measures: Unit Sales
 Union
   Project [foodmart.time_by_day.the_year AS foodmart.time_by_day.the_year, foodmart.time_by_day.quarter AS foodmart.time_by_day.quarter, Unit Sales AS Unit Sales]

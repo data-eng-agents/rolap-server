@@ -8,3 +8,21 @@
 # license tokens (never commit real entitlements)
 *.rolap-license.json
 license-request.json
+
+# --- frontend toolchain (rolap-desktop) ---
+# Vendored dependencies: never commit. `crates/rolap-desktop/` is otherwise
+# untracked, so without these the whole node_modules tree would be added.
+node_modules/
+# Build output
+crates/rolap-desktop/apps/desktop/dist/
+# Vite/tsbuildinfo caches
+*.tsbuildinfo
+# Stray local artifacts in the desktop app dir
+*.rolap-write
+.tmp.rolap-write
+
+# --- schema archive (SCHEMA_SPEC.md §7) ---
+# Versioned backups + metadata written by save_schema_file_archived.
+# Local history only; the semantic model in schemas/ is the source of truth
+# and IS tracked. Keeps identical .bak copies of tracked files out of git.
+/archive/

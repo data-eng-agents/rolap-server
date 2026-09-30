@@ -1,0 +1,2 @@
+<script setup lang="ts">import { TabsList } from 'reka-ui'</script>
+<template><TabsList class="inline-flex h-10 items-center justify-center rounded-md bg-muted p-1 text-muted-foreground" v-bind="$attrs" :class="$attrs.class"><slot /></TabsList></template>

@@ -1,0 +1,491 @@
+//! XMLA client: desktop → OlapAssistServer `/xmla` endpoint.
+//!
+//! Builds SOAP `Discover`/`Execute` envelopes, posts them with reqwest
+//! (no proxy: this host's proxy intercepts `localhost` literals — see
+//! AGENTS.md §0), and parses the `MDDataSet` response into a flat
+//! `{columns, rows}` grid for the frontend `DataGrid`.
+//!
+//! MDDataSet shape produced by `rolap-xmla::mddataset`:
+//! - `<Axes><Axis name="Axis0">…<Tuple><Member><Caption>…`
+//! - `<CellData><Cell CellOrdinal="N"><Value>…</Value><FmtValue>…`
+//! - ordinals are row-major with Axis0 fastest.
+
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use serde::Serialize;
+
+/// One result column (header = concatenated member captions of Axis0).
+#[derive(Debug, Clone, Serialize)]
+pub struct ResultColumn {
+    pub name: String,
+    pub r#type: Option<String>,
+}
+
+/// A flat query result: column headers + rows of cell values.
+#[derive(Debug, Clone, Serialize)]
+pub struct QueryResultJson {
+    pub columns: Vec<ResultColumn>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub row_count: usize,
+    pub elapsed_ms: u64,
+}
+
+/// Shared HTTP client (proxy disabled: see module docs).
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
+/// SOAP Execute envelope for an MDX statement.
+pub fn execute_envelope(mdx: &str) -> String {
+    let statement = xml_escape(mdx);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<SOAP-ENV:Body>
+<Execute xmlns="urn:schemas-microsoft-com:xml-analysis">
+<Command>
+<Statement>{statement}</Statement>
+</Command>
+<Properties>
+<PropertyList>
+<Catalog>FoodMart</Catalog>
+</PropertyList>
+</Properties>
+</Execute>
+</SOAP-ENV:Body>
+</SOAP-ENV:Envelope>"#
+    )
+}
+
+/// SOAP Discover envelope for an XMLA `RequestType`.
+pub fn discover_envelope(request_type: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<SOAP-ENV:Body>
+<Discover xmlns="urn:schemas-microsoft-com:xml-analysis">
+<RequestType>{request_type}</RequestType>
+<Restrictions>
+<RestrictionList/>
+</Restrictions>
+<Properties>
+<PropertyList>
+<Catalog>FoodMart</Catalog>
+</PropertyList>
+</Properties>
+</Discover>
+</SOAP-ENV:Body>
+</SOAP-ENV:Envelope>"#
+    )
+}
+
+/// POST an envelope to `{base}/xmla` with the given SOAPAction.
+pub async fn post_soap(base: &str, envelope: &str, soap_action: &str) -> Result<String, String> {
+    let url = format!("{}/xmla", base.trim_end_matches('/'));
+    let client = client()?;
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "text/xml")
+        .header("SOAPAction", format!("\"{soap_action}\""))
+        .body(envelope.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("request to {url} failed: {e}"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("read response: {e}"))?;
+    if !status.is_success() {
+        return Err(fault_string(&body)
+            .unwrap_or_else(|| format!("HTTP {status}: {}", truncate(&body, 400))));
+    }
+    if let Some(fault) = fault_string(&body) {
+        return Err(fault);
+    }
+    Ok(body)
+}
+
+/// Execute MDX against the server, parse the MDDataSet into a grid.
+pub async fn execute_mdx(base: &str, mdx: &str) -> Result<QueryResultJson, String> {
+    let started = std::time::Instant::now();
+    let body = post_soap(
+        base,
+        &execute_envelope(mdx),
+        "urn:schemas-microsoft-com:xml-analysis:Execute",
+    )
+    .await?;
+    let grid = parse_mddataset(&body)?;
+    Ok(QueryResultJson {
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        ..grid
+    })
+}
+
+/// Discover against the server; returns the raw SOAP response XML.
+pub async fn discover(base: &str, request_type: &str) -> Result<String, String> {
+    post_soap(
+        base,
+        &discover_envelope(request_type),
+        "urn:schemas-microsoft-com:xml-analysis:Discover",
+    )
+    .await
+}
+
+/// Extract `<faultstring>` from a SOAP fault response.
+fn fault_string(xml: &str) -> Option<String> {
+    extract_tag(xml, "faultstring")
+}
+
+/// Extract `<TAG>value</TAG>` (first occurrence), XML-unescaped.
+fn extract_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let tag_start = xml.find(&open)?;
+    let after_open = &xml[tag_start + open.len()..];
+    let gt = after_open.find('>')?;
+    let value_start = tag_start + open.len() + gt + 1;
+    let end = xml[value_start..].find(&close)? + value_start;
+    Some(xml_unescape(&xml[value_start..end]))
+}
+
+/// Parse an MDDataSet response (inside a SOAP envelope) into a grid.
+pub fn parse_mddataset(xml: &str) -> Result<QueryResultJson, String> {
+    let root_start = xml
+        .find("<root")
+        .ok_or_else(|| "response contains no MDDataSet root".to_string())?;
+    let root_end = xml[root_start..]
+        .find("</root>")
+        .map(|i| root_start + i + "</root>".len())
+        .ok_or_else(|| "MDDataSet root is not closed".to_string())?;
+    let root_xml = &xml[root_start..root_end];
+
+    let mut axis_tuples: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut cells: Vec<(u64, Option<f64>, Option<String>)> = Vec::new();
+
+    let mut reader = Reader::from_str(root_xml);
+    reader.config_mut().trim_text(true);
+
+    // Parser state
+    let mut in_axes = false;
+    let mut current_axis: Option<usize> = None;
+    let mut in_tuple = false;
+    let mut in_caption = false;
+    let mut caption_buf = String::new();
+    let mut in_value = false;
+    let mut value_buf = String::new();
+    let mut in_fmt = false;
+    let mut fmt_buf = String::new();
+    let mut current_ordinal: Option<u64> = None;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
+                match local.as_str() {
+                    "Axes" => in_axes = true,
+                    "Axis" if in_axes => {
+                        let name_attr = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == b"name")
+                            .map(|a| String::from_utf8_lossy(&a.value).to_string());
+                        let idx = name_attr
+                            .and_then(|n| {
+                                n.strip_prefix("Axis").and_then(|s| s.parse::<usize>().ok())
+                            })
+                            .unwrap_or(axis_tuples.len());
+                        if axis_tuples.len() <= idx {
+                            axis_tuples.resize(idx + 1, Vec::new());
+                        }
+                        current_axis = Some(idx);
+                    }
+                    "Tuple" if current_axis.is_some() => {
+                        in_tuple = true;
+                        if let Some(idx) = current_axis {
+                            axis_tuples[idx].push(Vec::new());
+                        }
+                    }
+                    "Member" if in_tuple => {}
+                    "Caption" if in_tuple => {
+                        in_caption = true;
+                        caption_buf.clear();
+                    }
+                    "CellData" => in_axes = false,
+                    "Cell" => {
+                        current_ordinal = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == b"CellOrdinal")
+                            .and_then(|a| String::from_utf8_lossy(&a.value).parse::<u64>().ok());
+                        cells.push((current_ordinal.unwrap_or(0), None, None));
+                    }
+                    "Value" if current_ordinal.is_some() => {
+                        in_value = true;
+                        value_buf.clear();
+                    }
+                    "FmtValue" if current_ordinal.is_some() => {
+                        in_fmt = true;
+                        fmt_buf.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                let text = t
+                    .unescape()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(t.as_ref()).to_string());
+                if in_caption {
+                    caption_buf.push_str(&text);
+                } else if in_value {
+                    value_buf.push_str(&text);
+                } else if in_fmt {
+                    fmt_buf.push_str(&text);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
+                match local.as_str() {
+                    "Axes" => in_axes = false,
+                    "Axis" => current_axis = None,
+                    "Tuple" => in_tuple = false,
+                    "Caption" if in_caption => {
+                        in_caption = false;
+                        if let Some(idx) = current_axis {
+                            if let Some(tuple) = axis_tuples[idx].last_mut() {
+                                tuple.push(std::mem::take(&mut caption_buf));
+                            }
+                        }
+                    }
+                    "Value" if in_value => {
+                        in_value = false;
+                        if let Some(last) = cells.last_mut() {
+                            last.1 = value_buf.trim().parse::<f64>().ok();
+                        }
+                    }
+                    "FmtValue" if in_fmt => {
+                        in_fmt = false;
+                        if let Some(last) = cells.last_mut() {
+                            last.2 = Some(std::mem::take(&mut fmt_buf));
+                        }
+                    }
+                    "Cell" => current_ordinal = None,
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "malformed XML at {:?}: {e}",
+                    reader.buffer_position()
+                ))
+            }
+        }
+        buf.clear();
+    }
+
+    // Layout: columns = Axis0 tuples, rows = Axis1 tuples (row-major,
+    // Axis0 fastest). Single-axis queries have exactly one row.
+    let col_axis = axis_tuples.first().cloned().unwrap_or_default();
+    let row_axis = axis_tuples.get(1).cloned().unwrap_or_default();
+    let nrows = if row_axis.is_empty() {
+        1
+    } else {
+        row_axis.len()
+    };
+    let ncols = if col_axis.is_empty() {
+        1
+    } else {
+        col_axis.len()
+    };
+
+    let mut columns: Vec<ResultColumn> = if col_axis.is_empty() {
+        vec![ResultColumn {
+            name: "Value".to_string(),
+            r#type: Some("xsd:double".to_string()),
+        }]
+    } else {
+        col_axis
+            .iter()
+            .map(|tuple| ResultColumn {
+                name: tuple.join(" / "),
+                r#type: Some("xsd:double".to_string()),
+            })
+            .collect()
+    };
+
+    // Index cells by ordinal.
+    let mut grid: Vec<Vec<serde_json::Value>> = vec![vec![serde_json::Value::Null; ncols]; nrows];
+    for (ordinal, value, fmt) in cells {
+        let r = (ordinal as usize) / ncols;
+        let c = (ordinal as usize) % ncols;
+        if r < nrows && c < ncols {
+            grid[r][c] = match value {
+                Some(n) => serde_json::json!(n),
+                None => match &fmt {
+                    Some(f) if !f.is_empty() => serde_json::json!(f),
+                    _ => serde_json::Value::Null,
+                },
+            };
+        }
+    }
+
+    // Prepend row-axis headers as an extra leading column when present.
+    if !row_axis.is_empty() {
+        for (i, row) in row_axis.iter().enumerate() {
+            if i < grid.len() {
+                grid[i].insert(0, serde_json::json!(row.join(" / ")));
+            }
+        }
+        columns.insert(
+            0,
+            ResultColumn {
+                name: String::new(),
+                r#type: None,
+            },
+        );
+    }
+
+    Ok(QueryResultJson {
+        columns,
+        row_count: nrows,
+        rows: grid,
+        elapsed_ms: 0,
+    })
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() > max {
+        format!("{}…", &s[..max])
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MD_DATASET: &str = r#"<?xml version="1.0"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">
+<SOAP-ENV:Body>
+<ExecuteResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
+<return>
+<root xmlns="urn:schemas-microsoft-com:xml-analysis:mddataset">
+<OlapInfo/>
+<Axes>
+<Axis name="Axis0">
+<Tuples>
+<Tuple>
+<Member Hierarchy="Measures"><UName>[Measures].[Unit Sales]</UName><Caption>Unit Sales</Caption></Member>
+</Tuple>
+</Tuples>
+</Axis>
+<Axis name="Axis1">
+<Tuples>
+<Tuple><Member Hierarchy="Time"><UName>[Time].[1997].[Q1]</UName><Caption>Q1</Caption></Member></Tuple>
+<Tuple><Member Hierarchy="Time"><UName>[Time].[1997].[Q2]</UName><Caption>Q2</Caption></Member></Tuple>
+</Tuples>
+</Axis>
+</Axes>
+<CellData>
+<Cell CellOrdinal="0"><Value xsi:type="xsd:double">16</Value><FmtValue>16</FmtValue></Cell>
+<Cell CellOrdinal="1"><Value xsi:type="xsd:double">15</Value><FmtValue>15</FmtValue></Cell>
+</CellData>
+</root>
+</return>
+</ExecuteResponse>
+</SOAP-ENV:Body>
+</SOAP-ENV:Envelope>"#;
+
+    #[test]
+    fn parses_axes_into_grid() {
+        let grid = parse_mddataset(MD_DATASET).unwrap();
+        assert_eq!(grid.columns.len(), 2);
+        assert_eq!(grid.columns[0].name, "");
+        assert_eq!(grid.columns[1].name, "Unit Sales");
+        assert_eq!(grid.rows.len(), 2);
+        assert_eq!(grid.rows[0][0], serde_json::json!("Q1"));
+        assert_eq!(grid.rows[0][1], serde_json::json!(16.0));
+        assert_eq!(grid.rows[1][0], serde_json::json!("Q2"));
+        assert_eq!(grid.rows[1][1], serde_json::json!(15.0));
+        assert_eq!(grid.row_count, 2);
+    }
+
+    #[test]
+    fn single_axis_query_yields_one_row() {
+        let xml = r#"<root>
+<Axes>
+<Axis name="Axis0"><Tuples>
+<Tuple><Member Hierarchy="Measures"><Caption>Unit Sales</Caption></Member></Tuple>
+<Tuple><Member Hierarchy="Measures"><Caption>Store Sales</Caption></Member></Tuple>
+</Tuples></Axis>
+</Axes>
+<CellData>
+<Cell CellOrdinal="0"><Value xsi:type="xsd:double">16</Value></Cell>
+<Cell CellOrdinal="1"><Value xsi:type="xsd:double">29</Value></Cell>
+</CellData>
+</root>"#;
+        let grid = parse_mddataset(xml).unwrap();
+        assert_eq!(grid.columns.len(), 2);
+        assert_eq!(grid.rows.len(), 1);
+        assert_eq!(grid.rows[0][0], serde_json::json!(16.0));
+        assert_eq!(grid.rows[0][1], serde_json::json!(29.0));
+    }
+
+    #[test]
+    fn null_cell_falls_back_to_fmt_value() {
+        let xml = r#"<root>
+<Axes>
+<Axis name="Axis0"><Tuples><Tuple><Member><Caption>M</Caption></Member></Tuple></Tuples></Axis>
+</Axes>
+<CellData><Cell CellOrdinal="0"><FmtValue/></Cell></CellData>
+</root>"#;
+        let grid = parse_mddataset(xml).unwrap();
+        assert_eq!(grid.rows[0][0], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn execute_envelope_escapes_mdx() {
+        let env = execute_envelope("SELECT <x> FROM [Sales]");
+        assert!(env.contains("SELECT &lt;x&gt; FROM [Sales]"), "{env}");
+        assert!(env.contains("<Execute xmlns="));
+    }
+
+    #[test]
+    fn discover_envelope_contains_request_type() {
+        let env = discover_envelope("MDSCHEMA_CUBES");
+        assert!(env.contains("<RequestType>MDSCHEMA_CUBES</RequestType>"));
+    }
+
+    #[test]
+    fn fault_string_extracted() {
+        let xml = r#"<SOAP-ENV:Envelope><SOAP-ENV:Body><SOAP-ENV:Fault>
+<faultcode>XMLA</faultcode><faultstring>Failed to parse MDX: boom</faultstring>
+</SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#;
+        assert_eq!(fault_string(xml).unwrap(), "Failed to parse MDX: boom");
+    }
+}

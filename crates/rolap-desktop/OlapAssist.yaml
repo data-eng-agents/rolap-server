@@ -1,0 +1,23 @@
+# OlapAssist.yaml — ROLAP database connection configuration.
+#
+# Free version: only the first database entry is used (single connection).
+# Enterprise version: all entries are available; the active one is selected
+# by name at runtime (or via the desktop UI).
+#
+# Each entry describes one OLAP database connection.
+
+# Which OlapAssistServer to talk to (Settings page can change this).
+# Remote server support: point at any host running rolap-server.
+server:
+  url: http://localhost:8081
+
+databases:
+  - name: foodmart
+    type: clickhouse
+    host: localhost
+    port: 9000
+    user: rolap
+    password: rolap
+    database: foodmart
+    # Optional: semantic model / schema file to load on the server.
+    schema: schemas/examples/sales_cube.yaml

@@ -1,0 +1,662 @@
+﻿<script setup lang="ts">
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin } from '@lucide/vue'
+import { useQueryTabsStore } from '@/stores/queryTabs'
+import { useToast } from '@/composables/useToast'
+import { invoke } from '@tauri-apps/api/core'
+import Editor from '@/components/QueryEditor.vue'
+import Button from '@/components/ui/button.vue'
+import Input from '@/components/ui/input.vue'
+import Label from '@/components/ui/label.vue'
+import Dialog from '@/components/ui/dialog.vue'
+
+const store = useQueryTabsStore()
+const toast = useToast()
+
+const historySearch = ref('')
+const rightPane = ref<'history' | 'saved'>('history')
+const saveDialogOpen = ref(false)
+const saveName = ref('')
+const renamingSavedId = ref<string | null>(null)
+const renameValue = ref('')
+const historyPage = ref(0)
+const historyPageSize = 20
+
+const examples = [
+  {
+    name: 'Unit Sales by Product Family (Q1 1997)',
+    mdx: `SELECT
+  {[Measures].[Unit Sales]} ON COLUMNS,
+  {[Product].[Product Family].Members} ON ROWS
+FROM [Sales]
+WHERE ([Time].[1997].[Q1])`
+  },
+  {
+    name: 'Unit Sales by Product Category & Store (Q1-Q2 1997)',
+    mdx: `SELECT
+  {[Measures].[Unit Sales], [Measures].[Store Sales]} ON COLUMNS,
+  CROSSJOIN(
+    {[Product].[Product Category].Members},
+    {[Store].[Store Name].Members}
+  ) ON ROWS
+FROM [Sales]
+WHERE ({[Time].[1997].[Q1], [Time].[1997].[Q2]})`
+  },
+  {
+    name: 'Store Sales by Region',
+    mdx: `SELECT
+  {[Measures].[Store Sales]} ON COLUMNS,
+  {[Store].[Store Region].Members} ON ROWS
+FROM [Sales]`
+  }
+]
+
+const filteredHistory = computed(() => {
+  if (!historySearch.value) return store.history
+  const q = historySearch.value.toLowerCase()
+  return store.history.filter(h => h.mdx.toLowerCase().includes(q))
+})
+
+const pagedHistory = computed(() => {
+  const start = historyPage.value * historyPageSize
+  return filteredHistory.value.slice(start, start + historyPageSize)
+})
+
+const totalHistoryPages = computed(() => Math.ceil(filteredHistory.value.length / historyPageSize))
+
+const activeTab = computed(() => store.activeTab)
+
+/** Max rows rendered in the grid (full data stays in memory for CSV export). */
+const RESULT_RENDER_LIMIT = 500
+
+const displayedRows = computed(() => {
+  const rows = activeTab.value?.result?.rows || []
+  return rows.slice(0, RESULT_RENDER_LIMIT)
+})
+
+const truncatedRowCount = computed(() => {
+  const total = activeTab.value?.result?.rows.length || 0
+  return Math.max(0, total - RESULT_RENDER_LIMIT)
+})
+
+const statusBadge = computed(() => {
+  const tab = activeTab.value
+  if (!tab) return null
+  if (tab.running) return { type: 'running', label: 'Running...' }
+  if (tab.cancelled) return { type: 'cancelled', label: 'Cancelled' }
+  if (tab.error) return { type: 'error', label: 'Error' }
+  if (tab.result) return { type: 'success', label: `${tab.result.rowCount} rows` }
+  return { type: 'idle', label: 'Ready' }
+})
+
+const newTab = () => {
+  store.createTab()
+}
+
+const closeTab = (id: string) => {
+  store.closeTab(id)
+}
+
+const activateTab = (id: string) => {
+  store.activateTab(id)
+}
+
+const loadExample = (mdx: string, name: string) => {
+  const tab = store.createTab(mdx, name)
+  toast.success(`Opened "${tab.title}" in a new tab`)
+}
+
+const runFromHistory = (mdx: string) => {
+  if (!mdx || !mdx.trim()) {
+    toast.error('History entry is empty')
+    return
+  }
+  let tab = activeTab.value
+  if (!tab) {
+    tab = store.createTab(mdx)
+  } else {
+    if (tab.running) {
+      toast.info('A query is already running in this tab')
+      return
+    }
+    store.updateTabMdx(tab.id, mdx)
+  }
+  executeQuery()
+}
+
+const executeQuery = async () => {
+  const tab = activeTab.value
+  if (!tab) {
+    toast.error('No active query tab — create one with +')
+    return
+  }
+  if (!tab.mdx?.trim()) {
+    toast.error('Query is empty')
+    return
+  }
+  if (tab.running) return
+
+  store.setTabRunning(tab.id, true)
+  store.setTabResult(tab.id, null, null)
+
+  try {
+    // Backend shape: { columns: [{name, type}], rows, row_count, elapsed_ms }
+    const res = await invoke<{
+      columns: { name: string; type?: string | null }[]
+      rows: any[][]
+      row_count: number
+      elapsed_ms: number
+    }>('execute_mdx', { mdx: tab.mdx })
+    const result = {
+      columns: res.columns.map(c => c.name),
+      rows: res.rows,
+      rowCount: res.row_count,
+      executionTimeMs: res.elapsed_ms,
+    }
+    // Detached via Cancel while in flight → discard the late response
+    // instead of resurrecting a dead query.
+    if (store.tabs.find(t => t.id === tab.id)?.cancelled) {
+      return
+    }
+    store.setTabResult(tab.id, result, null)
+    store.addHistory({
+      mdx: tab.mdx,
+      executedAt: Date.now(),
+      rowCount: result.rowCount,
+      executionTimeMs: result.executionTimeMs,
+      success: true,
+    })
+    toast.success(`Query executed — ${result.rowCount} rows in ${result.executionTimeMs}ms`)
+  } catch (e: any) {
+    // Tauri rejects with a plain string for Err(String) — preserve it verbatim
+    const errorMsg = typeof e === 'string' && e ? e : (e?.message || 'Query failed')
+    store.setTabResult(tab.id, null, errorMsg)
+    store.addHistory({
+      mdx: tab.mdx,
+      executedAt: Date.now(),
+      rowCount: 0,
+      executionTimeMs: 0,
+      success: false,
+    })
+    toast.error(errorMsg)
+  } finally {
+    store.setTabRunning(tab.id, false)
+  }
+}
+
+const cancelQuery = () => {
+  const tab = activeTab.value
+  if (tab?.running) {
+    store.cancelExecution(tab.id)
+    toast.info('Query cancelled — late results will be discarded')
+  }
+}
+
+const copyError = () => {
+  const tab = activeTab.value
+  if (!tab?.error) return
+  navigator.clipboard.writeText(tab.error)
+  toast.success('Error copied')
+}
+
+const copyCsv = () => {
+  const tab = activeTab.value
+  if (!tab?.result) return
+  const csv = [tab.result.columns.join(',')]
+    .concat(tab.result.rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')))
+    .join('\n')
+  navigator.clipboard.writeText(csv)
+  toast.success('Copied as CSV')
+}
+
+const downloadCsv = () => {
+  const tab = activeTab.value
+  if (!tab?.result) return
+  const csv = [tab.result.columns.join(',')]
+    .concat(tab.result.rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')))
+    .join('\n')
+  const blob = new Blob([csv], { type: 'text/csv' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `query-result-${Date.now()}.csv`
+  a.click()
+  URL.revokeObjectURL(url)
+  toast.success('Downloaded CSV')
+}
+
+const clearHistory = () => {
+  store.clearHistory()
+  toast.success('History cleared')
+}
+
+const openSaveDialog = () => {
+  const tab = activeTab.value
+  if (!tab?.mdx.trim()) {
+    toast.error('Nothing to save — the query is empty')
+    return
+  }
+  saveName.value = tab.title.startsWith('Query ') ? '' : tab.title
+  saveDialogOpen.value = true
+}
+
+const confirmSave = () => {
+  const tab = activeTab.value
+  if (!tab) return
+  const saved = store.saveTabAs(tab.id, saveName.value)
+  if (!saved) {
+    toast.error('Enter a name to save')
+    return
+  }
+  saveDialogOpen.value = false
+  rightPane.value = 'saved'
+  toast.success(`Saved as "${saved.name}"`)
+}
+
+const openSaved = (savedId: string) => {
+  const tab = store.openSavedAsNewTab(savedId)
+  if (tab) {
+    toast.success(`Opened "${tab.title}" in a new tab`)
+  }
+}
+
+const startRenameSaved = (sq: { id: string; name: string }) => {
+  renamingSavedId.value = sq.id
+  renameValue.value = sq.name
+}
+
+const commitRenameSaved = () => {
+  if (renamingSavedId.value && renameValue.value.trim()) {
+    store.renameSaved(renamingSavedId.value, renameValue.value)
+  }
+  renamingSavedId.value = null
+}
+
+const onEditorChange = (content: string) => {
+  const tab = activeTab.value
+  if (tab) store.updateTabMdx(tab.id, content)
+}
+
+const onKeydown = (e: KeyboardEvent) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault()
+    executeQuery()
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault()
+    openSaveDialog()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  if (store.tabs.length === 0) {
+    store.createTab(examples[0].mdx)
+  } else if (!store.activeTabId && store.tabs.length > 0) {
+    store.activateTab(store.tabs[0].id)
+  }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+})
+</script>
+
+<template>
+  <div class="flex h-full min-w-0 overflow-x-auto">
+    <!-- Pane 1: Query Tabs -->
+    <div class="flex w-48 flex-shrink-0 flex-col border-r bg-sidebar">
+      <div class="flex h-10 items-center justify-between border-b px-3">
+        <span class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Queries</span>
+        <button @click="newTab" class="rounded p-1 hover:bg-accent" title="New query tab">
+          <Plus class="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+        <div
+          v-for="tab in store.tabs"
+          :key="tab.id"
+          @click="activateTab(tab.id)"
+          class="group flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-sm transition-colors hover:bg-accent"
+          :class="tab.id === store.activeTabId ? 'bg-accent text-accent-foreground' : 'text-sidebar-foreground'"
+        >
+          <span
+            class="h-1.5 w-1.5 flex-shrink-0 rounded-full"
+            :class="store.isDirty(tab) ? 'bg-orange-500' : tab.result ? 'bg-green-500' : tab.error ? 'bg-red-500' : 'bg-gray-400'"
+          />
+          <span class="flex-1 truncate text-xs">{{ tab.title }}</span>
+          <button
+            @click.stop="closeTab(tab.id)"
+            class="rounded p-0.5 opacity-0 hover:bg-accent group-hover:opacity-100"
+            title="Close tab"
+          >
+            <X class="h-3 w-3" />
+          </button>
+        </div>
+        <div v-if="store.tabs.length === 0" class="px-2 py-4 text-center text-xs text-muted-foreground">
+          No queries yet
+        </div>
+      </div>
+    </div>
+
+    <!-- Pane 2: Editor + Results -->
+    <div class="flex flex-1 flex-col min-w-0">
+      <!-- Toolbar -->
+      <div class="flex h-10 flex-shrink-0 items-center justify-between border-b px-3">
+        <div class="flex items-center gap-2">
+          <button
+            @click="executeQuery"
+            :disabled="!activeTab?.mdx?.trim() || activeTab?.running"
+            class="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+          >
+            <Play class="h-3 w-3" />
+            Run
+          </button>
+          <button
+            v-if="activeTab?.running"
+            @click="cancelQuery"
+            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-input px-3 text-xs font-medium transition-colors hover:bg-accent"
+          >
+            <Square class="h-3 w-3" />
+            Cancel
+          </button>
+          <span class="text-xs text-muted-foreground">Ctrl+Enter</span>
+          <button
+            @click="openSaveDialog"
+            :disabled="!activeTab?.mdx?.trim()"
+            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-input px-3 text-xs font-medium transition-colors hover:bg-accent disabled:opacity-50"
+            title="Save query with a name (Ctrl+S)"
+          >
+            <Save class="h-3 w-3" />
+            Save
+          </button>
+        </div>
+        <div class="flex items-center gap-2">
+          <span
+            v-if="statusBadge"
+            class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium"
+            :class="{
+              'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300': statusBadge.type === 'running',
+              'bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-300': statusBadge.type === 'success',
+              'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300': statusBadge.type === 'error',
+              'bg-amber-100 text-amber-700 dark:bg-amber-900 dark:text-amber-300': statusBadge.type === 'cancelled',
+              'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300': statusBadge.type === 'idle',
+            }"
+          >
+            <Loader2 v-if="statusBadge.type === 'running'" class="h-3 w-3 animate-spin" />
+            <CheckCircle2 v-else-if="statusBadge.type === 'success'" class="h-3 w-3" />
+            <XCircle v-else-if="statusBadge.type === 'error'" class="h-3 w-3" />
+            {{ statusBadge.label }}
+          </span>
+        </div>
+      </div>
+
+      <!-- Examples: 3 quick-load buttons -->
+      <div class="grid flex-shrink-0 grid-cols-3 gap-2 border-b px-3 py-2">
+        <button
+          v-for="(ex, i) in examples"
+          :key="ex.name"
+          @click="loadExample(ex.mdx, ex.name)"
+          class="truncate rounded-md border border-input bg-background px-2 py-1.5 text-left text-xs font-medium transition-colors hover:bg-accent"
+          :title="`Open in new tab: ${ex.name}`"
+        >
+          <span class="mr-1 text-muted-foreground">Ex{{ i + 1 }}</span>{{ ex.name }}
+        </button>
+      </div>
+
+      <!-- Editor -->
+      <div class="min-h-48 flex-1">
+        <Editor
+          v-if="activeTab"
+          :key="activeTab.id"
+          :content="activeTab.mdx"
+          language="mdx"
+          @update:content="onEditorChange"
+        />
+        <div v-else class="flex h-full items-center justify-center text-sm text-muted-foreground">
+          Select or create a query tab
+        </div>
+      </div>
+
+      <!-- Results -->
+      <div class="flex min-h-64 flex-1 flex-col border-t">
+        <div class="flex h-8 items-center justify-between border-b px-3">
+          <span class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Results</span>
+          <div class="flex items-center gap-1">
+            <button
+              @click="copyCsv"
+              :disabled="!activeTab?.result"
+              class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50"
+              title="Copy CSV"
+            >
+              <Copy class="h-3.5 w-3.5" />
+            </button>
+            <button
+              @click="downloadCsv"
+              :disabled="!activeTab?.result"
+              class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50"
+              title="Download CSV"
+            >
+              <Download class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+        <div class="flex-1 overflow-auto">
+          <div v-if="activeTab?.running" class="flex h-full items-center justify-center text-sm text-muted-foreground">
+            <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+            Executing query...
+          </div>
+          <div v-else-if="activeTab?.error" class="flex h-full flex-col items-center justify-center gap-2 p-4 text-sm">
+            <XCircle class="h-8 w-8 flex-shrink-0 text-red-500" />
+            <span class="font-medium text-red-600 dark:text-red-400">Query failed</span>
+            <pre class="max-h-32 w-full max-w-2xl overflow-auto whitespace-pre-wrap break-words rounded-md border border-red-200 bg-red-50 p-2 text-left text-xs text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">{{ activeTab.error }}</pre>
+            <div class="flex items-center gap-2">
+              <button
+                @click="copyError"
+                class="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs transition-colors hover:bg-accent"
+              >
+                <Copy class="h-3 w-3" /> Copy error
+              </button>
+              <button
+                @click="executeQuery"
+                class="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs transition-colors hover:bg-accent"
+              >
+                <Play class="h-3 w-3" /> Retry
+              </button>
+            </div>
+            <span class="text-xs text-muted-foreground">Tip: make sure rolap-server and ClickHouse are running</span>
+          </div>
+          <div v-else-if="activeTab?.cancelled" class="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+            <span>Query cancelled — late results were discarded</span>
+            <button
+              @click="executeQuery"
+              class="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs transition-colors hover:bg-accent"
+            >
+              <Play class="h-3 w-3" /> Run again
+            </button>
+          </div>
+          <div v-else-if="!activeTab?.result" class="flex h-full items-center justify-center text-sm text-muted-foreground">
+            Execute a query to see results
+          </div>
+          <table v-else class="w-full text-sm">
+            <thead class="sticky top-0 bg-background">
+              <tr class="border-b">
+                <th
+                  v-for="(col, i) in activeTab.result.columns"
+                  :key="i"
+                  class="px-3 py-2 text-left font-medium text-muted-foreground"
+                >
+                  {{ col }}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(row, ri) in displayedRows"
+                :key="ri"
+                class="border-b hover:bg-muted/50"
+                :class="ri % 2 === 1 ? 'bg-muted/25' : ''"
+              >
+                <td
+                  v-for="(cell, ci) in row"
+                  :key="ci"
+                  class="px-3 py-1.5"
+                  :class="typeof cell === 'number' ? 'text-right font-mono' : ''"
+                >
+                  {{ cell }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="truncatedRowCount > 0" class="px-3 py-2 text-xs text-muted-foreground">
+            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab.result.rows.length }} rows — download CSV for the full result.
+          </div>
+        </div>
+        <div v-if="activeTab?.result" class="flex h-7 items-center justify-between border-t px-3 text-xs text-muted-foreground">
+          <span>{{ activeTab.result.rowCount }} rows</span>
+          <span>{{ activeTab.result.executionTimeMs }}ms</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Pane 3: History / Saved -->
+    <div class="flex w-72 flex-shrink-0 flex-col border-l bg-sidebar">
+      <div class="flex h-10 items-center justify-between gap-1 border-b px-2">
+        <div class="flex flex-1 rounded-md bg-muted p-0.5">
+          <button
+            @click="rightPane = 'history'"
+            class="flex-1 rounded px-2 py-1 text-xs font-medium transition-colors"
+            :class="rightPane === 'history' ? 'bg-background shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+          >
+            History
+          </button>
+          <button
+            @click="rightPane = 'saved'"
+            class="flex-1 rounded px-2 py-1 text-xs font-medium transition-colors"
+            :class="rightPane === 'saved' ? 'bg-background shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+          >
+            Saved ({{ store.savedQueries.length }})
+          </button>
+        </div>
+        <button
+          v-if="rightPane === 'history'"
+          @click="clearHistory"
+          class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent"
+          title="Clear history"
+        >
+          <Trash2 class="h-3.5 w-3.5" />
+        </button>
+        <button
+          v-else
+          @click="openSaveDialog"
+          :disabled="!activeTab?.mdx.trim()"
+          class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50"
+          title="Save current query"
+        >
+          <Plus class="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <div v-if="rightPane === 'history'" class="border-b p-2">
+        <input
+          v-model="historySearch"
+          placeholder="Search history..."
+          class="h-7 w-full rounded-md border border-input bg-background px-2 text-xs outline-none placeholder:text-muted-foreground focus:ring-1 focus:ring-ring"
+        />
+      </div>
+      <div v-if="rightPane === 'history'" class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+        <div
+          v-for="(entry, i) in pagedHistory"
+          :key="`${entry.executedAt}-${i}`"
+          @click="runFromHistory(entry.mdx)"
+          class="group cursor-pointer rounded-md px-2 py-1.5 transition-colors hover:bg-accent"
+        >
+          <div class="flex items-center gap-1.5">
+            <CheckCircle2 v-if="entry.success" class="h-3 w-3 flex-shrink-0 text-green-500" />
+            <XCircle v-else class="h-3 w-3 flex-shrink-0 text-red-500" />
+            <span class="text-xs text-muted-foreground">{{ new Date(entry.executedAt).toLocaleTimeString() }}</span>
+            <span v-if="entry.success" class="text-xs text-muted-foreground">{{ entry.rowCount }} rows</span>
+            <span v-if="entry.success" class="text-xs text-muted-foreground">{{ entry.executionTimeMs }}ms</span>
+          </div>
+          <pre class="mt-0.5 truncate text-xs text-sidebar-foreground">{{ entry.mdx.split('\n')[0] }}</pre>
+        </div>
+        <div v-if="filteredHistory.length === 0" class="px-2 py-4 text-center text-xs text-muted-foreground">
+          No history yet
+        </div>
+      </div>
+      <div v-else class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+        <div
+          v-for="sq in store.sortedSavedQueries"
+          :key="sq.id"
+          @click="openSaved(sq.id)"
+          class="group cursor-pointer rounded-md px-2 py-1.5 transition-colors hover:bg-accent"
+          @dblclick="startRenameSaved(sq)"
+        >
+          <div class="flex items-center gap-1.5">
+            <button
+              @click.stop="store.togglePinSaved(sq.id)"
+              class="rounded p-0.5 transition-colors hover:bg-accent"
+              :class="sq.pinned ? 'text-primary' : 'text-muted-foreground opacity-0 group-hover:opacity-100'"
+              :title="sq.pinned ? 'Unpin' : 'Pin'"
+            >
+              <Pin class="h-3 w-3" :class="sq.pinned ? 'fill-current' : ''" />
+            </button>
+            <input
+              v-if="renamingSavedId === sq.id"
+              v-model="renameValue"
+              @click.stop
+              @keydown.enter="commitRenameSaved"
+              @keydown.escape="renamingSavedId = null"
+              @blur="commitRenameSaved"
+              class="h-6 min-w-0 flex-1 rounded border border-input bg-background px-1 text-xs outline-none focus:ring-1 focus:ring-ring"
+              :ref="(el) => { if (el) (el as HTMLInputElement).focus() }"
+            />
+            <span v-else class="flex-1 truncate text-xs font-medium">{{ sq.name }}</span>
+            <button
+              @click.stop="store.deleteSaved(sq.id)"
+              class="rounded p-0.5 text-muted-foreground opacity-0 transition-colors hover:bg-accent hover:text-destructive group-hover:opacity-100"
+              title="Delete saved query"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          </div>
+          <pre class="mt-0.5 truncate text-xs text-muted-foreground">{{ sq.mdx.split('\n')[0] }}</pre>
+        </div>
+        <div v-if="store.savedQueries.length === 0" class="px-2 py-4 text-center text-xs text-muted-foreground">
+          No saved queries yet. Use Save to keep one.
+        </div>
+      </div>
+      <div v-if="rightPane === 'history' && totalHistoryPages > 1" class="flex h-8 items-center justify-between border-t px-2">
+        <button
+          @click="historyPage = Math.max(0, historyPage - 1)"
+          :disabled="historyPage === 0"
+          class="rounded px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50"
+        >
+          Prev
+        </button>
+        <span class="text-xs text-muted-foreground">{{ historyPage + 1 }} / {{ totalHistoryPages }}</span>
+        <button
+          @click="historyPage = Math.min(totalHistoryPages - 1, historyPage + 1)"
+          :disabled="historyPage >= totalHistoryPages - 1"
+          class="rounded px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50"
+        >
+          Next
+        </button>
+      </div>
+    </div>
+
+    <Dialog v-model="saveDialogOpen" title="Save query">
+      <form @submit.prevent="confirmSave" class="space-y-3 p-4">
+        <div class="space-y-1.5">
+          <Label for="save-name">Name</Label>
+          <Input id="save-name" v-model="saveName" placeholder="e.g. Monthly sales by region" />
+        </div>
+        <div class="flex justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" @click="saveDialogOpen = false">Cancel</Button>
+          <Button type="submit" size="sm" :disabled="!saveName.trim()">
+            <Save class="mr-1 h-3 w-3" /> Save
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  </div>
+</template>

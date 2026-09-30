@@ -1,0 +1,27 @@
+[package]
+name = "rolap-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tauri desktop app for rolap-server management (ADR-0006). Talks to the server over a Unix domain socket (Windows: named pipe)."
+
+[lib]
+name = "rolap_desktop"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { workspace = true }
+tauri-plugin-shell = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+quick-xml = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }

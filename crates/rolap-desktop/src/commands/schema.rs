@@ -1,0 +1,1004 @@
+//! Local schema-file service (SCHEMA_PLAN.md P1, SCHEMA_SPEC.md §5.1).
+//!
+//! Desktop-local operations ONLY: well-formedness/shape validation (L1/L2),
+//! file I/O, versioned archive, path guard. Anything needing the semantic
+//! model, the MDX parser, or a live datasource (L3/L3b/L4, draft compile,
+//! role preview) lives in rolap-server as mgmt IPC methods and is reached
+//! through `validate_schema_remote` in `commands/mod.rs` (degraded when the
+//! server is unreachable — FINAL-AUDIT F1/F7).
+//!
+//! Archive base is pinned, never process CWD (FINAL-AUDIT F11): resolved by
+//! walking up from the canonicalized schema path to the first ancestor
+//! containing a `schemas/` directory.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+
+/// Archive dir name, relative to the pinned workspace root.
+pub const ARCHIVE_DIR_NAME: &str = "archive/xmla";
+/// Archive metadata schema version.
+pub const META_VERSION: u32 = 1;
+/// Retention: newest N versions kept per file.
+pub const RETENTION_PER_FILE: usize = 50;
+/// API version of the local validation report shape.
+pub const LOCAL_API_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaKind {
+    Yaml,
+    Xml,
+}
+
+impl SchemaKind {
+    pub fn detect(path: &Path) -> Option<Self> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("yaml") | Some("yml") => Some(SchemaKind::Yaml),
+            Some("xml") => Some(SchemaKind::Xml),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SchemaKind::Yaml => "yaml",
+            SchemaKind::Xml => "xml",
+        }
+    }
+}
+
+/// Workspace root for schema file resolution.
+///
+/// `ROLAP_WORKSPACE_ROOT` wins (tests, dev); otherwise the process working
+/// directory. Never used for the archive base directly — see
+/// [`archive_base_for`] (F11).
+pub fn workspace_root() -> PathBuf {
+    std::env::var("ROLAP_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// Resolve a user-supplied path to a canonical absolute path inside `root`.
+///
+/// Rejects absolute escapes and `..` traversal outside the root. For files
+/// that do not exist yet (explicit saves of new paths), the parent must
+/// exist inside the root.
+pub fn resolve_schema_path(root: &Path, path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() {
+        return Err("empty schema path".to_string());
+    }
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("workspace root not accessible: {e}"))?;
+    let candidate = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        root.join(path)
+    };
+    let canonical = if candidate.exists() {
+        candidate
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve path: {e}"))?
+    } else {
+        let parent = candidate.parent().ok_or("path has no parent")?;
+        if !parent.exists() {
+            return Err(format!(
+                "parent directory does not exist: {}",
+                parent.display()
+            ));
+        }
+        let parent_canon = parent
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve parent: {e}"))?;
+        if !parent_canon.starts_with(&root_canon) {
+            return Err(format!("path traversal detected: {path}"));
+        }
+        let name = candidate.file_name().ok_or("path has no file name")?;
+        parent_canon.join(name)
+    };
+    if !canonical.starts_with(&root_canon) {
+        return Err(format!("path traversal detected: {path}"));
+    }
+    Ok(canonical)
+}
+
+/// Pinned archive base for a canonical schema path (F11).
+///
+/// Walks up to the first ancestor containing a `schemas/` directory; falls
+/// back to `OlapAssist.yaml` / `.git` markers, then the workspace root.
+pub fn archive_base_for(canonical_schema_path: &Path, workspace_root: &Path) -> PathBuf {
+    let mut anchor: Option<PathBuf> = None;
+    if let Some(parent) = canonical_schema_path.parent() {
+        for ancestor in parent.ancestors() {
+            if ancestor.join("schemas").is_dir() {
+                anchor = Some(ancestor.to_path_buf());
+                break;
+            }
+        }
+    }
+    if anchor.is_none() {
+        let ws = workspace_root;
+        for marker in ["schemas", "OlapAssist.yaml", ".git"] {
+            if ws.join(marker).exists() {
+                anchor = Some(ws.to_path_buf());
+                break;
+            }
+        }
+    }
+    anchor
+        .unwrap_or_else(|| workspace_root.to_path_buf())
+        .join(ARCHIVE_DIR_NAME)
+}
+
+/// Workspace-relative display path (forward slashes) for a canonical path.
+pub fn display_path(root_canon: &Path, abs: &Path) -> String {
+    abs.strip_prefix(root_canon)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| abs.to_string_lossy().to_string())
+}
+
+fn utc_stamp() -> String {
+    Utc::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+fn author() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+pub fn content_hash(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn diff_summary(old: &str, new: &str) -> String {
+    if old.is_empty() {
+        return "initial".to_string();
+    }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    // Cheap LCS-free estimate: lines added/removed by multiset difference.
+    let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
+    for l in &old_lines {
+        *counts.entry(l).or_default() -= 1;
+    }
+    for l in &new_lines {
+        *counts.entry(l).or_default() += 1;
+    }
+    let added: usize = counts
+        .values()
+        .filter(|&&v| v > 0)
+        .map(|&v| v as usize)
+        .sum();
+    let removed: usize = counts
+        .values()
+        .filter(|&&v| v < 0)
+        .map(|&v| (-v) as usize)
+        .sum();
+    format!("+{added} −{removed} lines")
+}
+
+/// Recursively collect schema files under `schemas/` and `shared/`.
+pub fn collect_schema_files(root_canon: &Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for top in ["schemas", "shared"] {
+        let base = root_canon.join(top);
+        if base.is_dir() {
+            walk_dir(&base, root_canon, &mut out);
+        }
+    }
+    out.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    out
+}
+
+fn walk_dir(dir: &Path, root_canon: &Path, out: &mut Vec<serde_json::Value>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            walk_dir(&p, root_canon, out);
+        } else if SchemaKind::detect(&p).is_some() {
+            out.push(serde_json::json!({
+                "path": display_path(root_canon, &p),
+                "name": p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                "kind": SchemaKind::detect(&p).map(|k| k.as_str()).unwrap_or("unknown"),
+            }));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L1/L2 local validation
+// ---------------------------------------------------------------------------
+
+fn err(line: usize, col: usize, message: String) -> serde_json::Value {
+    serde_json::json!({ "line": line, "col": col, "message": message, "severity": "error" })
+}
+
+/// Byte offset → 1-indexed (line, col).
+fn offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
+    let upto = &text[..offset.min(text.len())];
+    let line = upto.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = upto
+        .rsplit('\n')
+        .next()
+        .map(|l| l.chars().count() + 1)
+        .unwrap_or(1);
+    (line, col)
+}
+
+fn yaml_location(yaml_err: &serde_yaml::Error) -> (usize, usize) {
+    match yaml_err.location() {
+        Some(loc) => (loc.line(), loc.column()),
+        None => (1, 1),
+    }
+}
+
+/// L1+L2 for YAML. Returns (l1_errors, l2_errors, warnings).
+fn check_yaml(
+    content: &str,
+) -> (
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+) {
+    let mut l1 = Vec::new();
+    let mut l2 = Vec::new();
+    let warnings = Vec::new();
+    let value: serde_yaml::Value = match serde_yaml::from_str(content) {
+        Ok(v) => v,
+        Err(e) => {
+            let (line, col) = yaml_location(&e);
+            l1.push(err(line, col, format!("YAML parse error: {e}")));
+            return (l1, l2, warnings);
+        }
+    };
+    let mapping = match value.as_mapping() {
+        Some(m) => m,
+        None => {
+            l1.push(err(
+                1,
+                1,
+                "Root must be a mapping with a `cube:` key".to_string(),
+            ));
+            return (l1, l2, warnings);
+        }
+    };
+    let cube_key = serde_yaml::Value::String("cube".to_string());
+    let cube = match mapping.get(&cube_key).and_then(|c| c.as_mapping()) {
+        Some(c) => c,
+        None => {
+            l1.push(err(1, 1, "Root must contain a `cube:` mapping".to_string()));
+            return (l1, l2, warnings);
+        }
+    };
+    let s = |k: &str| {
+        cube.get(serde_yaml::Value::String(k.to_string()))
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+    };
+    if s("name").map(|n| n.trim().is_empty()).unwrap_or(true) {
+        l2.push(err(
+            1,
+            1,
+            "cube.name is required and must not be empty".to_string(),
+        ));
+    }
+    if s("fact_table").map(|n| n.trim().is_empty()).unwrap_or(true) {
+        l2.push(err(1, 1, "cube.fact_table is required".to_string()));
+    }
+    if s("grain").map(|n| n.trim().is_empty()).unwrap_or(true) {
+        l2.push(err(
+            1,
+            1,
+            "cube.grain is required (what one fact row represents)".to_string(),
+        ));
+    }
+    let valid_rels = ["one_to_one", "many_to_one", "one_to_many", "many_to_many"];
+    let valid_aggs = ["sum", "count", "count_distinct", "avg", "min", "max"];
+    if let Some(measures) = cube
+        .get(serde_yaml::Value::String("measures".to_string()))
+        .and_then(|v| v.as_sequence())
+    {
+        for m in measures {
+            let mm = match m.as_mapping() {
+                Some(mm) => mm,
+                None => {
+                    l2.push(err(1, 1, "each measure must be a mapping".to_string()));
+                    continue;
+                }
+            };
+            let name = mm
+                .get(serde_yaml::Value::String("name".to_string()))
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let calculated = mm
+                .get(serde_yaml::Value::String("calculated".to_string()))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if calculated {
+                let expr = mm
+                    .get(serde_yaml::Value::String("expression".to_string()))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if expr.is_empty() {
+                    l2.push(err(
+                        1,
+                        1,
+                        format!("calculated measure \"{name}\" must have an expression"),
+                    ));
+                }
+            } else {
+                let col = mm
+                    .get(serde_yaml::Value::String("column".to_string()))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let agg = mm
+                    .get(serde_yaml::Value::String("aggregation".to_string()))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if col.is_empty() {
+                    l2.push(err(1, 1, format!("measure \"{name}\" requires a column")));
+                }
+                if !valid_aggs.contains(&agg) {
+                    l2.push(err(
+                        1,
+                        1,
+                        format!("measure \"{name}\" has invalid aggregation \"{agg}\""),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(dims) = cube
+        .get(serde_yaml::Value::String("dimensions".to_string()))
+        .and_then(|v| v.as_sequence())
+    {
+        for d in dims {
+            let dm = match d.as_mapping() {
+                Some(dm) => dm,
+                None => {
+                    l2.push(err(1, 1, "each dimension must be a mapping".to_string()));
+                    continue;
+                }
+            };
+            let name = dm
+                .get(serde_yaml::Value::String("name".to_string()))
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let has_ref = dm.contains_key(serde_yaml::Value::String("ref".to_string()));
+            if !has_ref {
+                let table = dm
+                    .get(serde_yaml::Value::String("table".to_string()))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if table.is_empty() {
+                    l2.push(err(
+                        1,
+                        1,
+                        format!("dimension \"{name}\" requires a table (or ref:)"),
+                    ));
+                }
+            }
+            if let Some(join) = dm
+                .get(serde_yaml::Value::String("join".to_string()))
+                .and_then(|v| v.as_mapping())
+            {
+                let g = |k: &str| {
+                    join.get(serde_yaml::Value::String(k.to_string()))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                };
+                if g("fact_column").is_empty() || g("dim_column").is_empty() {
+                    l2.push(err(
+                        1,
+                        1,
+                        format!(
+                            "dimension \"{name}\" join must specify fact_column and dim_column"
+                        ),
+                    ));
+                }
+                if !valid_rels.contains(&g("relationship").as_str()) {
+                    l2.push(err(
+                        1,
+                        1,
+                        format!("dimension \"{name}\" has invalid relationship"),
+                    ));
+                }
+            } else {
+                l2.push(err(
+                    1,
+                    1,
+                    format!("dimension \"{name}\" must declare a join"),
+                ));
+            }
+        }
+    }
+    (l1, l2, warnings)
+}
+
+/// L1+L2 for XML. Well-formedness via quick-xml streaming; shape via a
+/// lightweight element/attribute scan.
+fn check_xml(
+    content: &str,
+) -> (
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+) {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut l1 = Vec::new();
+    let mut l2 = Vec::new();
+    let warnings = Vec::new();
+    let mut reader = Reader::from_str(content);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut root: Option<String> = None;
+    let mut has_cube = false;
+    let mut cube_has_name = false;
+    let mut cube_has_table = false;
+    // Stack of open (non-empty) elements, for the "Table inside Cube" check.
+    let mut stack: Vec<String> = Vec::new();
+    let valid_aggs = ["sum", "count", "avg", "min", "max", "distinct-count"];
+    let mut failed = false;
+
+    macro_rules! check_element {
+        ($e:expr) => {{
+            let raw = String::from_utf8_lossy($e.name().as_ref()).to_string();
+            let local = raw.rsplit(':').next().unwrap_or(&raw).to_string();
+            if root.is_none() {
+                root = Some(local.clone());
+            }
+            let attrs: Vec<(String, String)> = $e
+                .attributes()
+                .flatten()
+                .map(|a| {
+                    (
+                        String::from_utf8_lossy(a.key.as_ref()).to_string(),
+                        String::from_utf8_lossy(&a.value).to_string(),
+                    )
+                })
+                .collect();
+            let attr = |k: &str| attrs.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
+            match local.as_str() {
+                "Cube" => {
+                    has_cube = true;
+                    if attr("name").map(|n| !n.trim().is_empty()).unwrap_or(false) {
+                        cube_has_name = true;
+                    } else {
+                        l2.push(err(1, 1, "Cube name attribute is required".to_string()));
+                    }
+                }
+                "Table" => {
+                    if stack.last().map(|s| s == "Cube").unwrap_or(false) {
+                        cube_has_table = true;
+                    }
+                }
+                "Dimension" => {
+                    if attr("name").map(|n| n.trim().is_empty()).unwrap_or(true) {
+                        l2.push(err(1, 1, "Dimension name is required".to_string()));
+                    }
+                }
+                "Hierarchy" => {
+                    if attr("name").map(|n| n.trim().is_empty()).unwrap_or(true) {
+                        l2.push(err(1, 1, "Hierarchy name is required".to_string()));
+                    }
+                }
+                "Level" => {
+                    let ok_name = attr("name").map(|n| !n.trim().is_empty()).unwrap_or(false);
+                    let ok_col = attr("column")
+                        .map(|n| !n.trim().is_empty())
+                        .unwrap_or(false);
+                    if !ok_name || !ok_col {
+                        l2.push(err(1, 1, "Level requires name and column".to_string()));
+                    }
+                }
+                "Measure" => {
+                    let ok_name = attr("name").map(|n| !n.trim().is_empty()).unwrap_or(false);
+                    let ok_col = attr("column")
+                        .map(|n| !n.trim().is_empty())
+                        .unwrap_or(false);
+                    let agg = attr("aggregator").unwrap_or_default();
+                    if !ok_name || !ok_col {
+                        l2.push(err(1, 1, "Measure requires name and column".to_string()));
+                    }
+                    if !valid_aggs.contains(&agg.as_str()) {
+                        l2.push(err(1, 1, format!("Invalid aggregator \"{agg}\"")));
+                    }
+                }
+                _ => {}
+            }
+            local
+        }};
+    }
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                let local = check_element!(e);
+                stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                check_element!(e);
+            }
+            Ok(Event::End(e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let local = raw.rsplit(':').next().unwrap_or(&raw).to_string();
+                if stack.last().map(|s| s == &local).unwrap_or(false) {
+                    stack.pop();
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let (line, col) = offset_to_line_col(content, reader.buffer_position() as usize);
+                l1.push(err(line, col, format!("XML parse error: {e}")));
+                failed = true;
+                break;
+            }
+        }
+        buf.clear();
+    }
+    if !failed {
+        match root.as_deref() {
+            Some("Schema") => {}
+            other => l1.push(err(
+                1,
+                1,
+                format!(
+                    "Root element must be <Schema>, got <{}>",
+                    other.unwrap_or("?")
+                ),
+            )),
+        }
+        if !has_cube {
+            l2.push(err(
+                1,
+                1,
+                "Schema must contain at least one <Cube>".to_string(),
+            ));
+        } else if !cube_has_table {
+            l2.push(err(1, 1, "Cube must declare its fact <Table>".to_string()));
+        }
+        let _ = cube_has_name;
+    }
+    (l1, l2, warnings)
+}
+
+fn check_block(
+    level: &str,
+    name: &str,
+    errors: Vec<serde_json::Value>,
+    warnings: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut all = errors;
+    for mut w in warnings {
+        if let Some(map) = w.as_object_mut() {
+            map.insert("severity".to_string(), serde_json::json!("warning"));
+        }
+        all.push(w);
+    }
+    let passed = !all
+        .iter()
+        .any(|e| e.get("severity").and_then(|s| s.as_str()) == Some("error"));
+    serde_json::json!({
+        "level": level,
+        "origin": "local",
+        "name": name,
+        "passed": passed,
+        "errors": all,
+    })
+}
+
+/// Run L1+L2 locally. `kind` is "xml"|"yaml" (detected from path if empty).
+pub fn validate_local_report(path: &str, content: &str, kind_hint: &str) -> serde_json::Value {
+    let kind = if kind_hint == "xml" || kind_hint == "yaml" {
+        kind_hint.to_string()
+    } else if path.ends_with(".xml") {
+        "xml".to_string()
+    } else {
+        "yaml".to_string()
+    };
+    let (l1e, l2e, warns) = if kind == "xml" {
+        check_xml(content)
+    } else {
+        check_yaml(content)
+    };
+    let l1 = check_block(
+        "L1",
+        if kind == "xml" {
+            "XML well-formedness"
+        } else {
+            "YAML parse"
+        },
+        l1e,
+        vec![],
+    );
+    let l2 = check_block("L2", "Shape", l2e, warns);
+    let ok = l1["passed"].as_bool().unwrap_or(false) && l2["passed"].as_bool().unwrap_or(false);
+    serde_json::json!({
+        "ok": ok,
+        "degraded": false,
+        "api_version": LOCAL_API_VERSION,
+        "checks": [l1, l2],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Archive
+// ---------------------------------------------------------------------------
+
+pub struct ArchiveOutcome {
+    pub bak_path: String,
+    pub meta_path: String,
+}
+
+/// Archive the current bytes of `abs_path` into the pinned base.
+/// Returns workspace-relative display paths.
+pub fn archive_current(
+    root_canon: &Path,
+    abs_path: &Path,
+    current_bytes: &[u8],
+    diff_summary_text: &str,
+    validation_passed: Option<bool>,
+    physical_check: &str,
+) -> Result<ArchiveOutcome, String> {
+    let base = archive_base_for(abs_path, root_canon);
+    std::fs::create_dir_all(&base).map_err(|e| format!("cannot create archive dir: {e}"))?;
+    let basename = abs_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or("schema path has no file name")?;
+    let stem = format!("{basename}.{}.bak", utc_stamp());
+    let mut bak = base.join(&stem);
+    let mut n = 0;
+    while bak.exists() {
+        n += 1;
+        bak = base.join(format!("{stem}-{n:02}.bak"));
+    }
+    std::fs::write(&bak, current_bytes).map_err(|e| format!("archive write failed: {e}"))?;
+    let meta_path = PathBuf::from(format!("{}.meta.json", bak.to_string_lossy()));
+    let meta = serde_json::json!({
+        "v": META_VERSION,
+        "timestamp": Utc::now().to_rfc3339(),
+        "author": author(),
+        "source_path": display_path(root_canon, abs_path),
+        "diff_summary": diff_summary_text,
+        "validation_passed": validation_passed,
+        "physical_check": physical_check,
+        "file_size_bytes": current_bytes.len(),
+        "content_hash": format!("sha256:{}", content_hash(current_bytes)),
+    });
+    std::fs::write(
+        &meta_path,
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    )
+    .map_err(|e| format!("archive meta write failed: {e}"))?;
+    enforce_retention(&base, &basename);
+    Ok(ArchiveOutcome {
+        bak_path: display_path(root_canon, &bak),
+        meta_path: display_path(root_canon, &meta_path),
+    })
+}
+
+/// Keep newest RETENTION_PER_FILE `.bak` versions per basename (FIFO by name;
+/// timestamp stems sort chronologically).
+pub fn enforce_retention(base: &Path, basename: &str) {
+    let prefix = format!("{basename}.");
+    let mut baks: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(base) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with(&prefix) && name.ends_with(".bak") {
+                    baks.push(p);
+                }
+            }
+        }
+    }
+    baks.sort();
+    while baks.len() > RETENTION_PER_FILE {
+        if let Some(oldest) = baks.first().cloned() {
+            baks.remove(0);
+            let _ = std::fs::remove_file(&oldest);
+            let meta = PathBuf::from(format!("{}.meta.json", oldest.to_string_lossy()));
+            let _ = std::fs::remove_file(meta);
+        } else {
+            break;
+        }
+    }
+}
+
+/// List archives for `abs_path`, newest first.
+pub fn list_archives(root_canon: &Path, abs_path: &Path) -> Vec<serde_json::Value> {
+    let base = archive_base_for(abs_path, root_canon);
+    let basename = abs_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let prefix = format!("{basename}.");
+    let mut baks: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with(&prefix) && name.ends_with(".bak") {
+                    baks.push(p);
+                }
+            }
+        }
+    }
+    baks.sort();
+    baks.reverse();
+    baks.into_iter()
+        .map(|bak| {
+            let meta_path = PathBuf::from(format!("{}.meta.json", bak.to_string_lossy()));
+            let (author, diff_summary, validation_passed, timestamp) =
+                std::fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .map(|m| {
+                        (
+                            m["author"].as_str().unwrap_or("unknown").to_string(),
+                            m["diff_summary"].as_str().unwrap_or("").to_string(),
+                            m["validation_passed"].as_bool().unwrap_or(false),
+                            m["timestamp"].as_str().unwrap_or("").to_string(),
+                        )
+                    })
+                    .unwrap_or(("unknown".to_string(), String::new(), false, String::new()));
+            serde_json::json!({
+                "timestamp": timestamp,
+                "bak_path": display_path(root_canon, &bak),
+                "meta_path": display_path(root_canon, &meta_path),
+                "author": author,
+                "diff_summary": diff_summary,
+                "validation_passed": validation_passed,
+            })
+        })
+        .collect()
+}
+
+/// Atomic write: temp file in same dir + rename.
+pub fn write_atomic(abs_path: &Path, content: &str) -> Result<(), String> {
+    let tmp = abs_path.with_extension("tmp.rolap-write");
+    std::fs::write(&tmp, content).map_err(|e| format!("write failed: {e}"))?;
+    std::fs::rename(&tmp, abs_path).map_err(|e| format!("atomic rename failed: {e}"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands (local)
+// ---------------------------------------------------------------------------
+
+/// Read a schema file. Fixes B2 (destructive read) — this command never writes.
+#[tauri::command]
+pub fn read_schema_file(path: String) -> Result<serde_json::Value, String> {
+    let root = workspace_root();
+    let abs = resolve_schema_path(&root, &path)?;
+    let kind = SchemaKind::detect(&abs)
+        .ok_or_else(|| format!("unsupported schema extension (want .yaml/.yml/.xml): {path}"))?;
+    let content = std::fs::read_to_string(&abs).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let root_canon = root.canonicalize().unwrap_or(root);
+    Ok(serde_json::json!({
+        "path": display_path(&root_canon, &abs),
+        "name": abs.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        "kind": kind.as_str(),
+        "content": content,
+    }))
+}
+
+/// List schema files (glob `schemas/` + `shared/`). Fixes B1/B8.
+#[tauri::command]
+pub fn list_schema_files() -> Result<serde_json::Value, String> {
+    let root = workspace_root();
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("workspace root not accessible: {e}"))?;
+    Ok(serde_json::json!({ "files": collect_schema_files(&root_canon) }))
+}
+
+/// L1+L2 validation only. Never touches the network.
+#[tauri::command]
+pub fn validate_local(path: String, content: String) -> Result<serde_json::Value, String> {
+    Ok(validate_local_report(&path, &content, ""))
+}
+
+/// List archive versions for a schema file, newest first.
+#[tauri::command]
+pub fn list_schema_archive(path: String) -> Result<serde_json::Value, String> {
+    let root = workspace_root();
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("workspace root not accessible: {e}"))?;
+    let abs = resolve_schema_path(&root, &path)?;
+    Ok(serde_json::json!({ "archives": list_archives(&root_canon, &abs) }))
+}
+
+/// Restore an archive version. Re-archives current content first
+/// (non-destructive) and verifies the backup hash from its meta file.
+#[tauri::command]
+pub fn restore_schema_archive(
+    path: String,
+    archive_path: String,
+) -> Result<serde_json::Value, String> {
+    let root = workspace_root();
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("workspace root not accessible: {e}"))?;
+    let abs = resolve_schema_path(&root, &path)?;
+    let bak = resolve_schema_path(&root, &archive_path)?;
+    // The backup must live inside the pinned archive base (abuse guard).
+    let base = archive_base_for(&abs, &root_canon);
+    if !bak.starts_with(&base) {
+        return Err("archive path is outside the archive directory".to_string());
+    }
+    let bak_bytes = std::fs::read(&bak).map_err(|e| format!("cannot read archive: {e}"))?;
+    // Verify hash against meta when present.
+    let meta_path = PathBuf::from(format!("{}.meta.json", bak.to_string_lossy()));
+    if let Ok(meta_text) = std::fs::read_to_string(&meta_path) {
+        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_text) {
+            if let Some(expected) = meta.get("content_hash").and_then(|h| h.as_str()) {
+                let actual = format!("sha256:{}", content_hash(&bak_bytes));
+                if expected != actual {
+                    return Err("archive hash mismatch — backup may be tampered".to_string());
+                }
+            }
+        }
+    }
+    // Re-archive current content first (restore is non-destructive).
+    if abs.exists() {
+        let current = std::fs::read(&abs).unwrap_or_default();
+        let restored = String::from_utf8_lossy(&bak_bytes).to_string();
+        let existing = String::from_utf8_lossy(&current).to_string();
+        if restored != existing {
+            let summary = diff_summary(&existing, &restored);
+            archive_current(&root_canon, &abs, &current, &summary, None, "not-run")?;
+        }
+    }
+    write_atomic(&abs, &String::from_utf8_lossy(&bak_bytes))?;
+    Ok(serde_json::json!({
+        "success": true,
+        "bak_path": display_path(&root_canon, &bak),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn tmp_root(name: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rolap-schema-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("schemas/examples")).unwrap();
+        std::fs::create_dir_all(dir.join("shared/dimensions")).unwrap();
+        dir
+    }
+
+    fn write_schema(root: &Path, rel: &str, content: &str) -> PathBuf {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        p
+    }
+
+    const GOOD_YAML: &str = r#"cube:
+  name: Sales
+  datasource: clickhouse_prod
+  fact_table: sales.fact_order_lines
+  grain: "one row per order line"
+  measures:
+    - name: Sales Amount
+      column: net_amount
+      aggregation: sum
+  dimensions:
+    - name: Product
+      table: sales.dim_product
+      join:
+        fact_column: product_id
+        dim_column: id
+        relationship: many_to_one
+"#;
+
+    #[test]
+    fn traversal_rejected() {
+        let root = tmp_root("traversal");
+        let canon = root.canonicalize().unwrap();
+        assert!(resolve_schema_path(&canon, "../../../etc/passwd").is_err());
+        assert!(resolve_schema_path(&canon, "C:/Windows/System32/drivers/etc/hosts").is_err());
+    }
+
+    #[test]
+    fn archive_base_pinned_not_cwd() {
+        let root = tmp_root("base");
+        let canon = root.canonicalize().unwrap();
+        let schema = write_schema(&root, "schemas/examples/a.yaml", GOOD_YAML);
+        let abs = schema.canonicalize().unwrap();
+        let base = archive_base_for(&abs, &canon);
+        assert_eq!(base, canon.join(ARCHIVE_DIR_NAME));
+    }
+
+    #[test]
+    fn l1_yaml_bad_and_l2_missing_grain() {
+        let r = validate_local_report("x.yaml", "cube: [unclosed", "");
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["checks"][0]["level"], "L1");
+        assert_eq!(r["checks"][0]["passed"], false);
+
+        let no_grain = GOOD_YAML.replace("  grain: \"one row per order line\"\n", "");
+        let r2 = validate_local_report("x.yaml", &no_grain, "");
+        assert_eq!(r2["ok"], false);
+        let l2 = &r2["checks"][1];
+        assert_eq!(l2["passed"], false);
+        assert!(l2["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["message"].as_str().unwrap().contains("grain")));
+    }
+
+    #[test]
+    fn l1_xml_bad_and_l2_missing_cube() {
+        let r = validate_local_report("x.xml", "<Schema><Cube>", "");
+        assert_eq!(r["ok"], false);
+        let r2 = validate_local_report("x.xml", "<Schema name=\"s\"></Schema>", "");
+        assert_eq!(r2["checks"][1]["passed"], false);
+    }
+
+    #[test]
+    fn archive_retention_fifo() {
+        let root = tmp_root("retention");
+        let canon = root.canonicalize().unwrap();
+        let schema = write_schema(&root, "schemas/examples/a.yaml", GOOD_YAML);
+        let abs = schema.canonicalize().unwrap();
+        for i in 0..(RETENTION_PER_FILE + 5) {
+            let bytes = format!("{GOOD_YAML}# {i}\n").into_bytes();
+            archive_current(&canon, &abs, &bytes, "test", Some(true), "passed").unwrap();
+        }
+        let entries = list_archives(&canon, &abs);
+        assert_eq!(entries.len(), RETENTION_PER_FILE);
+    }
+
+    #[test]
+    fn hash_stable_and_diff_summary() {
+        let h1 = content_hash(b"abc");
+        let h2 = content_hash(b"abc");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+        assert_eq!(diff_summary("", "x"), "initial");
+        assert_eq!(diff_summary("a\nb\n", "a\nc\n"), "+1 −1 lines");
+    }
+
+    #[test]
+    fn glob_lists_yaml_and_xml() {
+        let root = tmp_root("glob");
+        write_schema(&root, "schemas/examples/a.yaml", GOOD_YAML);
+        write_schema(
+            &root,
+            "schemas/examples/b.xml",
+            "<Schema name=\"s\"><Cube name=\"c\"><Table name=\"t\"/></Cube></Schema>",
+        );
+        write_schema(&root, "shared/dimensions/g.yaml", "name: Geo\n");
+        write_schema(&root, "schemas/notes.txt", "ignore me");
+        let canon = root.canonicalize().unwrap();
+        let files = collect_schema_files(&canon);
+        assert_eq!(files.len(), 3);
+    }
+}

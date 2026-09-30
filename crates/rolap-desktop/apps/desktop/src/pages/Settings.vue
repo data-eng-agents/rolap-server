@@ -1,0 +1,174 @@
+﻿<script setup lang="ts">
+import { ref, onMounted } from 'vue'
+import { Server, Database, Save, RefreshCw, Wifi, WifiOff, Trash2, Palette, Moon, Sun, Monitor } from '@lucide/vue'
+import Button from '@/components/ui/button.vue'
+import Card from '@/components/ui/card.vue'
+import Input from '@/components/ui/input.vue'
+import Label from '@/components/ui/label.vue'
+import Badge from '@/components/ui/badge.vue'
+import { useToast } from '@/composables/useToast'
+import { invoke } from '@tauri-apps/api/core'
+import { useServerStore } from '@/stores/server'
+import type {} from 'vue'
+
+const serverStore = useServerStore()
+const toast = useToast()
+
+const serverUrl = ref(serverStore.url)
+const testing = ref(false)
+const dbLoading = ref(false)
+const databases = ref<string[]>([])
+const activeDb = ref('')
+const queriesExecuted = ref(0)
+const version = ref('')
+const backend = ref('')
+
+const saveSettings = async () => {
+  try {
+    await invoke('set_server_settings', { url: serverUrl.value })
+    serverStore.setUrl(serverUrl.value)
+    toast.success('Saved')
+    await testConnection()
+  } catch {
+    toast.error('Error')
+  }
+}
+
+const testConnection = async () => {
+  testing.value = true
+  try {
+    const res = await invoke<{ version: string; backend: string; databases: string[]; queries_executed: number; active_db?: string }>('get_server_settings', {})
+    version.value = res.version
+    backend.value = res.backend
+    databases.value = res.databases
+    queriesExecuted.value = res.queries_executed
+    activeDb.value = res.active_db || ''
+    toast.success('Connected')
+  } catch {
+    version.value = 'unknown'
+    backend.value = 'unknown'
+    databases.value = []
+    queriesExecuted.value = 0
+    activeDb.value = ''
+    toast.error('Disconnected')
+  } finally {
+    testing.value = false
+  }
+}
+
+const reloadSchema = async () => {
+  dbLoading.value = true
+  try {
+    await invoke('xmla_discover', { requestType: 'DISCOVER_DATASOURCES', restrictions: {}, properties: {} })
+    await testConnection()
+    toast.success('Schema reloaded')
+  } catch {
+    toast.error('Error')
+  } finally {
+    dbLoading.value = false
+  }
+}
+
+const clearHistory = () => {
+  localStorage.removeItem('olapassist_query_history')
+  toast.success('History cleared')
+}
+
+onMounted(() => {
+  testConnection()
+  const saved = localStorage.getItem('olapassist_query_history')
+  if (saved) {
+    queriesExecuted.value = JSON.parse(saved).length
+  }
+})
+</script>
+
+<template>
+  <div class="space-y-6 max-w-3xl">
+    <div>
+      <h1 class="text-3xl font-bold tracking-tight">Settings</h1>
+      <p class="text-muted-foreground">The XMLA endpoint this app talks to.</p>
+    </div>
+
+    <Card>
+      <div class="p-4 border-b flex items-center gap-2">
+        <Server class="h-5 w-5 text-primary" />
+        <h2 class="font-medium">OlapAssistServer</h2>
+      </div>
+      <div class="p-4 space-y-4">
+        <div class="space-y-2">
+          <Label for="serverUrl">Server URL</Label>
+          <Input id="serverUrl" v-model="serverUrl" type="url" placeholder="http://localhost:8081" />
+        </div>
+        <div class="flex items-center gap-2">
+          <Button @click="saveSettings" :disabled="testing">
+            <Save class="mr-2 h-4 w-4" />
+            Save & Test
+          </Button>
+          <Badge :variant="version && version !== 'unknown' ? 'default' : 'destructive'">
+            {{ version && version !== 'unknown' ? 'Connected' : 'Disconnected' }}
+          </Badge>
+        </div>
+      </div>
+    </Card>
+
+    <Card>
+      <div class="p-4 border-b flex items-center gap-2">
+        <Database class="h-5 w-5 text-primary" />
+        <h2 class="font-medium">Status</h2>
+      </div>
+      <div class="p-4 space-y-4">
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div>
+            <p class="text-sm text-muted-foreground">Version</p>
+            <p class="font-mono text-lg">{{ version || 'Loading...' }}</p>
+          </div>
+          <div>
+            <p class="text-sm text-muted-foreground">Backend</p>
+            <p class="font-mono text-lg">{{ backend || 'Loading...' }}</p>
+          </div>
+          <div>
+            <p class="text-sm text-muted-foreground">Databases</p>
+            <p class="font-mono text-lg">{{ databases.length }}</p>
+          </div>
+          <div>
+            <p class="text-sm text-muted-foreground">Queries executed this session.</p>
+            <p class="font-mono text-lg">{{ queriesExecuted }}</p>
+          </div>
+        </div>
+        <div v-if="databases.length > 0" class="space-y-2">
+          <p class="text-sm text-muted-foreground">Active Database</p>
+          <div class="flex flex-wrap gap-2">
+            <Badge v-for="db in databases" :key="db" :variant="db === activeDb ? 'default' : 'outline'">
+              {{ db }}
+            </Badge>
+          </div>
+        </div>
+        <div class="pt-4 border-t flex items-center gap-2">
+          <Button @click="testConnection" :disabled="testing" variant="outline">
+            <RefreshCw class="mr-2 h-4 w-4" :class="{ 'animate-spin': testing }" />
+            Save & Test
+          </Button>
+          <Button @click="reloadSchema" :disabled="dbLoading" variant="outline">
+            <Database class="mr-2 h-4 w-4" />
+            Reload Schema on Server
+          </Button>
+        </div>
+      </div>
+    </Card>
+
+    <Card>
+      <div class="p-4 border-b flex items-center gap-2">
+        <Trash2 class="h-5 w-5 text-destructive" />
+        <h2 class="font-medium text-destructive">Session</h2>
+      </div>
+      <div class="p-4">
+        <p class="text-muted-foreground mb-4">Queries executed this session.</p>
+        <Button @click="clearHistory" variant="destructive">
+          <Trash2 class="mr-2 h-4 w-4" />
+          Clear Query History
+        </Button>
+      </div>
+    </Card>
+  </div>
+</template>

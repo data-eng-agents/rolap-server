@@ -1,0 +1,328 @@
+﻿<script setup lang="ts">
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import {
+  FileText, Save, RefreshCw, CheckCircle, History, Plus, Search,
+  AlertTriangle, XCircle, Upload, Copy,
+} from '@lucide/vue'
+import Button from '@/components/ui/button.vue'
+import Card from '@/components/ui/card.vue'
+import Input from '@/components/ui/input.vue'
+import ScrollArea from '@/components/ui/scroll-area.vue'
+import { useToast } from '@/composables/useToast'
+import { invoke } from '@tauri-apps/api/core'
+import Editor from '@/components/QueryEditor.vue'
+import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
+
+const store = useSchemaStore()
+const toast = useToast()
+
+const search = ref('')
+const editorContent = ref('')
+const showArchive = ref(false)
+const confirmDiscard = ref(false)
+const pendingPath = ref<string | null>(null)
+
+const filteredFiles = computed(() =>
+  store.files.filter((f) => f.name.toLowerCase().includes(search.value.toLowerCase())),
+)
+
+const activeFile = computed(() => store.activeFile())
+
+const validationIcon = (check: ValidationCheck) => {
+  if (check.passed && check.errors.length === 0) return CheckCircle
+  if (check.errors.some((e) => e.severity === 'error')) return XCircle
+  return AlertTriangle
+}
+
+const validationColor = (check: ValidationCheck) => {
+  if (check.passed && check.errors.length === 0) return 'text-green-500'
+  if (check.errors.some((e) => e.severity === 'error')) return 'text-red-500'
+  return 'text-yellow-500'
+}
+
+const onEditorChange = (value: string) => {
+  editorContent.value = value
+  store.updateContent(value)
+}
+
+const selectFile = async (path: string) => {
+  if (activeFile.value?.dirty && path !== store.activePath) {
+    pendingPath.value = path
+    confirmDiscard.value = true
+    return
+  }
+  await store.selectFile(path)
+  editorContent.value = activeFile.value?.content ?? ''
+}
+
+const confirmDiscardAndSwitch = async () => {
+  confirmDiscard.value = false
+  if (pendingPath.value) {
+    await store.selectFile(pendingPath.value)
+    editorContent.value = activeFile.value?.content ?? ''
+    pendingPath.value = null
+  }
+}
+
+const cancelDiscard = () => {
+  confirmDiscard.value = false
+  pendingPath.value = null
+}
+
+const doSave = async () => {
+  if (!activeFile.value) return
+  try {
+    const result = await store.save()
+    if (result?.noop) {
+      toast.info('No changes to save')
+    } else {
+      toast.success('Saved and archived')
+    }
+  } catch (e: any) {
+    const msg = String(e?.message ?? e)
+    if (msg.includes('409')) {
+      toast.error('File changed on disk — reload, diff, or overwrite')
+    } else {
+      toast.error(msg)
+    }
+  }
+}
+
+const doValidate = async () => {
+  if (!activeFile.value) return
+  await store.validate()
+  if (store.validation?.ok) {
+    toast.success('Validation passed')
+  } else {
+    toast.error('Validation failed — see panel')
+  }
+}
+
+const doReload = async () => {
+  if (!activeFile.value) return
+  if (activeFile.value.dirty) {
+    pendingPath.value = store.activePath
+    confirmDiscard.value = true
+    return
+  }
+  await store.selectFile(store.activePath!)
+  editorContent.value = activeFile.value?.content ?? ''
+  toast.info('Reloaded from disk')
+}
+
+const doDeploy = async () => {
+  if (!activeFile.value) return
+  try {
+    if (activeFile.value.dirty) {
+      await doSave()
+    }
+    await invoke('reload_schema')
+    toast.success('Deployed to server')
+  } catch (e: any) {
+    toast.error(String(e?.message ?? e))
+  }
+}
+
+const doNewFile = async () => {
+  const name = prompt('New schema file path (e.g. schemas/examples/new_cube.yaml):')
+  if (!name) return
+  const content = `cube:\n  name: NewCube\n  datasource: clickhouse_prod\n  fact_table: schema.fact_table\n  grain: "one row per ..."\n  measures: []\n  dimensions: []\n  roles: []\n`
+  try {
+    await store.createFile(name, content)
+    editorContent.value = content
+    toast.success('Created')
+  } catch (e: any) {
+    toast.error(String(e?.message ?? e))
+  }
+}
+
+const doRestore = async (archivePath: string) => {
+  try {
+    await store.restore(archivePath)
+    editorContent.value = activeFile.value?.content ?? ''
+    toast.success('Restored')
+  } catch (e: any) {
+    toast.error(String(e?.message ?? e))
+  }
+}
+
+const copyContent = async () => {
+  if (!editorContent.value) return
+  await navigator.clipboard.writeText(editorContent.value)
+  toast.success('Copied')
+}
+
+const onKeydown = (e: KeyboardEvent) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+    e.preventDefault()
+    doSave()
+  } else if (e.key === 'F5') {
+    e.preventDefault()
+    doValidate()
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', onKeydown)
+  await store.loadFiles()
+  editorContent.value = activeFile.value?.content ?? ''
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+})
+</script>
+
+<template>
+  <div class="space-y-4">
+    <div class="flex items-center justify-between">
+      <div>
+        <h1 class="text-2xl font-bold tracking-tight">Schema Studio</h1>
+        <p class="text-sm text-muted-foreground">Model · Validate · Archive · Deploy</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <Button @click="doNewFile" size="sm">
+          <Plus class="mr-1 h-3.5 w-3.5" /> New
+        </Button>
+        <Button @click="doSave" :disabled="!activeFile?.dirty || store.saving" size="sm">
+          <Save class="mr-1 h-3.5 w-3.5" /> Save
+        </Button>
+        <Button @click="doValidate" :disabled="store.validating" variant="outline" size="sm">
+          <CheckCircle class="mr-1 h-3.5 w-3.5" /> Validate
+        </Button>
+        <Button @click="doReload" variant="outline" size="sm">
+          <RefreshCw class="mr-1 h-3.5 w-3.5" /> Reload
+        </Button>
+        <Button @click="doDeploy" variant="outline" size="sm">
+          <Upload class="mr-1 h-3.5 w-3.5" /> Deploy
+        </Button>
+        <Button @click="showArchive = !showArchive; showArchive && store.loadArchive()" variant="ghost" size="sm">
+          <History class="mr-1 h-3.5 w-3.5" /> History
+        </Button>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
+      <Card class="lg:col-span-1">
+        <div class="p-3 border-b">
+          <div class="relative">
+            <Search class="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input v-model="search" type="text" class="pl-8 h-8 text-xs" placeholder="Search files" />
+          </div>
+        </div>
+        <ScrollArea class="h-[calc(100vh-280px)]">
+          <ul class="space-y-0.5 p-2">
+            <li v-for="file in filteredFiles" :key="file.path">
+              <button
+                @click="selectFile(file.path)"
+                class="w-full flex items-center gap-2 rounded px-2 py-1.5 text-xs transition-colors hover:bg-accent"
+                :class="{ 'bg-accent text-accent-foreground': store.activePath === file.path }"
+              >
+                <FileText class="h-3.5 w-3.5 flex-shrink-0" />
+                <span class="truncate flex-1 text-left">{{ file.name }}</span>
+                <span v-if="file.dirty" class="h-1.5 w-1.5 rounded-full bg-yellow-500 flex-shrink-0" />
+              </button>
+            </li>
+          </ul>
+          <div v-if="filteredFiles.length === 0" class="p-4 text-center text-xs text-muted-foreground">
+            No schema files found.
+          </div>
+        </ScrollArea>
+      </Card>
+
+      <Card class="lg:col-span-2 flex flex-col">
+        <div class="p-3 border-b flex items-center justify-between">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-sm font-medium truncate">{{ activeFile?.name || 'Select a file' }}</span>
+            <span v-if="activeFile?.dirty" class="text-xs text-yellow-500">●</span>
+            <span class="text-xs text-muted-foreground">{{ activeFile?.kind }}</span>
+          </div>
+          <div class="flex items-center gap-1">
+            <Button @click="copyContent" variant="ghost" size="icon" class="h-7 w-7">
+              <Copy class="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+        <div class="flex-1 min-h-[400px]">
+          <Editor
+            v-if="activeFile"
+            :content="editorContent"
+            :language="activeFile.kind === 'xml' ? 'xml' : 'yaml'"
+            @update:content="onEditorChange"
+          />
+          <div v-else class="flex items-center justify-center h-full text-sm text-muted-foreground">
+            Select a schema file on the left.
+          </div>
+        </div>
+      </Card>
+
+      <Card class="lg:col-span-1 flex flex-col">
+        <div class="p-3 border-b flex items-center justify-between">
+          <h3 class="text-sm font-medium">Validation</h3>
+          <span v-if="store.validation" class="text-xs" :class="store.validation.ok ? 'text-green-500' : 'text-red-500'">
+            {{ store.validation.ok ? 'Passed' : 'Failed' }}
+          </span>
+        </div>
+        <ScrollArea class="flex-1 max-h-[calc(100vh-280px)]">
+          <div v-if="store.validation" class="p-3 space-y-2">
+            <div v-for="check in store.validation.checks" :key="check.level" class="flex items-start gap-2">
+              <component :is="validationIcon(check)" class="h-4 w-4 mt-0.5 flex-shrink-0" :class="validationColor(check)" />
+              <div class="min-w-0 flex-1">
+                <div class="text-xs font-medium">
+                  {{ check.level }} · {{ check.name }}
+                  <span class="text-muted-foreground font-normal">[{{ check.origin }}]</span>
+                </div>
+                <div v-for="(err, i) in check.errors" :key="i" class="text-xs text-muted-foreground mt-0.5">
+                  <span v-if="err.severity === 'error'" class="text-red-500">✗</span>
+                  <span v-else class="text-yellow-500">⚠</span>
+                  Line {{ err.line }}:{{ err.col }} — {{ err.message }}
+                </div>
+              </div>
+            </div>
+            <div v-if="store.validation.degraded" class="text-xs text-yellow-600 bg-yellow-50 dark:bg-yellow-950/30 rounded p-2">
+              Server validation unavailable — L1/L2 only. Save allowed with warning.
+            </div>
+          </div>
+          <div v-else class="p-4 text-center text-xs text-muted-foreground">
+            Press Validate or Save to check.
+          </div>
+        </ScrollArea>
+
+        <div v-if="showArchive" class="border-t">
+          <div class="p-3 border-b">
+            <h3 class="text-sm font-medium">Archive History</h3>
+          </div>
+          <ScrollArea class="max-h-[200px]">
+            <ul class="space-y-0.5 p-2">
+              <li v-for="entry in store.archive" :key="entry.bakPath" class="flex items-center gap-2">
+                <button
+                  @click="doRestore(entry.bakPath)"
+                  class="flex-1 text-left rounded px-2 py-1.5 text-xs hover:bg-accent"
+                >
+                  <div class="font-medium">{{ entry.timestamp }}</div>
+                  <div class="text-muted-foreground">{{ entry.diffSummary }} · {{ entry.author }}</div>
+                </button>
+              </li>
+              <li v-if="store.archive.length === 0" class="p-2 text-xs text-muted-foreground">
+                No archives yet.
+              </li>
+            </ul>
+          </ScrollArea>
+        </div>
+      </Card>
+    </div>
+
+    <div v-if="confirmDiscard" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+      <Card class="w-[400px] p-4 space-y-4">
+        <h3 class="text-sm font-medium">Unsaved changes</h3>
+        <p class="text-xs text-muted-foreground">
+          You have unsaved changes. Discard them and switch?
+        </p>
+        <div class="flex justify-end gap-2">
+          <Button @click="cancelDiscard" variant="outline" size="sm">Cancel</Button>
+          <Button @click="confirmDiscardAndSwitch" variant="destructive" size="sm">Discard</Button>
+        </div>
+      </Card>
+    </div>
+  </div>
+</template>

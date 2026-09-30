@@ -1,0 +1,159 @@
+<script setup lang="ts">
+import { ref, computed } from 'vue'
+import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, LayoutDashboard, Database, FileText, Terminal, Server, Settings, RefreshCw, Plus } from '@lucide/vue'
+import { useRoute } from 'vue-router'
+import { useConnectionsStore, type Connection } from '@/stores/connections'
+import { toast } from 'vue-sonner'
+import SidebarFooter from '@/components/sidebar-footer.vue'
+
+const route = useRoute()
+const collapsed = ref(false)
+const connectionsOpen = ref(true)
+const connStore = useConnectionsStore()
+
+const connections = computed(() => connStore.connections)
+const testingId = computed(() => connStore.testingId)
+
+const setActive = (id: string) => {
+  connStore.setActive(id)
+}
+
+const testConnection = async (conn: Connection) => {
+  connStore.testingId = conn.id
+  try {
+    const response = await fetch(`http://${conn.host}:8123/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: 'SELECT 1',
+    })
+    if (response.ok) {
+      toast.success('Connection OK', { description: conn.name })
+    } else {
+      toast.error('Connection failed', { description: await response.text() })
+    }
+  } catch (err: any) {
+    toast.error('Connection failed', { description: err.message })
+  } finally {
+    connStore.testingId = null
+  }
+}
+
+const refreshConnections = () => {
+  connStore.reload()
+  toast.info('Connections refreshed')
+}
+
+const addConnection = () => {
+  window.location.hash = '#/connections'
+}
+
+const navItems = [
+  { label: 'Dashboard', icon: LayoutDashboard, path: '/' },
+  { label: 'Schema', icon: FileText, path: '/schema' },
+  { label: 'Query', icon: Terminal, path: '/query' },
+  { label: 'XMLA', icon: Server, path: '/xmla' },
+  { label: 'Settings', icon: Settings, path: '/settings' },
+]
+
+const isActive = (path: string) => route.path.startsWith(path) && path !== '/'
+</script>
+
+<template>
+  <aside class="flex-shrink-0 border-r bg-sidebar transition-all duration-300" :class="{ 'w-64': !collapsed, 'w-16': collapsed }">
+    <div class="flex h-full flex-col">
+      <div class="flex h-14 items-center justify-between border-b px-4" v-if="!collapsed">
+        <h1 class="text-lg font-semibold">OlapAssist</h1>
+        <button @click="collapsed = true" class="p-1 rounded hover:bg-accent" aria-label="Collapse sidebar">
+          <ChevronLeft class="h-4 w-4" />
+        </button>
+      </div>
+      <div v-else class="flex h-14 items-center justify-center border-b">
+        <button @click="collapsed = false" class="p-1 rounded hover:bg-accent" aria-label="Expand sidebar">
+          <ChevronRight class="h-4 w-4" />
+        </button>
+      </div>
+
+      <nav class="flex-1 overflow-y-auto p-2 space-y-1">
+        <router-link
+          v-for="item in navItems"
+          :key="item.path"
+          :to="item.path"
+          class="flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground"
+          :class="{ 'bg-accent text-accent-foreground': isActive(item.path), 'text-sidebar-foreground': !isActive(item.path), 'justify-center px-2': collapsed }"
+          :title="collapsed ? item.label : ''"
+        >
+          <component :is="item.icon" class="h-4 w-4 flex-shrink-0" />
+          <span v-if="!collapsed">{{ item.label }}</span>
+        </router-link>
+
+        <div class="pt-2">
+          <div
+            class="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground"
+            :class="{ 'bg-accent text-accent-foreground': route.path.startsWith('/connections'), 'text-sidebar-foreground': !route.path.startsWith('/connections'), 'justify-center px-2': collapsed }"
+          >
+            <router-link v-if="collapsed" to="/connections" class="flex items-center justify-center" title="Connections" @click.stop>
+              <Database class="h-4 w-4 flex-shrink-0" />
+            </router-link>
+            <template v-else>
+              <Database class="h-4 w-4 flex-shrink-0" />
+              <router-link to="/connections" class="flex-1 text-left" @click.stop>
+                Connections
+              </router-link>
+              <button @click.stop="connectionsOpen = !connectionsOpen" class="p-0.5 rounded hover:bg-accent" :title="connectionsOpen ? 'Collapse' : 'Expand'">
+                <ChevronDown v-if="connectionsOpen" class="h-3 w-3" />
+                <ChevronUp v-else class="h-3 w-3" />
+              </button>
+            </template>
+          </div>
+
+          <div v-if="connectionsOpen && !collapsed" class="mt-1">
+            <div class="flex items-center justify-between px-3 py-1">
+              <span class="text-xs font-medium text-muted-foreground">Connections</span>
+              <div class="flex gap-0.5">
+                <button @click="refreshConnections" class="rounded p-1 hover:bg-accent" title="Refresh">
+                  <RefreshCw class="h-3 w-3" />
+                </button>
+                <button @click="addConnection" class="rounded p-1 hover:bg-accent" title="Add connection">
+                  <Plus class="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+
+            <div v-for="conn in connections" :key="conn.id" class="group flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent">
+                <button
+                  @click="setActive(conn.id)"
+                  class="flex flex-1 items-center gap-2 text-left"
+                >
+                  <div class="h-1.5 w-1.5 rounded-full" :class="conn.active ? 'bg-green-500' : 'bg-gray-400'" />
+                  <Database class="h-3.5 w-3.5 text-muted-foreground" />
+                  <span class="truncate text-sm" :class="conn.active ? 'font-medium' : ''">{{ conn.name }}</span>
+                </button>
+                <button
+                  @click="testConnection(conn)"
+                  class="rounded p-1 opacity-0 group-hover:opacity-100 hover:bg-accent"
+                  :title="'Test connection'"
+                >
+                  <RefreshCw v-if="testingId === conn.id" class="h-3 w-3 animate-spin" />
+                  <span v-else class="text-xs">T</span>
+                </button>
+            </div>
+          </div>
+
+          <div v-if="connectionsOpen && collapsed" class="mt-1 space-y-0.5">
+            <button
+              v-for="conn in connections"
+              :key="conn.id"
+              @click="setActive(conn.id)"
+              class="flex w-full items-center justify-center rounded px-2 py-1.5 transition-colors hover:bg-accent"
+              :title="conn.name"
+            >
+              <div class="h-1.5 w-1.5 rounded-full" :class="conn.active ? 'bg-green-500' : 'bg-gray-400'" />
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <SidebarFooter />
+    </div>
+  </aside>
+</template>

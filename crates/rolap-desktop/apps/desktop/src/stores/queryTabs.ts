@@ -1,0 +1,282 @@
+import { defineStore } from 'pinia'
+import { ref, computed, watch } from 'vue'
+
+export interface QueryResult {
+  columns: string[]
+  rows: any[][]
+  rowCount: number
+  executionTimeMs: number
+}
+
+export interface QueryTab {
+  id: string
+  title: string
+  mdx: string
+  lastExecutedMdx: string
+  result: QueryResult | null
+  error: string | null
+  running: boolean
+  /** Set when the user detaches from the in-flight request via Cancel. */
+  cancelled: boolean
+  executedAt: number | null
+}
+
+export interface HistoryEntry {
+  mdx: string
+  executedAt: number
+  rowCount: number
+  executionTimeMs: number
+  success: boolean
+}
+
+export interface SavedQuery {
+  id: string
+  name: string
+  mdx: string
+  database: string
+  pinned: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+const STORAGE_KEY = 'olapassist_query_workspace'
+
+function generateId(): string {
+  return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function loadWorkspace(): { tabs: QueryTab[]; activeTabId: string | null; history: HistoryEntry[]; savedQueries: SavedQuery[] } {
+  const empty = { tabs: [], activeTabId: null, history: [], savedQueries: [] } as {
+    tabs: QueryTab[]; activeTabId: string | null; history: HistoryEntry[]; savedQueries: SavedQuery[]
+  }
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY)
+    if (!saved) return empty
+    const parsed = JSON.parse(saved)
+    // Sanitize transient execution state: no request survives a restart.
+    // A tab persisted with running:true (app killed mid-query) must come
+    // back idle — otherwise the spinner runs forever with nothing behind it.
+    const tabs: QueryTab[] = Array.isArray(parsed.tabs) ? parsed.tabs.map((t: any) => ({
+      id: String(t.id || ''),
+      title: String(t.title || 'Query'),
+      mdx: typeof t.mdx === 'string' ? t.mdx : '',
+      lastExecutedMdx: typeof t.lastExecutedMdx === 'string' ? t.lastExecutedMdx : '',
+      result: t.result && typeof t.result === 'object' ? t.result : null,
+      error: typeof t.error === 'string' ? t.error : null,
+      running: false,
+      cancelled: false,
+      executedAt: typeof t.executedAt === 'number' ? t.executedAt : null,
+    })).filter((t: QueryTab) => t.id) : []
+    const activeTabId = tabs.some(t => t.id === parsed.activeTabId) ? parsed.activeTabId : (tabs[0]?.id || null)
+    return {
+      tabs,
+      activeTabId,
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+      savedQueries: Array.isArray(parsed.savedQueries) ? parsed.savedQueries : [],
+    }
+  } catch {}
+  return empty
+}
+
+export const useQueryTabsStore = defineStore('queryTabs', () => {
+  const initial = loadWorkspace()
+
+  const tabs = ref<QueryTab[]>(initial.tabs)
+  const activeTabId = ref<string | null>(initial.activeTabId)
+  const history = ref<HistoryEntry[]>(initial.history)
+  const savedQueries = ref<SavedQuery[]>(initial.savedQueries)
+
+  const sortedSavedQueries = computed(() => {
+    return [...savedQueries.value].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+      return b.updatedAt - a.updatedAt
+    })
+  })
+
+  const activeTab = computed(() => tabs.value.find(t => t.id === activeTabId.value) || null)
+
+  const isDirty = (tab: QueryTab) => tab.mdx !== tab.lastExecutedMdx
+
+  const createTab = (mdx = '', title?: string): QueryTab => {
+    const tab: QueryTab = {
+      id: generateId(),
+      title: title || `Query ${tabs.value.length + 1}`,
+      mdx,
+      lastExecutedMdx: '',
+      result: null,
+      error: null,
+      running: false,
+      cancelled: false,
+      executedAt: null,
+    }
+    tabs.value.push(tab)
+    activeTabId.value = tab.id
+    return tab
+  }
+
+  const closeTab = (id: string) => {
+    const idx = tabs.value.findIndex(t => t.id === id)
+    if (idx === -1) return
+    tabs.value.splice(idx, 1)
+    if (activeTabId.value === id) {
+      activeTabId.value = tabs.value[Math.min(idx, tabs.value.length - 1)]?.id || null
+    }
+  }
+
+  const activateTab = (id: string) => {
+    activeTabId.value = id
+  }
+
+  const updateTabMdx = (id: string, mdx: string) => {
+    const tab = tabs.value.find(t => t.id === id)
+    if (tab) tab.mdx = mdx
+  }
+
+  const renameTab = (id: string, title: string) => {
+    const tab = tabs.value.find(t => t.id === id)
+    if (tab) tab.title = title
+  }
+
+  const setTabRunning = (id: string, running: boolean) => {
+    const tab = tabs.value.find(t => t.id === id)
+    if (tab) {
+      tab.running = running
+      if (running) tab.cancelled = false
+    }
+  }
+
+  /**
+   * Detach from the in-flight request: the UI goes idle immediately.
+   * The late response is discarded when it arrives (see Query.vue).
+   * Note: this does not kill the server-side query — true cancellation
+   * needs a cancel_query Tauri command (future work).
+   */
+  const cancelExecution = (id: string) => {
+    const tab = tabs.value.find(t => t.id === id)
+    if (tab && tab.running) {
+      tab.cancelled = true
+      tab.running = false
+    }
+  }
+
+  const setTabResult = (id: string, result: QueryResult | null, error: string | null) => {
+    const tab = tabs.value.find(t => t.id === id)
+    if (tab) {
+      tab.result = result
+      tab.error = error
+      tab.executedAt = Date.now()
+      if (result) tab.lastExecutedMdx = tab.mdx
+    }
+  }
+
+  const addHistory = (entry: HistoryEntry) => {
+    history.value.unshift(entry)
+    if (history.value.length > 100) history.value.pop()
+  }
+
+  const clearHistory = () => {
+    history.value = []
+  }
+
+  const saveTabAs = (tabId: string, name: string, database = ''): SavedQuery | null => {
+    const tab = tabs.value.find(t => t.id === tabId)
+    const trimmed = name.trim()
+    if (!tab || !trimmed) return null
+    const now = Date.now()
+    const saved: SavedQuery = {
+      id: `sq-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmed,
+      mdx: tab.mdx,
+      database,
+      pinned: false,
+      createdAt: now,
+      updatedAt: now,
+    }
+    savedQueries.value.unshift(saved)
+    tab.title = trimmed
+    return saved
+  }
+
+  const openSavedAsNewTab = (savedId: string): QueryTab | null => {
+    const saved = savedQueries.value.find(s => s.id === savedId)
+    if (!saved) return null
+    return createTab(saved.mdx, saved.name)
+  }
+
+  const renameSaved = (savedId: string, name: string) => {
+    const saved = savedQueries.value.find(s => s.id === savedId)
+    const trimmed = name.trim()
+    if (saved && trimmed) {
+      saved.name = trimmed
+      saved.updatedAt = Date.now()
+    }
+  }
+
+  const deleteSaved = (savedId: string) => {
+    savedQueries.value = savedQueries.value.filter(s => s.id !== savedId)
+  }
+
+  const togglePinSaved = (savedId: string) => {
+    const saved = savedQueries.value.find(s => s.id === savedId)
+    if (saved) {
+      saved.pinned = !saved.pinned
+      saved.updatedAt = Date.now()
+    }
+  }
+
+  /**
+   * Persisted workspace snapshot. Result grids are intentionally excluded:
+   * they can be megabytes (freezes the UI on every keystroke when
+   * stringified) and are re-fetchable by re-running. Only query text,
+   * titles, history and saved queries persist.
+   */
+  const snapshot = () => ({
+    tabs: tabs.value.map(t => ({
+      id: t.id,
+      title: t.title,
+      mdx: t.mdx,
+      lastExecutedMdx: t.lastExecutedMdx,
+      executedAt: t.executedAt,
+    })),
+    activeTabId: activeTabId.value,
+    history: history.value,
+    savedQueries: savedQueries.value,
+  })
+
+  let saveTimer: ReturnType<typeof setTimeout> | null = null
+  const scheduleSave = () => {
+    if (saveTimer) clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => {
+      saveTimer = null
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot()))
+      } catch {}
+    }, 500)
+  }
+
+  watch([tabs, activeTabId, history, savedQueries], scheduleSave, { deep: true })
+
+  return {
+    tabs,
+    activeTabId,
+    activeTab,
+    history,
+    savedQueries,
+    sortedSavedQueries,
+    isDirty,
+    createTab,
+    closeTab,
+    activateTab,
+    updateTabMdx,
+    renameTab,
+    setTabRunning,
+    setTabResult,
+    addHistory,
+    clearHistory,
+    saveTabAs,
+    openSavedAsNewTab,
+    renameSaved,
+    deleteSaved,
+    togglePinSaved,
+  }
+})

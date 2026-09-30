@@ -1,0 +1,103 @@
+{
+  "nav": {
+    "dashboard": "Dashboard",
+    "connections": "Connections",
+    "schema": "Schema",
+    "query": "Query",
+    "xmla": "XMLA",
+    "settings": "Settings"
+  },
+  "dashboard": {
+    "title": "Dashboard",
+    "connection": "Connection",
+    "version": "Version",
+    "backend": "Backend",
+    "databases": "Databases",
+    "queries": "Queries this session",
+    "activeDb": "Active DB",
+    "recentQueries": "Recent Queries",
+    "noQueries": "No queries executed yet. Open the Query Console to run one.",
+    "online": "Online",
+    "offline": "Offline"
+  },
+  "connections": {
+    "title": "Connections",
+    "add": "Add Connection",
+    "edit": "Edit Connection",
+    "name": "Name",
+    "type": "Type",
+    "host": "Host",
+    "port": "Port",
+    "user": "User",
+    "password": "Password",
+    "database": "Database",
+    "schema": "Schema file",
+    "test": "Test",
+    "use": "Use",
+    "delete": "Delete",
+    "save": "Save",
+    "cancel": "Cancel",
+    "noConnections": "No connections configured.",
+    "active": "Active",
+    "required": "Name, host, and database are required"
+  },
+  "schema": {
+    "title": "Schema Workspace",
+    "files": "Files",
+    "outline": "Outline",
+    "save": "Save",
+    "loadOnServer": "Load on Server",
+    "copy": "Copy",
+    "noFiles": "No schema files.",
+    "noFileSelected": "Select a schema file on the left.",
+    "unsaved": "unsaved",
+    "saved": "Saved."
+  },
+  "query": {
+    "title": "Query Console",
+    "run": "Run",
+    "running": "Running…",
+    "example": "Example",
+    "history": "History",
+    "clear": "Clear",
+    "noActiveDb": "No active database",
+    "copyCsv": "Copy CSV",
+    "noData": "Query returned no rows.",
+    "noResult": "Execute a query to see results."
+  },
+  "xmla": {
+    "title": "XMLA Explorer",
+    "discover": "Discover",
+    "xml": "XML",
+    "prettyXml": "Pretty XML",
+    "rawXml": "Raw XML",
+    "copy": "Copy",
+    "empty": "Choose a Discover request type and press Discover.",
+    "restrictions": "Restrictions",
+    "properties": "Properties"
+  },
+  "settings": {
+    "title": "Settings",
+    "server": "OlapAssistServer",
+    "serverDesc": "The XMLA endpoint this app talks to.",
+    "saveTest": "Save & Test",
+    "saved": "Saved.",
+    "connected": "Connected",
+    "disconnected": "Disconnected",
+    "activeDb": "Active Database",
+    "reloadSchema": "Reload Schema on Server",
+    "session": "Session",
+    "queriesExecuted": "queries executed this session.",
+    "clearHistory": "Clear Query History",
+    "status": "Status",
+    "version": "Version",
+    "backend": "Backend"
+  },
+  "common": {
+    "loading": "Loading…",
+    "error": "Error",
+    "success": "Success",
+    "confirm": "Confirm",
+    "close": "Close"
+  }
+}

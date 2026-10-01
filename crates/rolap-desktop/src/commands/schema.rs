@@ -877,6 +877,168 @@ pub fn restore_schema_archive(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Entity extraction (feeds the model tree, star canvas and inspector)
+// ---------------------------------------------------------------------------
+
+fn y_str<'a>(m: &'a serde_yaml::Mapping, k: &str) -> Option<&'a str> {
+    m.get(serde_yaml::Value::String(k.to_string()))
+        .and_then(|v| v.as_str())
+}
+
+fn y_seq<'a>(m: &'a serde_yaml::Mapping, k: &str) -> Option<&'a Vec<serde_yaml::Value>> {
+    m.get(serde_yaml::Value::String(k.to_string()))
+        .and_then(|v| v.as_sequence())
+}
+
+/// Extract cube entities from a YAML semantic model.
+///
+/// This is the local half of the P2 "entity parse" layer described in
+/// XMLA_PLAN.md §1.1: pure `serde_yaml`, no semantic-model or connector
+/// dependency, so the star canvas and model tree work with the server
+/// stopped. L3/L4 correctness is still the server's call.
+pub fn extract_cube_graph(content: &str, source_path: &str) -> Result<serde_json::Value, String> {
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(content).map_err(|e| format!("YAML parse error: {e}"))?;
+    let root = value.as_mapping().ok_or("root must be a mapping")?;
+    let cube = root
+        .get(serde_yaml::Value::String("cube".to_string()))
+        .and_then(|c| c.as_mapping())
+        .ok_or("root must contain a `cube:` mapping")?;
+
+    let measures: Vec<serde_json::Value> = y_seq(cube, "measures")
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|m| m.as_mapping())
+                .map(|m| {
+                    let calculated = m
+                        .get(serde_yaml::Value::String("calculated".to_string()))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    serde_json::json!({
+                        "name": y_str(m, "name").unwrap_or(""),
+                        "column": y_str(m, "column"),
+                        "aggregation": if calculated {
+                            "calculated"
+                        } else {
+                            y_str(m, "aggregation").unwrap_or("")
+                        },
+                        "expression": if calculated { y_str(m, "expression") } else { None },
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let dimensions: Vec<serde_json::Value> = y_seq(cube, "dimensions")
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|d| d.as_mapping())
+                .map(|m| {
+                    let join = m
+                        .get(serde_yaml::Value::String("join".to_string()))
+                        .and_then(|j| j.as_mapping());
+                    let hierarchies: Vec<serde_json::Value> = y_seq(m, "hierarchies")
+                        .map(|hs| {
+                            hs.iter()
+                                .filter_map(|h| h.as_mapping())
+                                .map(|h| {
+                                    serde_json::json!({
+                                        "name": y_str(h, "name").unwrap_or(""),
+                                        "levels": y_seq(h, "levels")
+                                            .map(|ls| ls.iter().filter_map(|l| l.as_mapping())
+                                                .map(|l| serde_json::json!({
+                                                    "name": y_str(l, "name").unwrap_or(""),
+                                                    "column": y_str(l, "column").unwrap_or(""),
+                                                }))
+                                                .collect::<Vec<_>>())
+                                            .unwrap_or_default(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "name": y_str(m, "name").unwrap_or(""),
+                        "table": y_str(m, "table"),
+                        "ref": y_str(m, "ref"),
+                        "join": join.map(|j| serde_json::json!({
+                            "fact_column": y_str(j, "fact_column").unwrap_or(""),
+                            "dim_column": y_str(j, "dim_column").unwrap_or(""),
+                            "relationship": y_str(j, "relationship").unwrap_or(""),
+                        })),
+                        "hierarchies": hierarchies,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let roles: Vec<serde_json::Value> = y_seq(cube, "roles")
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|r| r.as_mapping())
+                .map(|r| {
+                    let rs = r
+                        .get(serde_yaml::Value::String("row_security".to_string()))
+                        .and_then(|x| x.as_mapping());
+                    serde_json::json!({
+                        "name": y_str(r, "name").unwrap_or(""),
+                        "description": y_str(r, "description"),
+                        "row_security": rs.map(|s| serde_json::json!({
+                            "dimension": y_str(s, "dimension").unwrap_or(""),
+                            "predicate": y_str(s, "predicate").unwrap_or(""),
+                        })),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(serde_json::json!({
+        "cubes": [{
+            "name": y_str(cube, "name").unwrap_or(""),
+            "description": y_str(cube, "description"),
+            "datasource": y_str(cube, "datasource").unwrap_or(""),
+            "fact_table": y_str(cube, "fact_table").unwrap_or(""),
+            "grain": y_str(cube, "grain").unwrap_or(""),
+            "source_file": source_path,
+            "measures": measures,
+            "dimensions": dimensions,
+            "roles": roles,
+        }],
+        "notes": [],
+    }))
+}
+
+/// Read a schema file and return its cube graph (local YAML parse).
+///
+/// XML input is not yet projected to a graph: Mondrian element scanning
+/// belongs with the P2 element-parity work, so XML files return an empty
+/// cube list with an explanatory note rather than a half-correct graph.
+#[tauri::command]
+pub fn get_cube_graph(path: String) -> Result<serde_json::Value, String> {
+    let root = workspace_root();
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("workspace root not accessible: {e}"))?;
+    let abs = resolve_schema_path(&root, &path)?;
+    let kind =
+        SchemaKind::detect(&abs).ok_or_else(|| format!("unsupported schema extension: {path}"))?;
+    let content = std::fs::read_to_string(&abs).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let rel = display_path(&root_canon, &abs);
+    if kind == SchemaKind::Xml {
+        return Ok(serde_json::json!({
+            "cubes": [],
+            "notes": [{
+                "severity": "info",
+                "message": "XML schemas are not yet projected to a cube graph; open the YAML model or use the Schema Editor.",
+            }],
+        }));
+    }
+    extract_cube_graph(&content, &rel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,5 +1162,141 @@ mod tests {
         let canon = root.canonicalize().unwrap();
         let files = collect_schema_files(&canon);
         assert_eq!(files.len(), 3);
+    }
+
+    /// Golden test for the star-canvas data source: the shipped example
+    /// model must yield exactly the shape the Vue Flow adapter expects
+    /// (1 fact + 2 dimensions, 3 measures, 2 hierarchies, 7 levels).
+    const SALES_CUBE: &str = r#"cube:
+  name: Sales
+  description: "Order-line-level sales facts."
+  datasource: clickhouse_prod
+  fact_table: sales.fact_order_lines
+  grain: "one row per order line"
+  measures:
+    - name: Sales Amount
+      column: net_amount
+      aggregation: sum
+    - name: Order Count
+      column: order_id
+      aggregation: count_distinct
+    - name: Average Order Value
+      calculated: true
+      expression: "[Measures].[Sales Amount] / [Measures].[Order Count]"
+  dimensions:
+    - name: Product
+      table: sales.dim_product
+      join:
+        fact_column: product_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Category
+              column: category
+            - name: Subcategory
+              column: subcategory
+            - name: Product Name
+              column: name
+    - name: Time
+      table: sales.dim_date
+      join:
+        fact_column: order_date_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: year
+            - name: Quarter
+              column: quarter
+            - name: Month
+              column: month
+            - name: Date
+              column: date
+  roles:
+    - name: RegionalManager
+      description: "Can only see their own region's sales."
+      row_security:
+        dimension: Product
+        predicate: "true"
+"#;
+
+    #[test]
+    fn cube_graph_golden_shape() {
+        let g = extract_cube_graph(SALES_CUBE, "schemas/examples/sales_cube.yaml").unwrap();
+        let cubes = g["cubes"].as_array().unwrap();
+        assert_eq!(cubes.len(), 1, "one cube per file");
+        let c = &cubes[0];
+        assert_eq!(c["name"], "Sales");
+        assert_eq!(c["fact_table"], "sales.fact_order_lines");
+        assert_eq!(c["grain"], "one row per order line");
+
+        let measures = c["measures"].as_array().unwrap();
+        assert_eq!(measures.len(), 3);
+        assert_eq!(measures[0]["aggregation"], "sum");
+        assert_eq!(measures[1]["aggregation"], "count_distinct");
+        // Calculated measure: no column, expression surfaced, marked calculated.
+        assert_eq!(measures[2]["aggregation"], "calculated");
+        assert!(measures[2]["column"].is_null());
+        assert_eq!(
+            measures[2]["expression"],
+            "[Measures].[Sales Amount] / [Measures].[Order Count]"
+        );
+
+        let dims = c["dimensions"].as_array().unwrap();
+        assert_eq!(dims.len(), 2);
+        assert_eq!(dims[0]["table"], "sales.dim_product");
+        assert_eq!(dims[0]["join"]["fact_column"], "product_id");
+        assert_eq!(dims[0]["join"]["dim_column"], "id");
+        assert_eq!(dims[0]["join"]["relationship"], "many_to_one");
+        assert_eq!(dims[0]["hierarchies"].as_array().unwrap().len(), 1);
+
+        let total_levels: usize = dims
+            .iter()
+            .map(|d| {
+                d["hierarchies"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|h| h["levels"].as_array().unwrap().len())
+                    .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(total_levels, 7, "3 product levels + 4 calendar levels");
+
+        let roles = c["roles"].as_array().unwrap();
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0]["name"], "RegionalManager");
+        assert_eq!(roles[0]["row_security"]["dimension"], "Product");
+    }
+
+    #[test]
+    fn cube_graph_rejects_malformed_yaml() {
+        assert!(extract_cube_graph("cube: [unclosed", "x.yaml").is_err());
+        assert!(extract_cube_graph("not_a_cube: true", "x.yaml").is_err());
+    }
+
+    #[test]
+    fn cube_graph_handles_ref_dimension_without_table() {
+        let src = r#"cube:
+  name: C
+  fact_table: db.f
+  grain: g
+  measures: []
+  dimensions:
+    - ref: shared/dimensions/geo.yaml
+      join:
+        fact_column: region_id
+        dim_column: id
+        relationship: many_to_one
+"#;
+        let g = extract_cube_graph(src, "x.yaml").unwrap();
+        let d = &g["cubes"][0]["dimensions"][0];
+        assert_eq!(d["ref"], "shared/dimensions/geo.yaml");
+        assert!(d["table"].is_null(), "conformed dims carry no local table");
+        assert_eq!(d["join"]["fact_column"], "region_id");
     }
 }

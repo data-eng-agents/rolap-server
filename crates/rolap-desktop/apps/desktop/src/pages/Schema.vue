@@ -17,6 +17,8 @@ const store = useSchemaStore()
 const toast = useToast()
 
 const search = ref('')
+const searchInput = ref<InstanceType<typeof Input> | null>(null)
+const editorRef = ref<InstanceType<typeof Editor> | null>(null)
 const editorContent = ref('')
 const showArchive = ref(false)
 const confirmDiscard = ref(false)
@@ -152,10 +154,17 @@ const copyContent = async () => {
   toast.success('Copied')
 }
 
+const goToError = (line: number, col: number) => {
+  editorRef.value?.revealLine(line, col)
+}
+
 const onKeydown = (e: KeyboardEvent) => {
   if ((e.ctrlKey || e.metaKey) && e.key === 's') {
     e.preventDefault()
     doSave()
+  } else if ((e.ctrlKey || e.metaKey) && e.key === 'p') {
+    e.preventDefault()
+    searchInput.value?.$el?.querySelector('input')?.focus()
   } else if (e.key === 'F5') {
     e.preventDefault()
     doValidate()
@@ -207,7 +216,7 @@ onUnmounted(() => {
         <div class="p-3 border-b">
           <div class="relative">
             <Search class="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input v-model="search" type="text" class="pl-8 h-8 text-xs" placeholder="Search files" />
+            <Input ref="searchInput" v-model="search" type="text" class="pl-8 h-8 text-xs" placeholder="Search files" />
           </div>
         </div>
         <ScrollArea class="h-[calc(100vh-280px)]">
@@ -246,6 +255,7 @@ onUnmounted(() => {
         <div class="flex-1 min-h-[400px]">
           <Editor
             v-if="activeFile"
+            ref="editorRef"
             :content="editorContent"
             :language="activeFile.kind === 'xml' ? 'xml' : 'yaml'"
             @update:content="onEditorChange"
@@ -273,9 +283,11 @@ onUnmounted(() => {
                   <span class="text-muted-foreground font-normal">[{{ check.origin }}]</span>
                 </div>
                 <div v-for="(err, i) in check.errors" :key="i" class="text-xs text-muted-foreground mt-0.5">
-                  <span v-if="err.severity === 'error'" class="text-red-500">✗</span>
-                  <span v-else class="text-yellow-500">⚠</span>
-                  Line {{ err.line }}:{{ err.col }} — {{ err.message }}
+                  <button class="text-left hover:underline" @click="goToError(err.line, err.col)">
+                    <span v-if="err.severity === 'error'" class="text-red-500">✗</span>
+                    <span v-else class="text-yellow-500">⚠</span>
+                    Line {{ err.line }}:{{ err.col }} — {{ err.message }}
+                  </button>
                 </div>
               </div>
             </div>

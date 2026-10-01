@@ -147,13 +147,52 @@ apps/desktop/src/stores/schema.ts             (P1: files+validation+archive)
 
 ---
 
-## 6. Acceptance criteria (v3)
+## 6. Acceptance criteria
 
-- [ ] L1/L2 run locally <50ms with server stopped; L3+ report "server unreachable", save allowed with recorded L4-skip (F7)
-- [ ] `validate_schema` split: desktop has no `rolap-semantic`/`rolap-mdx` dep; server owns L3/L3b/L4 (F1)
-- [ ] XML and YAML editable as co-equal peers; round-trip preserves unknown subtrees (F2 + loss ledger)
-- [ ] Identical-content save → `{noop:true}`, zero new archive files (idempotency)
-- [ ] Archives land under pinned base regardless of process CWD (F11)
-- [ ] `QueryEditor.vue` imports `@/monaco`; no `getWorkerUrl` anywhere (F4)
-- [ ] No i18n keys added; no `elkjs` in Schema P2 (F5, F3)
-- [ ] `Schema.vue` no longer calls `save_schema_file` to read (G8)
+### P1 — delivered (2026-10-01)
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| 3-tab shell (Discover / Schema / Cube Graph) | ✅ | `pages/Xmla.vue`; tab state + active-file selector in the header |
+| Discover preserved with no regression | ✅ | `components/xmla/DiscoverPanel.vue`; request-type select, restrictions, properties, pretty/raw toggle, copy, download all retained |
+| Star canvas renders the cube model | ✅ | `components/xmla/CubeGraphPanel.vue` + `CubeNode.vue` on Vue Flow; fact centred, dimensions ringed, join edges labelled `many_to_one` + `fact_col → dim_col` |
+| Canvas controls + minimap + background | ✅ | `<Controls/>`, `<MiniMap/>`, `<Background/>` |
+| Filter, show/hide measures, auto-layout, inspector | ✅ | presentation-only filter (star shape stays stable), measure toggle, trig re-layout, click-to-inspect |
+| L1/L2 run offline; L3+ degrade | ✅ | `get_cube_graph` is a local `serde_yaml` extractor; the canvas works with the server stopped |
+| Split enforced — desktop has no semantic deps | ✅ | `cargo tree` for rolap-desktop pulls no `rolap-semantic`/`rolap-mdx`/`rolap-connector` |
+| No `elkjs` for the star layout (F3) | ✅ | `star-layout` is pure trigonometry inside `cube-graph-adapter.ts` |
+| No i18n keys (F5) | ✅ | hardcoded labels, matching every other page |
+| Archive base pinned (F11) | ✅ | reused from Schema Studio; not re-implemented |
+
+**Verification:** `cargo test -p rolap-desktop --lib` **31 passed** ✅ ·
+`clippy --all-targets` 0 warnings ✅ · `vue-tsc` clean for touched files ✅ ·
+`node --test src/lib/xmla/cube-graph-adapter.test.ts` **10 passed** ✅ · `vite build` ✅.
+
+**Two deliberate deviations from v3, both recorded in SCHEMA_PLAN.md §7:**
+
+1. **The Schema tab does not duplicate the editor.** It routes to Schema Studio
+   instead. Schema Studio already owns editing/validation/archive/deploy;
+   building a second editor here would be the duplication the v2 audit
+   rejected. The graph tab consumes the *same* Pinia store, so the canvas and
+   the editor never disagree about which file is loaded.
+2. **`get_cube_graph` is a local command, not the planned server IPC method.**
+   It needs only parsing — no semantic model, no MDX parser, no datasource —
+   so it respects the F1 boundary while working offline.
+
+### Not done (carried forward)
+
+| # | Item |
+|---|---|
+| X1 | `schema.validate` on rolap-server (blocks real L3/L3b/L4 — shared with Schema Studio R1) |
+| X2 | XML⇄YAML conversion assistant + loss ledger (`XMLA_SPEC.md §6`) — the co-equal-format UX is not built |
+| X3 | XML schemas produce no cube graph (`get_cube_graph` returns empty + note for `.xml`; shared with Schema Studio R2) |
+| X4 | SVG/PNG export of the canvas |
+| X5 | Multi-cube layered layout — ELK is still not installed; the star layout rings facts when >1 cube but is not a true layered graph |
+| X6 | E2E/Playwright coverage |
+
+### P2–P4 — unchanged from v3
+
+**P2:** multi-cube layered graph (`elkjs` bundled import), min zoom/virtuality
+for large models, graph inspector editing.
+**P3:** archive diff viewer, retention enforcement surfaced in the UI.
+**P4:** graph→YAML round-trip, undo/redo, role visualization.

@@ -21,6 +21,21 @@ const currentTheme = () => {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'vs-dark' : 'vs'
 }
 
+/// Scroll to and select a 1-indexed line — used by click-to-error in the
+/// validation panel (SCHEMA_SPEC.md §2.4).
+const revealLine = (line: number, col = 1) => {
+  if (!editor.value) return
+  const model = editor.value.getModel()
+  if (!model) return
+  const clamped = Math.max(1, Math.min(line, model.getLineCount()))
+  const column = Math.max(1, Math.min(col, model.getLineMaxColumn(clamped)))
+  editor.value.revealLineInCenter(clamped)
+  editor.value.setPosition({ lineNumber: clamped, column })
+  editor.value.focus()
+}
+
+defineExpose({ revealLine })
+
 onMounted(async () => {
   await nextTick()
   if (editorRef.value && !editor.value) {

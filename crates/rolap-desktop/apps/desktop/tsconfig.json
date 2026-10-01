@@ -19,7 +19,7 @@
     "paths": {
       "@/*": ["src/*"]
     },
-    "types": ["vite/client", "vue", "vue-router", "pinia", "@tauri-apps/api"],
+    "types": ["vite/client", "vue", "vue-router", "pinia", "@tauri-apps/api", "node"],
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true
   },

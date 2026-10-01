@@ -223,6 +223,63 @@ pub async fn validate_schema_remote(
     }
 }
 
+/// Outcome of the pre-write save gate (SCHEMA_SPEC.md §5A steps 1-3).
+#[derive(Debug, PartialEq)]
+pub enum SaveDecision {
+    /// Content is byte-identical to disk: archive nothing, write nothing.
+    Noop,
+    /// Validation failed; nothing is archived or written.
+    Block(String),
+    /// Disk changed since the client loaded it.
+    Conflict,
+    /// Safe to archive and write.
+    Proceed {
+        validation_passed: Option<bool>,
+        physical_check: &'static str,
+    },
+}
+
+/// Pure save gate: L1/L2 -> L3/L3b/L4 -> idempotency -> concurrency.
+///
+/// Extracted from the Tauri command so every branch is unit-testable
+/// without constructing `AppState` (AGENTS.md: test before behaviour).
+pub fn decide_save(
+    local: &serde_json::Value,
+    remote: &serde_json::Value,
+    disk_text: &str,
+    new_content: &str,
+    expected_disk: Option<&str>,
+) -> SaveDecision {
+    if !local["ok"].as_bool().unwrap_or(false) {
+        return SaveDecision::Block(format!(
+            "local validation failed: {}",
+            summarize_errors(local)
+        ));
+    }
+    let mut physical_check = "skipped-unreachable";
+    if !remote["degraded"].as_bool().unwrap_or(false) {
+        if !remote["ok"].as_bool().unwrap_or(false) {
+            return SaveDecision::Block(format!(
+                "server validation failed: {}",
+                summarize_errors(remote)
+            ));
+        }
+        physical_check = "passed";
+    }
+    if disk_text == new_content {
+        return SaveDecision::Noop;
+    }
+    if let Some(expected) = expected_disk {
+        if expected != disk_text {
+            return SaveDecision::Conflict;
+        }
+    }
+    SaveDecision::Proceed {
+        validation_passed: Some(true),
+        physical_check,
+    }
+}
+
 /// Validated, archived, atomic save (SCHEMA_SPEC.md §5A).
 ///
 /// Flow: L1/L2 local (hard block) → `schema.validate` remote (L3/L3b block;
@@ -242,45 +299,34 @@ pub async fn save_schema_file_archived(
         .map_err(|e| format!("workspace root not accessible: {e}"))?;
     let abs = schema::resolve_schema_path(&root, &path)?;
 
-    // 1. L1/L2 local gate.
+    // 1-3. Local L1/L2, remote L3/L3b/L4, idempotency, concurrency.
     let local = schema::validate_local_report(&path, &content, "");
-    if !local["ok"].as_bool().unwrap_or(false) {
-        return Err(format!(
-            "local validation failed: {}",
-            summarize_errors(&local)
-        ));
-    }
-
-    // 2. Remote L3/L3b/L4 (degraded when unavailable).
-    let mut validation_passed: Option<bool> = Some(true);
-    let mut physical_check = "skipped-unreachable";
     let remote = validate_schema_remote_inner(&state.socket_path, &path, &content).await;
-    if !remote["degraded"].as_bool().unwrap_or(false) {
-        let ok = remote["ok"].as_bool().unwrap_or(false);
-        validation_passed = Some(ok);
-        if !ok {
-            return Err(format!(
-                "server validation failed: {}",
-                summarize_errors(&remote)
-            ));
-        }
-        physical_check = "passed";
-    }
-
-    // 3. Idempotency + optimistic concurrency.
     let disk_bytes = std::fs::read(&abs).unwrap_or_default();
     let disk_text = String::from_utf8_lossy(&disk_bytes).to_string();
-    if disk_text == content {
-        return Ok(serde_json::json!({ "success": true, "noop": true }));
-    }
-    if let Some(expected) = expected_disk {
-        if expected != disk_text {
+
+    let (validation_passed, physical_check) = match decide_save(
+        &local,
+        &remote,
+        &disk_text,
+        &content,
+        expected_disk.as_deref(),
+    ) {
+        SaveDecision::Noop => {
+            return Ok(serde_json::json!({ "success": true, "noop": true }));
+        }
+        SaveDecision::Block(msg) => return Err(msg),
+        SaveDecision::Conflict => {
             return Err(
                 "409 conflict: file changed on disk since load (reload, diff, or overwrite)"
                     .to_string(),
             );
         }
-    }
+        SaveDecision::Proceed {
+            validation_passed,
+            physical_check,
+        } => (validation_passed, physical_check),
+    };
 
     // 4. Archive + atomic write (skip archive for brand-new files).
     let outcome = if abs.exists() {
@@ -415,4 +461,114 @@ pub async fn xmla_discover(
         config.server_url().to_string()
     };
     crate::xmla::discover(&base, &request_type).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_local() -> serde_json::Value {
+        serde_json::json!({ "ok": true, "degraded": false, "checks": [] })
+    }
+    fn bad_local(msg: &str) -> serde_json::Value {
+        serde_json::json!({
+            "ok": false, "degraded": false,
+            "checks": [{ "level": "L1", "origin": "local", "name": "L", "passed": false,
+                "errors": [{ "line": 1, "col": 1, "message": msg, "severity": "error" }] }],
+        })
+    }
+    fn ok_remote() -> serde_json::Value {
+        serde_json::json!({ "ok": true, "degraded": false, "checks": [] })
+    }
+    fn bad_remote(msg: &str) -> serde_json::Value {
+        serde_json::json!({
+            "ok": false, "degraded": false,
+            "checks": [{ "level": "L4", "origin": "server", "name": "L", "passed": false,
+                "errors": [{ "line": 3, "col": 1, "message": msg, "severity": "error" }] }],
+        })
+    }
+    fn degraded_remote() -> serde_json::Value {
+        serde_json::json!({ "ok": true, "degraded": true, "reason": "unknown method", "checks": [] })
+    }
+
+    #[test]
+    fn save_blocks_on_invalid_local_and_never_archives() {
+        let d = decide_save(
+            &bad_local("YAML parse error"),
+            &ok_remote(),
+            "old",
+            "new",
+            Some("old"),
+        );
+        match d {
+            SaveDecision::Block(msg) => assert!(msg.contains("YAML parse error"), "{msg}"),
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_blocks_on_invalid_remote() {
+        let d = decide_save(
+            &ok_local(),
+            &bad_remote("table not found"),
+            "old",
+            "new",
+            Some("old"),
+        );
+        match d {
+            SaveDecision::Block(msg) => assert!(msg.contains("table not found"), "{msg}"),
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_is_noop_when_content_unchanged() {
+        // Identical content must not archive even when the token is stale:
+        // there is nothing to write, so there is nothing to protect.
+        let d = decide_save(&ok_local(), &ok_remote(), "same", "same", Some("older"));
+        assert_eq!(d, SaveDecision::Noop);
+    }
+
+    #[test]
+    fn save_conflicts_when_disk_changed_since_load() {
+        let d = decide_save(
+            &ok_local(),
+            &ok_remote(),
+            "newer-on-disk",
+            "mine",
+            Some("what-i-loaded"),
+        );
+        assert_eq!(d, SaveDecision::Conflict);
+    }
+
+    #[test]
+    fn save_proceeds_when_token_matches() {
+        let d = decide_save(&ok_local(), &ok_remote(), "old", "new", Some("old"));
+        assert_eq!(
+            d,
+            SaveDecision::Proceed {
+                validation_passed: Some(true),
+                physical_check: "passed",
+            }
+        );
+    }
+
+    #[test]
+    fn save_proceeds_and_records_skipped_physical_check_when_degraded() {
+        // F7: the server being down must not block a save.
+        let d = decide_save(&ok_local(), &degraded_remote(), "old", "new", Some("old"));
+        assert_eq!(
+            d,
+            SaveDecision::Proceed {
+                validation_passed: Some(true),
+                physical_check: "skipped-unreachable",
+            }
+        );
+    }
+
+    #[test]
+    fn save_without_expected_token_skips_conflict_check() {
+        let d = decide_save(&ok_local(), &ok_remote(), "old", "new", None);
+        assert!(matches!(d, SaveDecision::Proceed { .. }));
+    }
 }

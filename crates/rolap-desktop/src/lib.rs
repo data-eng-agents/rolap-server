@@ -56,6 +56,7 @@ pub fn run() {
             commands::schema::list_schema_files,
             commands::schema::read_schema_file,
             commands::schema::validate_local,
+            commands::schema::get_cube_graph,
             commands::schema::list_schema_archive,
             commands::schema::restore_schema_archive,
             commands::validate_schema_remote,

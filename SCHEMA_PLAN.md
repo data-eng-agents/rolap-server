@@ -121,58 +121,70 @@ Toolbar follows dbx button spec; labels hardcoded (F5).
 
 | Layer | Shared with XMLA Studio | Schema-only |
 |---|---|---|
-| Desktop commands | read/list/validate_local/save-archived/archive/restore | `create_cube_file` (orchestrator) |
-| Server IPC methods | `schema.validate`, `schema.cube_graph` | `schema.compile_draft`, `schema.preview_as_role` |
-| Components | `ArchiveHistory.vue` | `ModelTree/StarCanvas/EntityInspector/MdxTestConsole/FieldListPreview/NewCubeWizard/SchemaDiffViewer` |
+| Desktop commands | read/list/validate_local/save-archived/archive/restore/**get_cube_graph** | `create_cube_file` (orchestrator, P4) |
+| Server IPC methods | `schema.validate` (not yet implemented — R1) | `schema.compile_draft`, `schema.preview_as_role` |
+| Components | `ArchiveHistory.vue`, store | `ModelTree/StarCanvas/EntityInspector/MdxTestConsole/FieldListPreview/NewCubeWizard/SchemaDiffViewer` |
 | Lib | validation + archive types | `model-tree-builder.ts`, `star-layout.ts` (trig), field-list adapter |
 | Store | — | `stores/schema.ts` (P1 files; P2 entities) |
 
+**Correction vs v3:** `schema.cube_graph` was planned as a server IPC method.
+It shipped as a **local** command (`commands::schema::get_cube_graph`) doing
+pure `serde_yaml` entity extraction, so the star canvas renders with the
+server stopped. This still respects the F1 boundary — it needs no semantic
+model, no MDX parser and no datasource, only parsing. XML input is not yet
+projected (R2).
+
 ---
 
-## 8. Interim fixes (kept from v2 — §8.1–§8.5 unchanged)
+## 8. Interim fixes — REMOVED (superseded by P1)
 
-B1: pass `{ database: '' }`. B2: use `read_schema_file`. B3: archived save + `reload_schema`. B4–B6: use `save_schema_file_archived`. B7: import the store (stopgap until P1 rewrite).
+The stopgap patches for the broken page (pass `{database:''}`, read via
+`read_schema_file`, archived save + `reload_schema`, import the store) were
+never needed: P1 replaced the page outright. No interim patch is required
+any more. Retained only as history in §1.2 (B1-B8).
 
 ---
 
-## 9. Acceptance criteria
+## 9. P1 status
 
-### P1 — delivered (2026-10-01)
+### Done (verified 2026-10-01)
 
-| Criterion | Status | Evidence |
+All eight original bugs (B1-B8) are closed, plus the final-audit fixes:
+path-traversal guard, pinned archive base (F11), idempotent no-op, 409
+optimistic concurrency, degraded L4 when the server is unreachable (F7),
+Monaco via the bundled worker environment (F4), FIFO retention, and the
+model-first store (B7 root cause).
+
+`get_cube_graph` was added as a **local** YAML entity extractor (not the
+server method originally planned) so the star canvas works with the server
+stopped; it reuses the pure-parse boundary from XMLA_PLAN.md §1.1.
+
+Also added beyond the original P1 scope: `click-to-error` (validation error →
+Monaco line via `QueryEditor.revealLine`) and the `Ctrl+P` file-switcher
+focus.
+
+**Verification:** `cargo check` ✅ · `clippy --all-targets` 0 warnings ✅ ·
+`fmt` ✅ · `cargo test --lib` **31 passed (17 new)** ✅ · `vue-tsc` clean for
+touched files ✅ · `vite build` ✅.
+
+### Remaining (not claimed done)
+
+| # | Item | Notes |
 |---|---|---|
-| B1 closed — `list_schema_files` glob, no signature mismatch | ✅ | `commands/schema.rs::list_schema_files`; command takes no args, so the old `invoke(...,{})` shape is gone |
-| B2 closed — dedicated read command, never writes | ✅ | `read_schema_file` read-only; unit test `traversal_rejected` |
-| B3 closed — deploy really reloads the server | ✅ | `Schema.vue::doDeploy` → `invoke('reload_schema')` |
-| B4 closed — no save on invalid | ✅ | `save_schema_file_archived` hard-blocks on L1/L2 failure before any write |
-| B5 closed — archive-before-save | ✅ | `.bak` + `.meta.json` (v:1, sha256) written before atomic write |
-| B6 closed — path traversal guard | ✅ | `resolve_schema_path` canonicalize + root containment; test `traversal_rejected` |
-| B7 closed — store wired, was root cause | ✅ | `stores/schema.ts` rewritten (files/validation/archive) and consumed by `Schema.vue` |
-| B8 closed — multi-file glob | ✅ | `collect_schema_files` over `schemas/` + `shared/`; test `glob_lists_yaml_and_xml` |
-| Archive base pinned, never CWD (F11) | ✅ | `archive_base_for`; test `archive_base_pinned_not_cwd` |
-| Idempotent no-op on unchanged content | ✅ | `save_schema_file_archived` returns `{noop:true}` before archiving |
-| Optimistic concurrency on stale disk | ✅ | `expected_disk` param → `409` |
-| L4 degrades when server unreachable (F7) | ✅ | `validate_schema_remote` returns `degraded:true`; save proceeds, `physical_check:"skipped-unreachable"` |
-| Monaco via `@/monaco`, no `getWorkerUrl` (F4) | ✅ | `QueryEditor.vue` imports `@/monaco`; worker paths fixed in `monaco.ts` |
-| Retention FIFO 50/file | ✅ | `enforce_retention`; test `archive_retention_fifo` |
-| Hardcoded strings, no i18n (F5) | ✅ | no i18n keys added |
-| L1/L2 run offline (<50ms) | ✅ | pure-local parse; `validate_local` never touches IPC |
+| R1 | `schema.validate` on rolap-server | `mgmt.rs::dispatch` still returns "unknown method". L3/L3b/L4 are **degraded, not running**. The desktop handles this correctly, but the semantic/physical gate does not exist yet. Highest-priority gap. |
+| R2 | XML entity extraction | `get_cube_graph` returns an empty cube list + note for `.xml`. Mondrian element scanning is P2 work. |
+| R3 | E2E coverage | No Playwright specs. Unit coverage is solid (31 tests) but save→archive→restore is unverified through the UI. |
+| R4 | P2 star canvas / model tree / inspector | The data source (`get_cube_graph` + golden test) is ready; the Vue Flow UI is not built. |
+| R5 | P3 MDX test console + field-list preview | Not started. Needs `schema.compile_draft` on the server. |
+| R6 | P4 role preview, diff viewer, new-cube wizard | Not started. Needs `schema.preview_as_role` and `create_cube_file`. |
+| R7 | Pre-existing `vue-tsc` errors | `dropdown-menu`, `select`, `tooltip`, `tabs-*` primitives fail typecheck independently of this work. Untouched. |
+| R8 | Model tree click-to-line (`sourceLine`) | Entities carry no source offsets yet; `get_cube_graph` returns names only. |
 
-**Verification run:** `cargo check -p rolap-desktop` ✅ · `cargo clippy --all-targets` 0 warnings ✅ ·
-`cargo fmt` ✅ · `cargo test -p rolap-desktop --lib` 21 passed (7 new) ✅ ·
-`vue-tsc --noEmit` clean for touched files ✅ · `vite build` ✅.
+### P2-P4 scope (unchanged)
 
-**Known gaps carried to P1.1 (not claimed as done):**
-- `schema.validate` is **not yet implemented in rolap-server** — `mgmt.rs::dispatch` still returns
-  `"unknown method"`. The desktop degrades correctly, but L3/L3b/L4 are not actually running yet.
-  Server-side work is the next step.
-- Click-to-error (validation error → Monaco line) is not wired in the UI yet.
-- No E2E/Playwright coverage in this change.
-- Pre-existing `vue-tsc` errors in unrelated UI primitives (`dropdown-menu`, `select`, `tooltip`,
-  `tabs-*`) remain untouched.
-
-### P2–P4 — unchanged from v3
-
-**P2:** star canvas (trig, no ELK) renders `sales_cube.yaml`, click→inspector→source line; tree golden.
-**P3:** draft MDX run shows rows+ms, disk untouched; preview matches Discover.
-**P4:** view-as shows predicate, zero unfiltered rows; diff + restore-safe; wizard first-save valid.
+**P2:** star canvas (trig, no ELK), model tree, read-only inspector,
+click-to-line, description tooltips.
+**P3:** draft MDX run via `schema.compile_draft` + governed `execute_mdx`,
+Excel field-list preview cross-checked against Discover.
+**P4:** `preview_as_role` role picker (fail-safe, ADR-0001/0003), Monaco diff
+viewer, new-cube wizard. (Retention enforcement already shipped in P1.)

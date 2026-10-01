@@ -12,10 +12,9 @@
 
 use axum::{routing::get, Router};
 use rolap_audit::{QueryLogSink, TursoSink};
+use rolap_server::{control, pipeline};
 use rolap_xmla::routes;
 use std::sync::Arc;
-
-mod pipeline;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -41,9 +40,24 @@ async fn main() -> anyhow::Result<()> {
     // preferable to serving 500s on every request.
     let state = crate::pipeline::app_state()?;
 
+    // Warn loudly if the control plane will be disabled: it fails closed.
+    if rolap_server::auth::configured().is_none() {
+        tracing::warn!(
+            "control plane disabled: set ROLAP_USERNAME and ROLAP_PASSWORD to enable \
+             /schema/validate, /schema/reload, /schema/list and /server/info"
+        );
+    }
+
+    let catalog = control::catalog_for(&state);
+    let control_state = control::ControlState {
+        app: state.clone(),
+        catalog,
+    };
+
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .merge(routes::router(state));
+        .merge(routes::router(state.clone()))
+        .merge(control::router(control_state));
 
     let port: u16 = std::env::var("ROLAP_SERVER_PORT")
         .ok()

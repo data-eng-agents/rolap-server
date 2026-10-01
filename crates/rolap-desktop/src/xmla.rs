@@ -31,11 +31,58 @@ pub struct QueryResultJson {
 }
 
 /// Shared HTTP client (proxy disabled: see module docs).
-fn client() -> Result<reqwest::Client, String> {
+///
+/// Also used by the control-plane calls in `commands`, so the desktop keeps
+/// exactly one HTTP client (DESKTOP_SPEC.md §5.3).
+pub(crate) fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
         .build()
         .map_err(|e| format!("http client: {e}"))
+}
+
+/// Base64 for the Basic Auth header. Standard alphabet, no dependencies.
+fn base64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Build the `Authorization: Basic …` value for the control plane.
+///
+/// Returns `None` when no credentials are configured: the server then fails
+/// closed with 503, which the UI surfaces, rather than sending an empty header.
+pub(crate) fn basic_auth_header(
+    creds: Option<&crate::config::ServerCredentials>,
+) -> Option<String> {
+    let c = creds?;
+    if c.username.is_empty() || c.password.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Basic {}",
+        base64_encode(format!("{}:{}", c.username, c.password).as_bytes())
+    ))
 }
 
 /// SOAP Execute envelope for an MDX statement.

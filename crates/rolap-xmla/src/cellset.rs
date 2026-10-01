@@ -301,11 +301,7 @@ fn read_f64(a: &dyn Array, row: usize) -> Option<f64> {
 fn build_axes(plan: &RelPlan, rows: &[Row]) -> Result<Vec<Axis>, CellsetError> {
     let mut axes = Vec::with_capacity(plan.axis_columns.len());
     for (i, cols) in plan.axis_columns.iter().enumerate() {
-        let hierarchy = plan
-            .axis_hierarchies
-            .get(i)
-            .cloned()
-            .unwrap_or_default();
+        let hierarchy = plan.axis_hierarchies.get(i).cloned().unwrap_or_default();
         // Measures axes carry no group columns (measures contribute output
         // columns, not grouping — see lower.rs `expand_set` Explicit). They
         // still need one tuple per measure or the axis renders empty
@@ -313,9 +309,7 @@ fn build_axes(plan: &RelPlan, rows: &[Row]) -> Result<Vec<Axis>, CellsetError> {
         if cols.is_empty() {
             // lower.rs reports the measures hierarchy bracketed
             // ("[Measures]"); member names need it bare.
-            let bare = hierarchy
-                .trim_start_matches('[')
-                .trim_end_matches(']');
+            let bare = hierarchy.trim_start_matches('[').trim_end_matches(']');
             let tuples = plan
                 .measure_columns
                 .iter()
@@ -469,17 +463,17 @@ mod tests {
         use arrow::array::Decimal128Array;
         let schema = Arc::new(Schema::new(vec![
             Field::new("db.t.the_year", DataType::Utf8, true),
-            Field::new(
-                "db.f.unit_sales",
-                DataType::Decimal128(38, 2),
-                true,
-            ),
+            Field::new("db.f.unit_sales", DataType::Decimal128(38, 2), true),
         ]));
         let batch = RecordBatch::try_new(
             schema,
             vec![
                 Arc::new(StringArray::from(vec!["1997"])),
-                Arc::new(Decimal128Array::from(vec![1600]).with_precision_and_scale(38, 2).unwrap()),
+                Arc::new(
+                    Decimal128Array::from(vec![1600])
+                        .with_precision_and_scale(38, 2)
+                        .unwrap(),
+                ),
             ],
         )
         .unwrap();
@@ -511,15 +505,16 @@ mod tests {
         )
         .unwrap();
         let p = plan(
-            vec![
-                vec!["db.t.the_year".into()],
-                vec!["db.t.quarter".into()],
-            ],
+            vec![vec!["db.t.the_year".into()], vec!["db.t.quarter".into()]],
             vec!["db.f.unit_sales".into()],
         );
         let cs = materialize(&p, &[batch]).unwrap();
         assert_eq!(cs.axes.len(), 2);
-        assert_eq!(cs.axes[0].tuples.len(), 1, "Axis0 should deduplicate to 1 tuple");
+        assert_eq!(
+            cs.axes[0].tuples.len(),
+            1,
+            "Axis0 should deduplicate to 1 tuple"
+        );
         assert_eq!(cs.axes[1].tuples.len(), 2, "Axis1 should have 2 tuples");
         // Sorted: Q1 before Q2.
         assert_eq!(cs.axes[1].tuples[0][0].caption, "Q1");
@@ -581,8 +576,7 @@ mod tests {
         assert_eq!(cs.axes[0].tuples[0][0].caption, "Q1");
         assert_eq!(cs.axes[0].tuples[1][0].caption, "Q2");
         assert_eq!(
-            cs.axes[0].tuples[0][0].unique_name,
-            "[t].[Q1]",
+            cs.axes[0].tuples[0][0].unique_name, "[t].[Q1]",
             "unique name derives from hierarchy + caption"
         );
     }

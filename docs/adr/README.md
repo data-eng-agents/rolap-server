@@ -20,6 +20,7 @@ is, and you can see when and why that changed.
 | [0008](0008-vue3-component-stack.md) | Vue 3 component stack for OlapAssist Studio | Accepted |
 | [0009](0009-mddataset-parsing-in-rust-backend.md) | MDDataSet-to-grid parsing lives in the Rust backend | Accepted |
 | [0010](0010-clickhouse-endpoint-127001.md) | Use `127.0.0.1`, never `localhost`, for ClickHouse native endpoints | Accepted |
+| [0011](0011-control-plane-over-http.md) | Schema control plane over authenticated HTTP; retires ADR-0006's management IPC | Accepted |
 
 ## When to write one
 

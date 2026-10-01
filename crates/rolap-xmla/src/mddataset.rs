@@ -53,7 +53,7 @@ fn encode_olap_info(cs: &Cellset) -> String {
     for axis in cs.axes.iter() {
         out.push_str(&format!("<AxisInfo name=\"{}\">\n", axis.name));
         let hierarchy = axis.hierarchy.trim_start_matches('[').trim_end_matches(']');
-    out.push_str(&format!("<HierarchyInfo name=\"{}\">\n", hierarchy));
+        out.push_str(&format!("<HierarchyInfo name=\"{}\">\n", hierarchy));
         out.push_str("<UName name=\"[Measures].[MEMBER_UNIQUE_NAME]\" type=\"xsd:string\"/>\n");
         out.push_str("<Caption name=\"[Measures].[MEMBER_CAPTION]\" type=\"xsd:string\"/>\n");
         out.push_str("<LName name=\"[Measures].[LEVEL_UNIQUE_NAME]\" type=\"xsd:string\"/>\n");

@@ -47,8 +47,5 @@ pub fn clickhouse_connector() -> anyhow::Result<ClickHouseConnector> {
 pub fn app_state() -> anyhow::Result<AppState> {
     let model = load_model()?;
     let connector = clickhouse_connector()?;
-    Ok(AppState::new(
-        Arc::new(model),
-        Arc::new(connector),
-    ))
+    Ok(AppState::new(Arc::new(model), Arc::new(connector)))
 }

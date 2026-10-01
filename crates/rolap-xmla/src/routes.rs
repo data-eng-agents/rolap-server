@@ -181,15 +181,7 @@ async fn execute_handler(state: AppState, body: String) -> Response<Body> {
     // Snapshot the model and drop the lock BEFORE the await below: run_mdx
     // awaits the connector, and a guard held across it is !Send.
     let model = state.model_snapshot();
-    match execute::run_mdx(
-        &model,
-        state.connector.as_ref(),
-        &statement,
-        None,
-        &session,
-    )
-    .await
-    {
+    match execute::run_mdx(&model, state.connector.as_ref(), &statement, None, &session).await {
         Ok(result) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/xml")

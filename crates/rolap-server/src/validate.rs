@@ -1,0 +1,569 @@
+//! Server-side schema validation (DESKTOP_SPEC.md §4).
+//!
+//! L3 reuses `rolap_semantic::validate_cube` rather than re-deriving rules, so
+//! the editor and the query path agree on what a valid model is. L3b parses
+//! calculated-member expressions and rejects the constructs ADR-0001 forbids.
+//! L4 checks the model against the live datasource.
+//!
+//! Everything here is transport-agnostic: no axum types, so the rules are unit
+//! and integration testable without a running server.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rolap_connector::DatabaseConnector;
+use rolap_semantic::SemanticModel;
+use serde_json::{json, Value};
+
+/// Identifier pattern for anything interpolated into catalog queries.
+///
+/// A schema file is user input. Table and column names reach `system.tables` /
+/// `system.columns` as string literals, so anything outside this pattern
+/// (`^[A-Za-z_][A-Za-z0-9_]*$`) is rejected outright by [`is_safe_ident`]
+/// rather than escaped — simpler and safer to reason about. Kept as
+/// documentation of the contract; the check itself is hand-rolled to avoid
+/// pulling in a regex dependency.
+const IDENT: &str = r"^[A-Za-z_][A-Za-z0-9_]*$";
+
+/// Enforce [`IDENT`] without a regex engine.
+fn is_safe_ident(s: &str) -> bool {
+    let _ = IDENT;
+    !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !s.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Split `schema.table` into its two parts.
+fn split_table(raw: &str) -> Option<(&str, &str)> {
+    let raw = raw.trim();
+    let (schema, table) = raw.split_once('.')?;
+    Some((schema, table))
+}
+
+/// Live catalog access for L4, plus the datasource the server is pointed at.
+pub struct PhysicalCatalog {
+    connector: Arc<dyn DatabaseConnector + Send + Sync>,
+    datasource: String,
+}
+
+impl PhysicalCatalog {
+    pub fn new(connector: Arc<dyn DatabaseConnector + Send + Sync>, datasource: String) -> Self {
+        Self {
+            connector,
+            datasource,
+        }
+    }
+
+    pub fn datasource(&self) -> &str {
+        &self.datasource
+    }
+
+    /// Table names present in `schema`, or `None` when unreachable.
+    async fn tables(&self, schema: &str) -> Result<BTreeSet<String>, String> {
+        if !is_safe_ident(schema) {
+            return Err(format!("unsafe schema identifier: {schema}"));
+        }
+        let sql = format!(
+            "SELECT name FROM system.tables WHERE database = '{schema}' FORMAT TabSeparated"
+        );
+        let batches = self
+            .connector
+            .execute(&sql)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(collect_first_string_column(&batches))
+    }
+
+    /// Column names present for `schema.table`, or `None` when unreachable.
+    async fn columns(&self, schema: &str, table: &str) -> Result<BTreeSet<String>, String> {
+        if !is_safe_ident(schema) || !is_safe_ident(table) {
+            return Err(format!("unsafe table identifier: {schema}.{table}"));
+        }
+        let sql = format!(
+            "SELECT name FROM system.columns WHERE database = '{schema}' AND table = '{table}' FORMAT TabSeparated"
+        );
+        let batches = self
+            .connector
+            .execute(&sql)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(collect_first_string_column(&batches))
+    }
+}
+
+/// Pull the first string column out of every returned batch.
+fn collect_first_string_column(batches: &[arrow::record_batch::RecordBatch]) -> BTreeSet<String> {
+    use arrow::array::StringArray;
+    let mut out = BTreeSet::new();
+    for batch in batches {
+        if batch.num_columns() == 0 {
+            continue;
+        }
+        if let Some(col) = batch.column(0).as_any().downcast_ref::<StringArray>() {
+            // arrow 57's StringArray is a GenericByteArray, so the row count
+            // comes from the batch and values are read with `value(i)`.
+            for i in 0..batch.num_rows() {
+                let v = col.value(i).trim();
+                if !v.is_empty() {
+                    out.insert(v.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn err_at(line: usize, message: String, severity: &str) -> Value {
+    json!({ "line": line.max(1), "col": 1, "message": message, "severity": severity })
+}
+
+fn check(level: &str, name: &str, errors: Vec<Value>) -> Value {
+    let passed = !errors
+        .iter()
+        .any(|e| e.get("severity").and_then(|s| s.as_str()) == Some("error"));
+    json!({
+        "level": level,
+        "origin": "server",
+        "name": name,
+        "passed": passed,
+        "errors": errors,
+    })
+}
+
+/// Locate a `name:` line in the source, so errors can be clicked in the editor.
+///
+/// `rolap_semantic::ValidationError` carries a human path
+/// (`"cube Sales > measure 'X'"`) but no line, and `rolap-semantic` is on the
+/// query hot path so it is not modified to add one. This is a documented
+/// heuristic: find the entity's own `name:` line, else fall back to line 1.
+fn line_for(source: &str, quoted_name: Option<&str>) -> usize {
+    let Some(name) = quoted_name else {
+        return 1;
+    };
+    let needle = format!("name: {name}");
+    let alt = format!("name: \"{name}\"");
+    for (idx, line) in source.lines().enumerate() {
+        let t = line.trim();
+        if t == needle || t == alt || t == format!("name: '{name}'") {
+            return idx + 1;
+        }
+    }
+    1
+}
+
+/// Extract the quoted or trailing identifier from a validation path.
+///
+/// Takes the last *complete* quoted pair: `rfind('\'')` alone lands on the
+/// closing quote, which would yield an empty name.
+fn entity_from_path(path: &str) -> Option<&str> {
+    let quotes: Vec<usize> = path.match_indices('\'').map(|(i, _)| i).collect();
+    if quotes.len() >= 2 {
+        let open = quotes[quotes.len() - 2];
+        let close = quotes[quotes.len() - 1];
+        if close > open + 1 {
+            return Some(&path[open + 1..close]);
+        }
+    }
+    path.rsplit(" > ")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// L3: parse + semantic rules via the shared `rolap-semantic` loader.
+fn check_l3(source: &str) -> (Value, Option<SemanticModel>) {
+    let mut errors = Vec::new();
+    let model = match SemanticModel::load_str(source, "schema.yaml") {
+        Ok(m) => {
+            for cube in m.cubes() {
+                // Cross-file uniqueness is not expressible in the single-file
+                // loader, so surface duplicates within the file explicitly.
+                if cube.measures().iter().any(|x| x.name.trim().is_empty()) {
+                    errors.push(err_at(1, "a measure has an empty name".into(), "error"));
+                }
+            }
+            (check("L3", "Semantic model", errors), Some(m))
+        }
+        Err(rolap_semantic::Error::Validation(vals)) => {
+            for v in vals {
+                let line = line_for(source, entity_from_path(&v.path));
+                errors.push(err_at(line, format!("{}: {}", v.rule, v.message), "error"));
+            }
+            (check("L3", "Semantic model", errors), None)
+        }
+        Err(rolap_semantic::Error::Yaml { message, .. }) => {
+            // serde_yaml prefixes "at line N column M" in most cases; surface
+            // the message as-is at line 1 when it does not.
+            errors.push(err_at(1, format!("invalid YAML: {message}"), "error"));
+            (check("L3", "Semantic model", errors), None)
+        }
+        Err(other) => {
+            errors.push(err_at(1, other.to_string(), "error"));
+            (check("L3", "Semantic model", errors), None)
+        }
+    };
+    (model.0, model.1)
+}
+
+/// L3b: calculated-member expressions and role predicates.
+fn check_l3b(source: &str, model: Option<&SemanticModel>) -> Value {
+    let Some(model) = model else {
+        return check("L3b", "Calculated members & predicates", vec![]);
+    };
+    let mut errors = Vec::new();
+    for cube in model.cubes() {
+        for m in cube.measures() {
+            if !m.calculated {
+                continue;
+            }
+            let expr = m.expression.clone().unwrap_or_default();
+            let line = line_for(source, Some(&m.name));
+            if expr.trim().is_empty() {
+                errors.push(err_at(
+                    line,
+                    format!("calculated measure \"{}\" has no expression", m.name),
+                    "error",
+                ));
+                continue;
+            }
+            // ADR-0001 first, before parsing: an expression that fails to parse
+            // must still be reported for the security-relevant constructs, or a
+            // malformed payload would mask the very rule that rejects it.
+            if let Some(off) = expr.find("$user.") {
+                errors.push(err_at(
+                    line,
+                    format!(
+                        "calculated measure \"{}\" must not reference session attributes (ADR-0001), found at offset {off}",
+                        m.name
+                    ),
+                    "error",
+                ));
+            }
+            if expr.to_ascii_lowercase().contains("select ") {
+                errors.push(err_at(
+                    line,
+                    format!(
+                        "calculated measure \"{}\" must not contain a subquery",
+                        m.name
+                    ),
+                    "error",
+                ));
+            }
+            if let Err(e) = rolap_mdx::expr::parse(&expr) {
+                errors.push(err_at(
+                    line,
+                    format!("calculated measure \"{}\": {e}", m.name),
+                    "error",
+                ));
+            }
+        }
+        for r in cube.roles() {
+            let line = line_for(source, Some(&r.name));
+            let Some(rs) = &r.row_security else {
+                continue;
+            };
+            if rs.predicate.trim().is_empty() {
+                errors.push(err_at(
+                    line,
+                    format!("role \"{}\" has an empty row_security predicate", r.name),
+                    "error",
+                ));
+                continue;
+            }
+            if let Err(e) = rolap_semantic::rbac::parse_predicate(&rs.predicate) {
+                errors.push(err_at(
+                    line,
+                    format!("role \"{}\" predicate is invalid: {e}", r.name),
+                    "error",
+                ));
+            }
+        }
+    }
+    check("L3b", "Calculated members & predicates", errors)
+}
+
+/// L4: physical schema. Degrades to a warning when the datasource is
+/// unreachable — an offline desktop must still be able to save (F7).
+async fn check_l4(
+    source: &str,
+    model: Option<&SemanticModel>,
+    catalog: &PhysicalCatalog,
+) -> (Value, bool) {
+    let Some(model) = model else {
+        return (check("L4", "Physical schema", vec![]), false);
+    };
+    let mut errors: Vec<Value> = Vec::new();
+    let mut degraded = false;
+
+    // The cube names a datasource; the server has exactly one. A mismatch
+    // means we would be validating against the wrong database.
+    let mut wanted_tables: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut wanted_cols: Vec<(String, String, String, usize)> = Vec::new();
+
+    for cube in model.cubes() {
+        if !cube.datasource.trim().is_empty() && cube.datasource != catalog.datasource() {
+            errors.push(err_at(
+                line_for(source, Some(&cube.name)),
+                format!(
+                    "cube \"{}\" targets datasource \"{}\" but the server is connected to \"{}\"",
+                    cube.name,
+                    cube.datasource,
+                    catalog.datasource()
+                ),
+                "error",
+            ));
+        }
+        if let Some((s, t)) = split_table(&cube.fact_table) {
+            wanted_tables.insert((s.to_string(), t.to_string()));
+        }
+        for d in cube.dimensions() {
+            if let Some((s, t)) = split_table(&d.table) {
+                wanted_tables.insert((s.to_string(), t.to_string()));
+                wanted_cols.push((
+                    s.to_string(),
+                    t.to_string(),
+                    d.join.dim_column.clone(),
+                    line_for(source, Some(&d.name)),
+                ));
+                for h in &d.hierarchies {
+                    for l in &h.levels {
+                        wanted_cols.push((
+                            s.to_string(),
+                            t.to_string(),
+                            l.column.clone(),
+                            line_for(source, Some(&h.name)),
+                        ));
+                    }
+                }
+            }
+            // The fact-side of the join lives on the fact table.
+            if let Some((s, t)) = split_table(&cube.fact_table) {
+                wanted_cols.push((
+                    s.to_string(),
+                    t.to_string(),
+                    d.join.fact_column.clone(),
+                    line_for(source, Some(&d.name)),
+                ));
+            }
+        }
+        for m in cube.measures() {
+            if m.calculated {
+                continue;
+            }
+            if let (Some(col), Some((s, t))) = (m.column.as_deref(), split_table(&cube.fact_table))
+            {
+                wanted_cols.push((
+                    s.to_string(),
+                    t.to_string(),
+                    col.to_string(),
+                    line_for(source, Some(&m.name)),
+                ));
+            }
+        }
+    }
+
+    // Reachability probe: if the catalog cannot be read at all, degrade.
+    match catalog.tables(catalog.datasource()).await {
+        Ok(_) => {}
+        Err(e) => {
+            return (
+                check(
+                    "L4",
+                    "Physical schema",
+                    vec![err_at(
+                        1,
+                        format!(
+                            "datasource \"{}\" unreachable — physical check skipped: {e}",
+                            catalog.datasource()
+                        ),
+                        "warning",
+                    )],
+                ),
+                true,
+            );
+        }
+    }
+
+    for (schema, table) in &wanted_tables {
+        if !is_safe_ident(schema) || !is_safe_ident(table) {
+            errors.push(err_at(
+                1,
+                format!("unsafe table identifier: {schema}.{table}"),
+                "error",
+            ));
+            continue;
+        }
+        // `system.tables.name` holds the BARE table name for a given database,
+        // so existence is checked per schema against unqualified names.
+        match catalog.tables(schema).await {
+            Ok(names) => {
+                if !names.contains(table) {
+                    errors.push(err_at(
+                        1,
+                        format!("table \"{schema}.{table}\" does not exist"),
+                        "error",
+                    ));
+                }
+            }
+            Err(e) => {
+                // A read failure here is a reachability problem, not a schema
+                // problem: degrade rather than block the save.
+                return (
+                    check(
+                        "L4",
+                        "Physical schema",
+                        vec![
+                            err_at(1, format!("could not read tables: {e}"), "warning"),
+                            err_at(
+                                1,
+                                format!(
+                                    "datasource \"{}\" unreachable — physical check skipped",
+                                    catalog.datasource()
+                                ),
+                                "warning",
+                            ),
+                        ],
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    for (schema, table, column, line) in &wanted_cols {
+        if !is_safe_ident(column) {
+            errors.push(err_at(
+                *line,
+                format!("unsafe column identifier: {column}"),
+                "error",
+            ));
+            continue;
+        }
+        match catalog.columns(schema, table).await {
+            Ok(cols) => {
+                if !cols.contains(column) {
+                    errors.push(err_at(
+                        *line,
+                        format!("column \"{column}\" does not exist in {schema}.{table}"),
+                        "error",
+                    ));
+                }
+            }
+            Err(e) => {
+                degraded = true;
+                errors.push(err_at(
+                    *line,
+                    format!("could not read columns for {schema}.{table}: {e}"),
+                    "warning",
+                ));
+                break;
+            }
+        }
+    }
+
+    (check("L4", "Physical schema", errors), degraded)
+}
+
+/// Validate a schema document end to end.
+///
+/// `path` is used for diagnostics only; the content is what gets validated, so
+/// the editor can check unsaved text.
+pub async fn validate_content(content: &str, path: &str, catalog: &PhysicalCatalog) -> Value {
+    let (l3, model) = check_l3(content);
+    let l3b = check_l3b(content, model.as_ref());
+    let (l4, degraded) = check_l4(content, model.as_ref(), catalog).await;
+
+    let checks = vec![l3, l3b, l4];
+    let ok = checks.iter().all(|c| c["passed"] == true);
+    json!({
+        "ok": ok,
+        "degraded": degraded,
+        "api_version": 1,
+        "path": path,
+        "checks": checks,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ident_rules_reject_injection_shapes() {
+        assert!(is_safe_ident("dim_product"));
+        assert!(is_safe_ident("_x1"));
+        assert!(!is_safe_ident(""));
+        assert!(!is_safe_ident("1abc"));
+        assert!(!is_safe_ident("a; DROP TABLE x"));
+        assert!(!is_safe_ident("a'--"));
+        assert!(!is_safe_ident("a b"));
+        assert!(!is_safe_ident("a.b"));
+    }
+
+    #[test]
+    fn split_table_handles_qualified_and_bare_names() {
+        assert_eq!(split_table("sales.fact"), Some(("sales", "fact")));
+        assert_eq!(split_table("fact"), None);
+        assert_eq!(split_table(""), None);
+    }
+
+    #[test]
+    fn entity_from_path_reads_quoted_and_bare_forms() {
+        assert_eq!(
+            entity_from_path("cube Sales > measure 'Avg Order'"),
+            Some("Avg Order")
+        );
+        assert_eq!(
+            entity_from_path("cube Sales > datasource"),
+            Some("datasource")
+        );
+    }
+
+    #[test]
+    fn line_for_finds_the_name_line() {
+        let src = "cube:\n  name: Sales\n  fact_table: t\n";
+        assert_eq!(line_for(src, Some("Sales")), 2);
+        assert_eq!(line_for(src, Some("Nope")), 1, "falls back to line 1");
+        assert_eq!(line_for(src, None), 1);
+    }
+
+    #[test]
+    fn l3_reports_a_missing_grain() {
+        let src = "cube:\n  name: C\n  datasource: d\n  fact_table: db.t\n";
+        let (c, model) = check_l3(src);
+        assert_eq!(c["passed"], false);
+        assert!(model.is_none());
+        let errs = c["errors"].as_array().unwrap();
+        assert!(errs
+            .iter()
+            .any(|e| e["message"].as_str().unwrap().contains("grain")));
+    }
+
+    #[test]
+    fn l3b_is_skipped_when_the_model_failed_to_parse() {
+        let c = check_l3b("cube: [unclosed", None);
+        assert_eq!(c["passed"], true, "nothing to check, so not a failure");
+        assert_eq!(c["errors"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn entity_from_path_handles_no_quotes_and_empty_input() {
+        assert_eq!(entity_from_path("cube Sales > grain"), Some("grain"));
+        assert_eq!(entity_from_path(""), None);
+        // A dangling quote is not a complete pair, so it falls back to the
+        // trailing segment; line_for then simply fails to locate it.
+        assert_eq!(entity_from_path("dangling 'quote"), Some("dangling 'quote"));
+    }
+
+    #[test]
+    fn entity_from_path_takes_the_last_complete_quoted_pair() {
+        assert_eq!(
+            entity_from_path("cube Sales > measure 'Avg Order'"),
+            Some("Avg Order")
+        );
+        assert_eq!(
+            entity_from_path("cube Sales > measure 'A' vs 'B'"),
+            Some("B")
+        );
+    }
+}

@@ -1,7 +1,14 @@
 # ADR-0006: Tauri desktop app for server management
 
-**Status:** Proposed
+**Status:** Proposed — management-IPC premise superseded by [ADR-0011](0011-control-plane-over-http.md)
 **Date:** 2026-09-27
+
+> **Superseded in part (2026-10-01).** The management IPC socket described
+> below was never implemented as specified: the socket *server* ended up inside
+> the desktop process itself (`crates/rolap-desktop/src/mgmt.rs`) with every
+> method stubbed, and `ipc::call` dialled itself. [ADR-0011](0011-control-plane-over-http.md)
+> replaces it with an authenticated HTTP control plane and deletes the stub.
+> The Tauri decision itself stands.
 
 ## Context
 

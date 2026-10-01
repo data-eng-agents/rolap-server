@@ -5028,7 +5028,6 @@ dependencies = [
 name = "rolap-desktop"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "quick-xml 0.36.2",
  "reqwest 0.12.28",
@@ -5039,7 +5038,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-shell",
- "tokio",
  "tracing",
 ]
 
@@ -5121,6 +5119,7 @@ dependencies = [
  "rolap-semantic",
  "rolap-sql",
  "rolap-xmla",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

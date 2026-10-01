@@ -33,18 +33,35 @@ pub struct DatabaseConfig {
     pub schema: Option<String>,
 }
 
+/// Optional control-plane credentials (HTTP Basic).
+///
+/// Separate from the datasource credentials: these authenticate the desktop to
+/// the server's control plane, not to ClickHouse. When absent the server's
+/// control plane fails closed with 503 (DESKTOP_SPEC.md §3.1).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct ServerCredentials {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
 /// Server endpoint settings (which OlapAssistServer to talk to).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct ServerSettings {
     /// Base URL of the OlapAssistServer XMLA endpoint.
     #[serde(default = "default_server_url")]
     pub url: String,
+    /// Credentials for the authenticated control plane.
+    #[serde(default)]
+    pub credentials: ServerCredentials,
 }
 
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
             url: default_server_url(),
+            credentials: ServerCredentials::default(),
         }
     }
 }

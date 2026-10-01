@@ -64,8 +64,8 @@ fn replace_model_swaps_the_live_model() {
     let b = SemanticModel::load_str(CUBE_B, "b.yaml").unwrap();
 
     let state = state_with(&a);
-    assert_eq!(state.model_snapshot().cube("Sales").is_some(), true);
-    assert_eq!(state.model_snapshot().cube("Inventory").is_some(), false);
+    assert!(state.model_snapshot().cube("Sales").is_some());
+    assert!(state.model_snapshot().cube("Inventory").is_none());
 
     state.replace_model(b);
 
@@ -194,6 +194,9 @@ fn invalid_reload_is_rejected_before_touching_the_live_model() {
 fn schema_path_and_uptime_are_exposed_for_server_info() {
     let a = SemanticModel::load_str(CUBE_A, "a.yaml").unwrap();
     let state = AppState::new(Arc::new(a), Arc::new(NeverUsed));
-    assert_eq!(state.schema_path(), std::path::Path::new("schemas/examples/sales_cube.yaml"));
+    assert_eq!(
+        state.schema_path(),
+        std::path::Path::new("schemas/examples/sales_cube.yaml")
+    );
     assert!(state.uptime().as_secs() < Duration::from_secs(60).as_secs());
 }

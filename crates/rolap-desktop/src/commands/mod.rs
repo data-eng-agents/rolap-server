@@ -1,56 +1,116 @@
-//! Tauri commands for server management (ADR-0006).
+//! Tauri commands for the desktop app.
 //!
-//! Each command forwards to rolap-server over the management IPC socket.
-//! Commands return `Result<T, String>` — Tauri serializes the Err variant
-//! as a JS-rejectable string.
+//! Local operations (schema file I/O, validation, archiving) are pure
+//! filesystem work. Operations needing the server go over HTTP to the
+//! control plane (DESKTOP_SPEC.md §3), authenticated with Basic Auth.
+//! Commands return `Result<T, String>` — Tauri serializes the Err variant as a
+//! JS-rejectable string.
 
 use tauri::State;
 
 use crate::config::DatabaseConfig;
-use crate::ipc;
+use crate::xmla;
 use crate::AppState;
 
-/// Default management socket path (platform-appropriate).
-pub fn default_socket_path() -> String {
-    ipc::default_socket_path()
+/// Call a control-plane endpoint, attaching Basic Auth when configured.
+///
+/// `path` is appended to the configured server URL, e.g. `/schema/validate`.
+async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, String> {
+    let (base, creds) = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| format!("lock failed: {e}"))?;
+        (
+            config.server_url().to_string(),
+            config.server.credentials.clone(),
+        )
+    };
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let mut req = xmla::client()?.get(&url);
+    if let Some(auth) = xmla::basic_auth_header(Some(&creds)) {
+        req = req.header("Authorization", auth);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("request to {url} failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("read response: {e}"))?;
+    if !status.is_success() {
+        return Err(control_error(status.as_u16(), &body));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("malformed server response: {e}"))
 }
 
-/// GET /health equivalent — is the server reachable?
-#[tauri::command]
-pub async fn health(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    ipc::call(&state.socket_path, "health", None).await
+/// POST JSON to a control-plane endpoint with Basic Auth.
+async fn control_post(
+    state: &AppState,
+    path: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let (base, creds) = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| format!("lock failed: {e}"))?;
+        (
+            config.server_url().to_string(),
+            config.server.credentials.clone(),
+        )
+    };
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let mut req = xmla::client()?.post(&url).json(&payload);
+    if let Some(auth) = xmla::basic_auth_header(Some(&creds)) {
+        req = req.header("Authorization", auth);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("request to {url} failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("read response: {e}"))?;
+    if !status.is_success() {
+        return Err(control_error(status.as_u16(), &body));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("malformed server response: {e}"))
+}
+
+/// Turn a control-plane failure into a message the UI can act on.
+fn control_error(status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .unwrap_or_else(|| body.trim().to_string());
+    match status {
+        401 => format!("control plane rejected the credentials ({detail})"),
+        503 => format!("control plane is disabled: {detail}"),
+        other => format!("control plane returned {other}: {detail}"),
+    }
 }
 
 /// List schemas currently loaded on the server.
 #[tauri::command]
 pub async fn list_schemas(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    ipc::call(&state.socket_path, "schema.list", None).await
+    control_get(&state, "/schema/list").await
 }
 
-/// Load (or reload) a schema file on the server.
-#[tauri::command]
-pub async fn load_schema(
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<serde_json::Value, String> {
-    ipc::call(
-        &state.socket_path,
-        "schema.load",
-        Some(serde_json::json!({ "path": path })),
-    )
-    .await
-}
-
-/// Reload the currently loaded schema from disk.
+/// Reload the currently loaded schema from disk on the server.
 #[tauri::command]
 pub async fn reload_schema(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    ipc::call(&state.socket_path, "schema.reload", None).await
+    control_post(&state, "/schema/reload", serde_json::json!({})).await
 }
 
 /// Server info: version, uptime, backend, capabilities.
 #[tauri::command]
 pub async fn get_server_info(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    ipc::call(&state.socket_path, "server.info", None).await
+    control_get(&state, "/server/info").await
 }
 
 /// List configured databases from OlapAssist.yaml.
@@ -185,42 +245,46 @@ pub fn set_active_database(
 /// use` re-export is not sufficient.
 pub mod schema;
 
-/// Ask the server to run L3/L3b/L4 validation (`schema.validate` mgmt method).
-///
-/// Degraded by design (FINAL-AUDIT F7): when the server has no `schema.validate`
-/// method yet (or is unreachable), returns `{ degraded: true, ... }` with the
-/// reason instead of failing — L1/L2 still gate the save.
+/// Degraded by design (DESKTOP_SPEC.md 4.2): when the control plane is
+/// unreachable, disabled, or rejects the credentials, this returns a report
+/// marked `degraded` with the reason instead of failing, so L1/L2 still gate
+/// the save and the user is not stranded offline.
 #[tauri::command]
 pub async fn validate_schema_remote(
     state: State<'_, AppState>,
     path: String,
     content: String,
 ) -> Result<serde_json::Value, String> {
-    match ipc::call(
-        &state.socket_path,
-        "schema.validate",
-        Some(serde_json::json!({ "path": path, "content": content })),
+    match control_post(
+        &state,
+        "/schema/validate",
+        serde_json::json!({ "path": path, "content": content }),
     )
     .await
     {
         Ok(report) => Ok(report),
-        Err(e) => Ok(serde_json::json!({
-            "ok": true,
-            "degraded": true,
-            "reason": e,
-            "checks": [{
-                "level": "L3+",
-                "origin": "server",
-                "name": "Semantic + physical (server)",
-                "passed": true,
-                "errors": [{
-                    "line": 1, "col": 1,
-                    "message": format!("server validation unavailable ({e}); L1/L2 only"),
-                    "severity": "warning",
-                }],
-            }],
-        })),
+        Err(e) => Ok(degraded_report(&e)),
     }
+}
+
+/// A validation report that records why the server checks were skipped.
+fn degraded_report(reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "degraded": true,
+        "reason": reason,
+        "checks": [{
+            "level": "L3+",
+            "origin": "server",
+            "name": "Semantic + physical (server)",
+            "passed": true,
+            "errors": [{
+                "line": 1, "col": 1,
+                "message": format!("server validation unavailable ({reason}); L1/L2 only"),
+                "severity": "warning",
+            }],
+        }],
+    })
 }
 
 /// Outcome of the pre-write save gate (SCHEMA_SPEC.md §5A steps 1-3).
@@ -301,7 +365,16 @@ pub async fn save_schema_file_archived(
 
     // 1-3. Local L1/L2, remote L3/L3b/L4, idempotency, concurrency.
     let local = schema::validate_local_report(&path, &content, "");
-    let remote = validate_schema_remote_inner(&state.socket_path, &path, &content).await;
+    let remote = match control_post(
+        &state,
+        "/schema/validate",
+        serde_json::json!({ "path": path, "content": content }),
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(e) => degraded_report(&e),
+    };
     let disk_bytes = std::fs::read(&abs).unwrap_or_default();
     let disk_text = String::from_utf8_lossy(&disk_bytes).to_string();
 
@@ -352,23 +425,6 @@ pub async fn save_schema_file_archived(
         "meta_path": outcome.as_ref().map(|o| &o.meta_path),
         "physical_check": physical_check,
     }))
-}
-
-async fn validate_schema_remote_inner(
-    socket_path: &str,
-    path: &str,
-    content: &str,
-) -> serde_json::Value {
-    match ipc::call(
-        socket_path,
-        "schema.validate",
-        Some(serde_json::json!({ "path": path, "content": content })),
-    )
-    .await
-    {
-        Ok(report) => report,
-        Err(e) => serde_json::json!({ "ok": true, "degraded": true, "reason": e }),
-    }
 }
 
 fn summarize_errors(report: &serde_json::Value) -> String {

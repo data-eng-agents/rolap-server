@@ -57,7 +57,57 @@ below (no `rolap` WSL distro exists on this machine yet).
 - Kill stray `EXCEL.EXE` processes before moving/deleting `.xlsx` files
   (COM sessions leak them and lock the workbook).
 
-## Read this first, in order
+## Centralized logging (required)
+
+All diagnostics — backend and frontend — flow through the single `tracing`
+subscriber that `rolap_logging::init` installs at startup into
+`~/OlapAssistant/logs/app.log.<YYYY-MM-DD>` (JSON lines). This is *operational*
+logging and is deliberately separate from the audit chain (`rolap-audit`):
+verbosity here must never change what the audit records.
+
+- **Log folder**, in order — an explicit `logging.dir` in `OlapAssist.yaml`
+  (or the **Logs → Log folder** field), then `ROLAP_LOG_DIR`, then
+  `<project.root>/logs` when `project.root` is set, then the default
+  `~/OlapAssistant/logs` (`%USERPROFILE%\OlapAssistant\logs` on Windows), and
+  finally `%TEMP%\olap-assist\` (`%TMP%`) only if no home directory exists at
+  all. The resolved path is the first line of every run, so the file is never
+  empty and its location is self-documenting.
+- **Rotation**: daily via `tracing_appender::rolling::daily`; retention is
+  30 days, swept by `rolap_logging::sweep_old_logs` at startup. A filename it
+  cannot parse is left alone.
+- **Never log a password, token, or connection string with credentials.**
+  Pass the username and the failure reason only, and run
+  `rolap_logging::redact_secret` / `redact_connection_string` over anything
+  user-supplied.
+- **Command failures** go through `cmd_err` in `src/commands/mod.rs` (which
+  logs `target: "command"`), never a bare `map_err(|e| e.to_string())`. A
+  toast and the log must never disagree about what failed.
+- **Frontend failures** are forwarded to the `log_frontend_event` Tauri
+  command so they land in the same file. Import `invoke` from `@/lib/tauri`
+  rather than `@tauri-apps/api/core` — the wrapper logs before rethrowing —
+  and `main.ts` installs global `error`/`unhandledrejection` handlers. Never
+  leave a failure visible only as a toast.
+- **Viewing logs in the app**: the bug icon in the header (next to the theme
+  toggle) opens the table with a count badge; `/logs` is the full page with
+  next/prev pagination, row expansion and raw-JSON copy.
+
+### Check the log for every user-reported error (required)
+
+When a user reports *any* error, toast, crash, or wrong behavior, read the
+log before guessing:
+
+1. Read the newest `app.log.*` file under the folder above (the path is the
+   first line of the file, and is shown in Settings → Logs).
+2. Locate the entry for the failing operation (`command = ...`,
+   `target = "frontend"`, or the credential/driver lines).
+3. Fix the cause the log points at. If the log has no entry for the
+   symptom, that missing entry is itself the first bug to fix — add the
+   instrumentation, reproduce, then diagnose.
+
+Never ask the user to transcribe an error that the log already records,
+and never act on a symptom-level guess when the log is available.
+
+## Reading this first, in order
 
 1. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the system design and,
    importantly, why it's shaped this way (see `docs/adr/` for the specific

@@ -9,10 +9,17 @@
 //!
 //! The directory is configurable, in this order:
 //!
-//! 1. an explicit path passed to [`init`] (the desktop passes the user's
-//!    Settings-page choice / `OlapAssist.yaml`),
+//! 1. an explicit path passed to [`init`] (the desktop resolves this from
+//!    `logging.dir` in `OlapAssist.yaml` or the Settings page),
 //! 2. the `ROLAP_LOG_DIR` environment variable,
-//! 3. the default: `<temp>/olap-assist`.
+//! 3. [`project_dir`] — `<project folder>\logs`, where the project folder is
+//!    `project.root` from the config, or [`default_project_root`]
+//!    (`~/OlapAssistant`) when that is unset,
+//! 4. [`default_dir`] — `%TEMP%\olap-assist` on Windows (`%TMP%` if `%TEMP%`
+//!    is unset), `$TMPDIR/olap-assist` on Unix, then `/tmp/olap-assist`.
+//!
+//! Steps 3 and 4 only differ when no home directory can be determined at all.
+//! [`temp_dir_source`] reports which variable supplied the temp path.
 //!
 //! The resolved path is logged at startup, so the file is never empty and its
 //! location is self-documenting.
@@ -35,6 +42,8 @@ use tracing_subscriber::EnvFilter;
 pub const DEFAULT_DIR_NAME: &str = "olap-assist";
 /// Default retention for daily-rotated files.
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
+/// Alias used by callers that describe the policy rather than the default.
+pub const RETENTION_SWEEP_DAYS: u32 = DEFAULT_RETENTION_DAYS;
 /// Filename prefix; the rolling appender appends `.<YYYY-MM-DD>`.
 pub const FILE_PREFIX: &str = "app.log";
 
@@ -63,9 +72,11 @@ impl std::io::Write for SharedAppender {
 /// This is deliberately simpler than a `tracing_subscriber::reload` layer: the
 /// reload handle's type is an awkward generic, and swapping a path behind an
 /// `RwLock` gets the same result with none of that surface.
+type AppenderCache = Mutex<Option<(PathBuf, String, Arc<Mutex<rolling::RollingFileAppender>>)>>;
+
 struct DirWriter {
     dir: Arc<RwLock<PathBuf>>,
-    cache: Mutex<Option<(PathBuf, String, Arc<Mutex<rolling::RollingFileAppender>>)>>,
+    cache: AppenderCache,
 }
 
 impl DirWriter {
@@ -114,12 +125,88 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DirWriter {
 /// Handle to the active log directory, for runtime changes.
 static WRITER_DIR: Mutex<Option<Arc<RwLock<PathBuf>>>> = Mutex::new(None);
 
-/// Default log directory: `<temp>/olap-assist`.
+/// Which environment variable the temp directory came from.
 ///
-/// The temp dir is used rather than the user-profile data dir because it is
-/// writable on locked-down machines and does not pollute the user's documents.
+/// Reported so the Settings page can show the user *why* the log landed where
+/// it did, instead of a bare path they have to guess about.
+pub fn temp_dir_source() -> &'static str {
+    #[cfg(windows)]
+    {
+        // std::env::temp_dir() checks these in order.
+        if std::env::var_os("TEMP").is_some_and(|v| !v.is_empty()) {
+            return "%TEMP%";
+        }
+        if std::env::var_os("TMP").is_some_and(|v| !v.is_empty()) {
+            return "%TMP%";
+        }
+        "%USERPROFILE%\\AppData\\Local\\Temp"
+    }
+    #[cfg(not(windows))]
+    {
+        if std::env::var_os("TMPDIR").is_some_and(|v| !v.is_empty()) {
+            return "$TMPDIR";
+        }
+        "/tmp"
+    }
+}
+
+/// Default log directory used when no project folder is configured.
+///
+/// Normally `%TEMP%\olap-assist` on Windows, or `$TMPDIR/olap-assist` on Unix.
 pub fn default_dir() -> PathBuf {
     std::env::temp_dir().join(DEFAULT_DIR_NAME)
+}
+
+/// Directory name used for logs inside a project folder.
+pub const PROJECT_LOG_DIR_NAME: &str = "logs";
+/// Default project folder name, created under the user's home directory.
+pub const DEFAULT_PROJECT_DIR_NAME: &str = "OlapAssistant";
+
+/// The user's home directory.
+///
+/// Resolved from the environment rather than a crate dependency: `USERPROFILE`
+/// on Windows, `HOME` on Unix. `None` when neither is set, which is unusual but
+/// handled by falling back to the temp directory.
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let vars = ["USERPROFILE"];
+    #[cfg(not(windows))]
+    let vars = ["HOME"];
+
+    for key in vars {
+        if let Some(v) = std::env::var_os(key) {
+            if !v.is_empty() {
+                return Some(PathBuf::from(v));
+            }
+        }
+    }
+    None
+}
+
+/// Default project folder: `~/OlapAssistant`.
+///
+/// Created on demand. Logs land in `<project>\logs`, so a fresh install has a
+/// predictable, discoverable location instead of a temp path that gets wiped.
+pub fn default_project_root() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(DEFAULT_PROJECT_DIR_NAME))
+}
+
+/// Log directory for a project: `<project root>/logs`.
+///
+/// With no root supplied, falls back to the default project folder
+/// (`~/OlapAssistant`), then to [`default_dir`] when no home directory is
+/// available at all.
+pub fn project_dir(project_root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = project_root.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(root.join(PROJECT_LOG_DIR_NAME));
+    }
+    default_project_root().map(|r| r.join(PROJECT_LOG_DIR_NAME))
+}
+
+/// Where logs go when nothing is configured: the project folder's `logs` if a
+/// home directory exists, else the `%TEMP%`-based default.
+pub fn default_log_dir() -> PathBuf {
+    project_dir(None).unwrap_or_else(default_dir)
 }
 
 /// Resolve the log directory: explicit path, else `ROLAP_LOG_DIR`, else default.
@@ -144,7 +231,10 @@ pub fn init(explicit_dir: Option<&Path>, retention_days: u32) -> PathBuf {
     let dir = resolve_dir(explicit_dir);
     if let Err(e) = init_inner(&dir, retention_days) {
         // Never take the process down over logging, but never be silent either.
-        eprintln!("rolap-logging: could not install subscriber in {}: {e}", dir.display());
+        eprintln!(
+            "rolap-logging: could not install subscriber in {}: {e}",
+            dir.display()
+        );
         return dir;
     }
     dir
@@ -201,7 +291,7 @@ pub fn set_dir(dir: &Path) -> PathBuf {
     let updated = WRITER_DIR
         .lock()
         .ok()
-        .and_then(|mut slot| slot.clone())
+        .and_then(|slot| slot.clone())
         .map(|shared| {
             if let Ok(mut guard) = shared.write() {
                 *guard = dir.to_path_buf();
@@ -419,8 +509,8 @@ mod tests {
                     // The path must be in the log, not merely known to the
                     // code. Compare against the *JSON-escaped* form: a Windows
                     // path round-trips as `C:\\Users\\...` inside a JSON string.
-                    let escaped = serde_json::to_string(&dir.display().to_string())
-                        .unwrap_or_default();
+                    let escaped =
+                        serde_json::to_string(&dir.display().to_string()).unwrap_or_default();
                     assert!(
                         text.contains(&escaped),
                         "log should record the path {escaped}: {text}"
@@ -432,6 +522,44 @@ mod tests {
         }
         assert!(saw_json, "expected a JSON log line in {}", target.display());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_project_root_is_olap_assistant_under_home() {
+        let Some(home) = home_dir() else {
+            // No home directory in this environment; the temp fallback covers it.
+            assert!(default_project_root().is_none());
+            return;
+        };
+        let root = default_project_root().expect("project root");
+        assert_eq!(root, home.join(DEFAULT_PROJECT_DIR_NAME));
+        assert!(root.ends_with("OlapAssistant"), "{}", root.display());
+    }
+
+    #[test]
+    fn project_dir_prefers_an_explicit_root() {
+        let explicit = scratch("proj");
+        assert_eq!(
+            project_dir(Some(&explicit)).map(|p| p.display().to_string()),
+            Some(explicit.join(PROJECT_LOG_DIR_NAME).display().to_string())
+        );
+        // Empty/None falls back to the default project folder, or None when
+        // there is no home directory at all.
+        assert_eq!(
+            project_dir(None),
+            default_project_root().map(|r| r.join(PROJECT_LOG_DIR_NAME))
+        );
+        let _ = std::fs::remove_dir_all(&explicit);
+    }
+
+    #[test]
+    fn default_log_dir_ends_in_logs() {
+        assert!(
+            default_log_dir().ends_with(PROJECT_LOG_DIR_NAME)
+                || default_log_dir().ends_with(DEFAULT_DIR_NAME),
+            "{}",
+            default_log_dir().display()
+        );
     }
 
     #[test]
@@ -457,9 +585,15 @@ mod tests {
         let a = std::fs::read_to_string(first.join(&name)).unwrap_or_default();
         let b = std::fs::read_to_string(second.join(&name)).unwrap_or_default();
         assert!(a.contains("first"), "first dir: {a}");
-        assert!(!a.contains("second"), "first dir must not receive later writes: {a}");
+        assert!(
+            !a.contains("second"),
+            "first dir must not receive later writes: {a}"
+        );
         assert!(b.contains("second"), "second dir: {b}");
-        assert!(!b.contains("first"), "second dir must not receive earlier writes: {b}");
+        assert!(
+            !b.contains("first"),
+            "second dir must not receive earlier writes: {b}"
+        );
 
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);

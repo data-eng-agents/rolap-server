@@ -5,6 +5,7 @@ import { useTheme } from '@/composables/useTheme'
 import Sidebar from '@/components/ui/sidebar.vue'
 import CommandMenuPanel from '@/components/command-menu-panel.vue'
 import ConnectionSelect from '@/components/connection-select.vue'
+import LogViewer from '@/components/LogViewer.vue'
 import ToggleTheme from '@/components/toggle-theme.vue'
 import ThemePopover from '@/components/theme-popover.vue'
 import { computed } from 'vue'
@@ -32,6 +33,7 @@ const currentConnection = computed(() => {
           <CommandMenuPanel />
         </div>
         <div class="flex items-center gap-1">
+          <LogViewer />
           <ToggleTheme />
           <ThemePopover />
         </div>

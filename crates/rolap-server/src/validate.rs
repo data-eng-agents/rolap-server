@@ -112,7 +112,7 @@ fn collect_first_string_column(
     let mut rows_seen = 0usize;
     let mut decoded_any = false;
 
-    let mut push = |v: &str, out: &mut BTreeSet<String>| {
+    let push = |v: &str, out: &mut BTreeSet<String>| {
         let v = v.trim();
         if !v.is_empty() {
             out.insert(v.to_string());

@@ -70,12 +70,38 @@ fn default_server_url() -> String {
     "http://localhost:8081".to_string()
 }
 
+/// Project location. When set, logs default to `<root>/logs` instead of the
+/// `%TEMP%` fallback, so a checkout keeps its history with it.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct ProjectSettings {
+    /// Absolute path to the project folder. Empty/absent means "not set".
+    #[serde(default)]
+    pub root: Option<String>,
+}
+
+/// Where operational logs are written.
+///
+/// Precedence when starting up: an explicit `dir` here, then `ROLAP_LOG_DIR`,
+/// then `<project.root>/logs`, then `%TEMP%\olap-assist`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct LoggingSettings {
+    /// Log directory chosen in Settings. Empty/absent means "derive it".
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
 /// Top-level OlapAssist.yaml structure.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct AssistConfig {
     /// Which OlapAssistServer to use (default: local `localhost:8081`).
     #[serde(default)]
     pub server: ServerSettings,
+    /// Project folder, used to place logs next to the project.
+    #[serde(default)]
+    pub project: ProjectSettings,
+    /// Centralized log location.
+    #[serde(default)]
+    pub logging: LoggingSettings,
     /// Configured database connections.
     pub databases: Vec<DatabaseConfig>,
     /// Active database name (enterprise: user-selectable; free: first entry).
@@ -154,6 +180,24 @@ impl AssistConfig {
     /// Update the server URL (Settings page).
     pub fn set_server_url(&mut self, url: String) {
         self.server.url = url;
+    }
+
+    /// Log directory implied by this configuration, before any env override.
+    ///
+    /// An explicit `logging.dir` wins; otherwise `<project.root>/logs` when a
+    /// project folder is set; otherwise the `%TEMP%`-based default. Reported by
+    /// Settings so the user can see which rule produced the path.
+    pub fn default_log_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = self.logging.dir.as_deref().filter(|d| !d.trim().is_empty()) {
+            return std::path::PathBuf::from(dir);
+        }
+        let root = self
+            .project
+            .root
+            .as_deref()
+            .filter(|r| !r.trim().is_empty());
+        rolap_logging::project_dir(root.map(std::path::Path::new))
+            .unwrap_or_else(rolap_logging::default_dir)
     }
 }
 

@@ -12,6 +12,36 @@ use crate::config::DatabaseConfig;
 use crate::xmla;
 use crate::AppState;
 
+/// Log a command failure and produce the string Tauri will reject with.
+///
+/// A toast and the log must never disagree about what failed, so every command
+/// error goes through here rather than a bare `map_err(|e| e.to_string())`.
+pub fn cmd_err(target: &str, err: impl std::fmt::Display) -> String {
+    let msg = err.to_string();
+    tracing::error!(target: "command", command = target, error = %msg, "command failed");
+    msg
+}
+
+/// Forward a frontend failure into the same log file.
+///
+/// The UI must never leave an error visible only as a toast; the wrapper in
+/// `lib/tauri.ts` calls this before rethrowing.
+#[tauri::command]
+pub fn log_frontend_event(
+    context: String,
+    message: String,
+    stack: Option<String>,
+) -> Result<(), String> {
+    tracing::error!(
+        target: "frontend",
+        context = %rolap_logging::redact_secret(&context),
+        stack = stack.as_deref().unwrap_or(""),
+        "{}",
+        rolap_logging::redact_secret(&message),
+    );
+    Ok(())
+}
+
 /// Call a control-plane endpoint, attaching Basic Auth when configured.
 ///
 /// `path` is appended to the configured server URL, e.g. `/schema/validate`.
@@ -20,7 +50,7 @@ async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, 
         let config = state
             .assist_config
             .lock()
-            .map_err(|e| format!("lock failed: {e}"))?;
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         (
             config.server_url().to_string(),
             config.server.credentials.clone(),
@@ -34,16 +64,17 @@ async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, 
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("request to {url} failed: {e}"))?;
+        .map_err(|e| cmd_err("control.request", format!("request to {url} failed: {e}")))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("read response: {e}"))?;
+        .map_err(|e| cmd_err("control.read", format!("read response: {e}")))?;
     if !status.is_success() {
         return Err(control_error(status.as_u16(), &body));
     }
-    serde_json::from_str(&body).map_err(|e| format!("malformed server response: {e}"))
+    serde_json::from_str(&body)
+        .map_err(|e| cmd_err("control.parse", format!("malformed server response: {e}")))
 }
 
 /// POST JSON to a control-plane endpoint with Basic Auth.
@@ -56,7 +87,7 @@ async fn control_post(
         let config = state
             .assist_config
             .lock()
-            .map_err(|e| format!("lock failed: {e}"))?;
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         (
             config.server_url().to_string(),
             config.server.credentials.clone(),
@@ -70,16 +101,17 @@ async fn control_post(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("request to {url} failed: {e}"))?;
+        .map_err(|e| cmd_err("control.request", format!("request to {url} failed: {e}")))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("read response: {e}"))?;
+        .map_err(|e| cmd_err("control.read", format!("read response: {e}")))?;
     if !status.is_success() {
         return Err(control_error(status.as_u16(), &body));
     }
-    serde_json::from_str(&body).map_err(|e| format!("malformed server response: {e}"))
+    serde_json::from_str(&body)
+        .map_err(|e| cmd_err("control.parse", format!("malformed server response: {e}")))
 }
 
 /// Turn a control-plane failure into a message the UI can act on.
@@ -119,7 +151,7 @@ pub fn list_databases(state: State<'_, AppState>) -> Result<serde_json::Value, S
     let config = state
         .assist_config
         .lock()
-        .map_err(|e| format!("lock failed: {e}"))?;
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
     let dbs: Vec<serde_json::Value> = config
         .databases
         .iter()
@@ -142,7 +174,7 @@ pub fn get_active_database(state: State<'_, AppState>) -> Result<serde_json::Val
     let config = state
         .assist_config
         .lock()
-        .map_err(|e| format!("lock failed: {e}"))?;
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
     let db = config.active_database()?;
     Ok(serde_json::json!({
         "name": db.name,
@@ -164,7 +196,7 @@ pub fn add_database(
     let mut config = state
         .assist_config
         .lock()
-        .map_err(|e| format!("lock failed: {e}"))?;
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
 
     // Check if database with same name already exists
     if config.databases.iter().any(|d| d.name == database.name) {
@@ -192,7 +224,7 @@ pub fn remove_database(
     let mut config = state
         .assist_config
         .lock()
-        .map_err(|e| format!("lock failed: {e}"))?;
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
 
     // Find and remove the database
     let initial_len = config.databases.len();
@@ -222,7 +254,7 @@ pub fn set_active_database(
     let mut config = state
         .assist_config
         .lock()
-        .map_err(|e| format!("lock failed: {e}"))?;
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
 
     // Check if database exists
     if !config.databases.iter().any(|d| d.name == name) {
@@ -243,6 +275,7 @@ pub fn set_active_database(
 /// `commands::schema::*` in `lib.rs` — `generate_handler!` resolves each
 /// command's hidden `__cmd__` companion in its defining module, so a `pub
 /// use` re-export is not sufficient.
+pub mod logs;
 pub mod schema;
 
 /// Degraded by design (DESKTOP_SPEC.md 4.2): when the control plane is
@@ -460,7 +493,7 @@ pub fn get_server_settings(state: State<'_, AppState>) -> Result<serde_json::Val
     let config = state
         .assist_config
         .lock()
-        .map_err(|e| format!("lock failed: {e}"))?;
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
     Ok(serde_json::json!({ "url": config.server_url() }))
 }
 
@@ -477,7 +510,7 @@ pub fn set_server_settings(
     let mut config = state
         .assist_config
         .lock()
-        .map_err(|e| format!("lock failed: {e}"))?;
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
     config.set_server_url(url);
     config.save()?;
     Ok(serde_json::json!({ "success": true }))
@@ -496,7 +529,7 @@ pub async fn execute_mdx(
         let config = state
             .assist_config
             .lock()
-            .map_err(|e| format!("lock failed: {e}"))?;
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         config.server_url().to_string()
     };
     let result = crate::xmla::execute_mdx(&base, &mdx).await?;
@@ -513,7 +546,7 @@ pub async fn xmla_discover(
         let config = state
             .assist_config
             .lock()
-            .map_err(|e| format!("lock failed: {e}"))?;
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         config.server_url().to_string()
     };
     crate::xmla::discover(&base, &request_type).await

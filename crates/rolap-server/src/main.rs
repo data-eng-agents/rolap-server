@@ -18,7 +18,19 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    // Centralized logging first, so everything after this point is recorded.
+    // The server has no OlapAssist.yaml, so it takes the shared default:
+    // ROLAP_LOG_DIR, else ~/OlapAssistant/logs, else %TEMP%\olap-assist.
+    let log_dir = rolap_logging::init(
+        Some(&rolap_logging::default_log_dir()),
+        rolap_logging::DEFAULT_RETENTION_DAYS,
+    );
+    tracing::info!(
+        target: "startup",
+        log_dir = %log_dir.display(),
+        schema = %rolap_xmla::routes::default_schema_path().display(),
+        "rolap-server starting"
+    );
 
     // Default control-plane store: embedded Turso, single file, no server
     // process — see docs/OBSERVABILITY.md §2 for why this is the default

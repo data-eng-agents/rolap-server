@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, LayoutDashboard, Database, FileText, Terminal, Server, Settings, RefreshCw, Plus } from '@lucide/vue'
+import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, LayoutDashboard, Database, FileText, Terminal, Server, Settings, RefreshCw, Plus, Bug } from '@lucide/vue'
 import { useRoute } from 'vue-router'
 import { useConnectionsStore, type Connection } from '@/stores/connections'
 import { toast } from 'vue-sonner'
@@ -52,6 +52,7 @@ const navItems = [
   { label: 'Schema', icon: FileText, path: '/schema' },
   { label: 'Query', icon: Terminal, path: '/query' },
   { label: 'XMLA', icon: Server, path: '/xmla' },
+  { label: 'Logs', icon: Bug, path: '/logs' },
   { label: 'Settings', icon: Settings, path: '/settings' },
 ]
 

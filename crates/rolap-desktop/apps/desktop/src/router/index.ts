@@ -5,6 +5,7 @@ import Connections from '@/pages/Connections.vue'
 import Schema from '@/pages/Schema.vue'
 import Query from '@/pages/Query.vue'
 import Xmla from '@/pages/Xmla.vue'
+import Logs from '@/pages/Logs.vue'
 import Settings from '@/pages/Settings.vue'
 
 const routes = [
@@ -17,6 +18,7 @@ const routes = [
       { path: 'schema', name: 'schema', component: Schema, meta: { title: 'schema' } },
       { path: 'query', name: 'query', component: Query, meta: { title: 'query' } },
       { path: 'xmla', name: 'xmla', component: Xmla, meta: { title: 'xmla' } },
+      { path: 'logs', name: 'logs', component: Logs, meta: { title: 'logs' } },
       { path: 'settings', name: 'settings', component: Settings, meta: { title: 'settings' } },
     ],
   },

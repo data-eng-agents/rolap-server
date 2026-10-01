@@ -119,6 +119,7 @@ pub async fn apply_connection_pragmas(conn: &Connection) -> Result<(), Error> {
 }
 
 /// Report the journal mode, so a caller can confirm WAL actually engaged.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn journal_mode(conn: &Connection) -> Result<String, Error> {
     let mut rows = conn
         .query("PRAGMA journal_mode", ())
@@ -450,7 +451,10 @@ mod tests {
         assert_eq!(rows[1].cube, "Sales");
 
         // A different user must not see these.
-        let other = sink.recent_for_user(Uuid::new_v4(), 10).await.expect("other");
+        let other = sink
+            .recent_for_user(Uuid::new_v4(), 10)
+            .await
+            .expect("other");
         assert!(other.is_empty(), "history must be scoped per user");
         let _ = std::fs::remove_dir_all(&path);
     }
@@ -472,7 +476,9 @@ mod tests {
                     let mut e = entry(user, &format!("Cube{i}"));
                     e.request_id = Uuid::new_v4();
                     e.started_at = Utc::now() + chrono::Duration::milliseconds(n);
-                    sink.record(&e).await.expect("record must not fail on a lock");
+                    sink.record(&e)
+                        .await
+                        .expect("record must not fail on a lock");
                 }
             }));
         }
@@ -481,7 +487,10 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 for _ in 0..10 {
                     // A read must not have to wait on the writer's mutex.
-                    let rows = sink.recent_for_user(user, 5).await.expect("read must not fail on a lock");
+                    let rows = sink
+                        .recent_for_user(user, 5)
+                        .await
+                        .expect("read must not fail on a lock");
                     assert!(rows.len() <= 5);
                 }
             }));

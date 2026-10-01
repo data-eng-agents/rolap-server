@@ -30,6 +30,7 @@ rolap-audit = { path = "../rolap-audit" }
 arrow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+rolap-logging = { path = "../rolap-logging" }
 
 [dev-dependencies]
 # Test fakes implement DatabaseConnector, which names arrow types; async_trait

@@ -27,12 +27,28 @@ impl AppState {
     }
 }
 
+/// Wrap a command result so a failure is logged, not just toasted.
+pub fn log_cmd<T>(target: &str, r: Result<T, String>) -> Result<T, String> {
+    r.map_err(|e| commands::cmd_err(target, e))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
             let assist_config = config::AssistConfig::load()?;
+
+            // Centralized logging first, so everything after this point -
+            // including a failed setup - is recorded. Resolution order:
+            // logging.dir, then ROLAP_LOG_DIR (inside resolve_dir), then the
+            // project folder's logs/ dir, then %TEMP%\olap-assist.
+            let log_dir = rolap_logging::init(
+                Some(&assist_config.default_log_dir()),
+                rolap_logging::DEFAULT_RETENTION_DAYS,
+            );
+            tracing::info!(target: "startup", log_dir = %log_dir.display(), "desktop starting");
+
             app.manage(AppState::new(assist_config));
             Ok(())
         })
@@ -57,6 +73,10 @@ pub fn run() {
             commands::set_server_settings,
             commands::execute_mdx,
             commands::xmla_discover,
+            commands::log_frontend_event,
+            commands::logs::read_logs,
+            commands::logs::get_logging_settings,
+            commands::logs::set_log_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running rolap-desktop");

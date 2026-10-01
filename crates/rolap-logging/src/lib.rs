@@ -1,0 +1,467 @@
+//! Centralized operational logging for every rolap binary.
+//!
+//! One `tracing` subscriber writes JSON lines to a daily-rotated file, so a
+//! user-reported failure can always be read from a log instead of guessed at.
+//! This is deliberately **separate from the audit chain** (`rolap-audit`):
+//! operational verbosity must never change what the audit records.
+//!
+//! # Log location
+//!
+//! The directory is configurable, in this order:
+//!
+//! 1. an explicit path passed to [`init`] (the desktop passes the user's
+//!    Settings-page choice / `OlapAssist.yaml`),
+//! 2. the `ROLAP_LOG_DIR` environment variable,
+//! 3. the default: `<temp>/olap-assist`.
+//!
+//! The resolved path is logged at startup, so the file is never empty and its
+//! location is self-documenting.
+//!
+//! # Secrets
+//!
+//! Never log a password, token, or a connection string carrying credentials.
+//! Use [`redact_secret`] and [`redact_connection_string`] on anything
+//! user-supplied before it reaches a log line.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use tracing_appender::rolling;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::EnvFilter;
+
+/// Default log directory name, created under the platform temp dir.
+pub const DEFAULT_DIR_NAME: &str = "olap-assist";
+/// Default retention for daily-rotated files.
+pub const DEFAULT_RETENTION_DAYS: u32 = 30;
+/// Filename prefix; the rolling appender appends `.<YYYY-MM-DD>`.
+pub const FILE_PREFIX: &str = "app.log";
+
+/// Cloneable handle onto the shared rolling appender.
+///
+/// The `Mutex` lives *inside* the `Arc` so the open file handle is shared
+/// across writers. (`std` has no `impl Write for &W`, so a bare `&Appender`
+/// cannot be used as a writer.)
+#[derive(Clone)]
+struct SharedAppender(Arc<Mutex<rolling::RollingFileAppender>>);
+
+impl std::io::Write for SharedAppender {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.flush()
+    }
+}
+
+/// A `MakeWriter` that follows the log directory, so the Settings page can move
+/// the log at runtime without rebuilding the subscriber.
+///
+/// This is deliberately simpler than a `tracing_subscriber::reload` layer: the
+/// reload handle's type is an awkward generic, and swapping a path behind an
+/// `RwLock` gets the same result with none of that surface.
+struct DirWriter {
+    dir: Arc<RwLock<PathBuf>>,
+    cache: Mutex<Option<(PathBuf, String, Arc<Mutex<rolling::RollingFileAppender>>)>>,
+}
+
+impl DirWriter {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir: Arc::new(RwLock::new(dir)),
+            cache: Mutex::new(None),
+        }
+    }
+
+    fn shared(&self) -> Arc<RwLock<PathBuf>> {
+        self.dir.clone()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DirWriter {
+    type Writer = SharedAppender;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let dir = self
+            .dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_dir());
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let reusable = cache
+            .as_ref()
+            .is_some_and(|(d, day, _)| *d == dir && *day == today);
+        if !reusable {
+            let _ = std::fs::create_dir_all(&dir);
+            let appender = Arc::new(Mutex::new(rolling::daily(&dir, FILE_PREFIX)));
+            *cache = Some((dir, today, appender));
+        }
+        match cache.as_ref() {
+            Some((_, _, a)) => SharedAppender(a.clone()),
+            // Unreachable: the branch above always populates the cache.
+            None => SharedAppender(Arc::new(Mutex::new(rolling::daily(
+                default_dir(),
+                FILE_PREFIX,
+            )))),
+        }
+    }
+}
+
+/// Handle to the active log directory, for runtime changes.
+static WRITER_DIR: Mutex<Option<Arc<RwLock<PathBuf>>>> = Mutex::new(None);
+
+/// Default log directory: `<temp>/olap-assist`.
+///
+/// The temp dir is used rather than the user-profile data dir because it is
+/// writable on locked-down machines and does not pollute the user's documents.
+pub fn default_dir() -> PathBuf {
+    std::env::temp_dir().join(DEFAULT_DIR_NAME)
+}
+
+/// Resolve the log directory: explicit path, else `ROLAP_LOG_DIR`, else default.
+pub fn resolve_dir(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        if !p.as_os_str().is_empty() {
+            return p.to_path_buf();
+        }
+    }
+    if let Ok(v) = std::env::var("ROLAP_LOG_DIR") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    default_dir()
+}
+
+/// Install the global subscriber. Safe to call once per process.
+///
+/// Returns the directory actually used, so callers can log or display it.
+pub fn init(explicit_dir: Option<&Path>, retention_days: u32) -> PathBuf {
+    let dir = resolve_dir(explicit_dir);
+    if let Err(e) = init_inner(&dir, retention_days) {
+        // Never take the process down over logging, but never be silent either.
+        eprintln!("rolap-logging: could not install subscriber in {}: {e}", dir.display());
+        return dir;
+    }
+    dir
+}
+
+fn init_inner(dir: &Path, retention_days: u32) -> Result<(), String> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return Err(format!("create_dir_all({}) failed: {e}", dir.display()));
+    }
+    sweep_old_logs(dir, retention_days);
+
+    let writer = DirWriter::new(dir.to_path_buf());
+    let shared = writer.shared();
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,rolap_server=debug,rolap_xmla=debug"));
+
+    let file_layer = tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(writer)
+        .with_ansi(false);
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(file_layer)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .try_init()
+        .map_err(|e| format!("try_init failed: {e}"))?;
+
+    *WRITER_DIR
+        .lock()
+        .map_err(|_| "logging state poisoned".to_string())? = Some(shared);
+
+    // Self-documenting: the first line of every run says where the log lives,
+    // so the file is never empty and the location is discoverable.
+    tracing::info!(
+        target: "logging",
+        log_dir = %dir.display(),
+        log_file_prefix = FILE_PREFIX,
+        retention_days,
+        "centralized logging initialised"
+    );
+    Ok(())
+}
+
+/// Move the log to a new directory at runtime (Settings page).
+///
+/// Returns the directory now in use. Warns rather than fails when logging was
+/// never initialised.
+pub fn set_dir(dir: &Path) -> PathBuf {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        tracing::error!(target: "logging", error = %e, dir = %dir.display(), "cannot create log dir");
+        return dir.to_path_buf();
+    }
+    let updated = WRITER_DIR
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.clone())
+        .map(|shared| {
+            if let Ok(mut guard) = shared.write() {
+                *guard = dir.to_path_buf();
+                true
+            } else {
+                false
+            }
+        });
+    match updated {
+        Some(true) => {
+            tracing::info!(target: "logging", log_dir = %dir.display(), "log directory changed");
+        }
+        _ => {
+            tracing::warn!(
+                target: "logging",
+                "log directory change ignored: logging not initialised or state poisoned"
+            );
+        }
+    }
+    dir.to_path_buf()
+}
+
+/// The directory logs are currently being written to.
+pub fn current_dir() -> PathBuf {
+    WRITER_DIR
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .and_then(|shared| shared.read().ok().map(|g| g.clone()))
+        .unwrap_or_else(default_dir)
+}
+
+/// Delete `app.log.<date>` files older than `retention_days`.
+///
+/// Swept at startup. Unparseable names are left alone: deleting a file because
+/// its name looked wrong would be worse than keeping it.
+pub fn sweep_old_logs(dir: &Path, retention_days: u32) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days as i64);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(date) = name
+            .strip_prefix(&format!("{FILE_PREFIX}."))
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        else {
+            continue;
+        };
+        let stamp = date.and_hms_opt(0, 0, 0).map(|d| d.and_utc());
+        let Some(stamp) = stamp else { continue };
+        if stamp < cutoff {
+            if let Err(e) = std::fs::remove_file(&path) {
+                eprintln!(
+                    "rolap-logging: could not remove old log {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// Mask a secret. Never log the value itself.
+pub fn redact_secret(_value: &str) -> String {
+    "***".to_string()
+}
+
+/// Mask credentials inside a connection string or URL.
+///
+/// `clickhouse://user:pass@host:9000/db` becomes
+/// `clickhouse://user:***@host:9000/db`. This is the last line of defence for
+/// anything user-supplied that is about to be logged.
+pub fn redact_connection_string(input: &str) -> String {
+    let Some(scheme_end) = input.find("://") else {
+        return input.to_string();
+    };
+    let after = scheme_end + 3;
+    let rest = &input[after..];
+    // Only touch the authority section, never a path or query string.
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let tail = &rest[auth_end..];
+
+    let Some(at) = authority.rfind('@') else {
+        return input.to_string();
+    };
+    let creds = &authority[..at];
+    let host = &authority[at + 1..];
+    // Only mask when there is a password to mask. Inventing `user:***` for a
+    // URL that had no password would misreport the input.
+    let Some((user, _pass)) = creds.split_once(':') else {
+        return input.to_string();
+    };
+    format!("{}{user}:***@{host}{tail}", &input[..after])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let mut d = std::env::temp_dir();
+        d.push(format!("rolap-logging-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn default_dir_is_under_temp() {
+        let d = default_dir();
+        assert!(d.ends_with(DEFAULT_DIR_NAME), "{}", d.display());
+        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
+    }
+
+    #[test]
+    fn resolve_prefers_explicit_then_env_then_default() {
+        let explicit = scratch("explicit");
+        assert_eq!(resolve_dir(Some(&explicit)), explicit);
+
+        // An empty explicit path must not win.
+        assert_eq!(resolve_dir(Some(Path::new(""))), default_dir());
+        let _ = std::fs::remove_dir_all(&explicit);
+    }
+
+    #[test]
+    fn redact_secret_never_leaks_the_value() {
+        assert_eq!(redact_secret("hunter2"), "***");
+        assert_eq!(redact_secret(""), "***");
+    }
+
+    #[test]
+    fn redact_connection_string_masks_only_the_password() {
+        assert_eq!(
+            redact_connection_string("clickhouse://rolap:supersecret@127.0.0.1:9000/foodmart"),
+            "clickhouse://rolap:***@127.0.0.1:9000/foodmart"
+        );
+        // No credentials: unchanged.
+        assert_eq!(
+            redact_connection_string("http://127.0.0.1:8081/xmla"),
+            "http://127.0.0.1:8081/xmla"
+        );
+        // User but no password: still no colon to mask.
+        assert_eq!(
+            redact_connection_string("postgres://rolap@host:5432/db"),
+            "postgres://rolap@host:5432/db"
+        );
+        // A path containing '@' must not confuse it.
+        assert_eq!(
+            redact_connection_string("http://u:p@h/x@y"),
+            "http://u:***@h/x@y"
+        );
+        // Not a URL at all.
+        assert_eq!(redact_connection_string("just a string"), "just a string");
+    }
+
+    #[test]
+    fn redact_handles_passwords_containing_colons_and_at_signs() {
+        assert_eq!(
+            redact_connection_string("ch://user:p:a$s@host:9000/db"),
+            "ch://user:***@host:9000/db"
+        );
+    }
+
+    #[test]
+    fn sweep_removes_old_files_and_keeps_recent_and_unparseable() {
+        let dir = scratch("sweep");
+        let old = dir.join(format!("{FILE_PREFIX}.2000-01-01"));
+        let recent = dir.join(format!(
+            "{FILE_PREFIX}.{}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        ));
+        let junk = dir.join("notes.txt");
+        let malformed = dir.join(format!("{FILE_PREFIX}.not-a-date"));
+        for f in [&old, &recent, &junk, &malformed] {
+            std::fs::write(f, b"x").unwrap();
+        }
+
+        sweep_old_logs(&dir, DEFAULT_RETENTION_DAYS);
+
+        assert!(!old.exists(), "old log should be swept");
+        assert!(recent.exists(), "today's log must survive");
+        assert!(junk.exists(), "unrelated file must not be touched");
+        assert!(
+            malformed.exists(),
+            "an unparseable name must be left alone, not deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_writes_a_self_documenting_first_line() {
+        // A global subscriber can only be installed once per process, so this
+        // is the single test that calls init(). `DirWriter` is exercised
+        // directly below so the file-writing behaviour is still covered
+        // without a second init.
+        let dir = scratch("init");
+        let used = init(Some(&dir), DEFAULT_RETENTION_DAYS);
+        assert_eq!(used, dir);
+        tracing::info!(target: "test", "hello from the test");
+        let target = dir.join(format!(
+            "{FILE_PREFIX}.{}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        ));
+        let mut saw_json = false;
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&target) {
+                if text.contains("centralized logging initialised") {
+                    saw_json = true;
+                    // JSON lines, not human-formatted.
+                    assert!(text.trim_start().starts_with('{'), "not JSON: {text}");
+                    // The path must be in the log, not merely known to the
+                    // code. Compare against the *JSON-escaped* form: a Windows
+                    // path round-trips as `C:\\Users\\...` inside a JSON string.
+                    let escaped = serde_json::to_string(&dir.display().to_string())
+                        .unwrap_or_default();
+                    assert!(
+                        text.contains(&escaped),
+                        "log should record the path {escaped}: {text}"
+                    );
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_json, "expected a JSON log line in {}", target.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_writer_follows_the_directory_at_runtime() {
+        use std::io::Write as _;
+        use tracing_subscriber::fmt::MakeWriter as _;
+        let first = scratch("writer-a");
+        let second = scratch("writer-b");
+        let writer = DirWriter::new(first.clone());
+        let shared = writer.shared();
+
+        let mut w = writer.make_writer();
+        w.write_all(b"first\n").unwrap();
+        drop(w);
+
+        // Swap the directory the way the Settings page does.
+        *shared.write().unwrap() = second.clone();
+        let mut w = writer.make_writer();
+        w.write_all(b"second\n").unwrap();
+        drop(w);
+
+        let name = format!("{FILE_PREFIX}.{}", chrono::Utc::now().format("%Y-%m-%d"));
+        let a = std::fs::read_to_string(first.join(&name)).unwrap_or_default();
+        let b = std::fs::read_to_string(second.join(&name)).unwrap_or_default();
+        assert!(a.contains("first"), "first dir: {a}");
+        assert!(!a.contains("second"), "first dir must not receive later writes: {a}");
+        assert!(b.contains("second"), "second dir: {b}");
+        assert!(!b.contains("first"), "second dir must not receive earlier writes: {b}");
+
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+}

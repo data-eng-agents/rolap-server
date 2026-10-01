@@ -1,0 +1,59 @@
+# Runtime-verification cube: matches the foodmart test cluster exactly.
+# Used to exercise the control plane's L1-L4 path end to end.
+# Tables/columns verified against system.tables and system.columns on
+# foodmart @ 127.0.0.1:8123.
+cube:
+  name: FoodMartSales
+  description: "Store sales facts, one row per store x product x day."
+  datasource: foodmart
+  fact_table: foodmart.sales_fact_1997
+  grain: "one row per store, product and day"
+
+  measures:
+    - name: Store Sales
+      column: store_sales
+      aggregation: sum
+    - name: Unit Sales
+      column: unit_sales
+      aggregation: sum
+    - name: Avg Store Sales
+      calculated: true
+      expression: "[Measures].[Store Sales] / 2"
+
+  dimensions:
+    - name: Product
+      table: foodmart.product
+      join:
+        fact_column: product_id
+        dim_column: product_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Brand
+              column: brand_name
+            - name: Product Name
+              column: product_name
+
+    - name: Time
+      table: foodmart.time_by_day
+      join:
+        fact_column: time_id
+        dim_column: time_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: the_year
+            - name: Quarter
+              column: quarter
+            - name: Month
+              column: month_name
+
+  roles:
+    - name: RegionalManager
+      description: "Sees only their own region's sales."
+      row_security:
+        dimension: Product
+        predicate: "brand_name = 'Acme'"

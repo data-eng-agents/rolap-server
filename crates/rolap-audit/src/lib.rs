@@ -102,99 +102,10 @@ impl QueryLogSink for NoopSink {
 }
 
 #[cfg(feature = "turso")]
-pub use turso_sink::TursoSink;
+mod turso_sink;
 
 #[cfg(feature = "turso")]
-mod turso_sink {
-    use super::*;
-    use ::turso::{Builder, Connection};
-    use tokio::sync::Mutex;
-
-    const SCHEMA: &str = r#"
-        CREATE TABLE IF NOT EXISTS query_log (
-            request_id      TEXT PRIMARY KEY,
-            user_id         TEXT NOT NULL,
-            tenant_id       TEXT,
-            cube            TEXT NOT NULL,
-            mdx_text        TEXT NOT NULL,
-            compiled_sql    TEXT,
-            backend         TEXT,
-            started_at      TEXT NOT NULL,
-            duration_ms     INTEGER,
-            row_count       INTEGER,
-            status          TEXT NOT NULL,
-            error_message   TEXT
-        );
-        CREATE INDEX IF NOT EXISTS query_log_user_started_idx
-            ON query_log (user_id, started_at DESC);
-    "#;
-
-    /// Default control-plane sink: a single embedded database file, no
-    /// server process. `turso::Connection` enforces one shared `Database`
-    /// object per file at the process level, which is exactly the
-    /// single-node assumption this sink is meant for — see the module docs
-    /// for when to reach for `PostgresSink` instead.
-    pub struct TursoSink {
-        conn: Mutex<Connection>,
-    }
-
-    impl TursoSink {
-        /// Opens (creating if needed) the embedded database at `path`,
-        /// e.g. the default `~/.rolap/rolap.db` `rolap init` scaffolds.
-        pub async fn open(path: &str) -> Result<Self, Error> {
-            let db = Builder::new_local(path)
-                .build()
-                .await
-                .map_err(|e| Error::Sink(e.to_string()))?;
-            let conn = db.connect().map_err(|e| Error::Sink(e.to_string()))?;
-
-            for statement in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                conn.execute(statement, ())
-                    .await
-                    .map_err(|e| Error::Sink(e.to_string()))?;
-            }
-
-            Ok(Self {
-                conn: Mutex::new(conn),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl QueryLogSink for TursoSink {
-        async fn record(&self, entry: &QueryLogEntry) -> Result<(), Error> {
-            let conn = self.conn.lock().await;
-            conn.execute(
-                "INSERT INTO query_log \
-                    (request_id, user_id, tenant_id, cube, mdx_text, compiled_sql, \
-                     backend, started_at, duration_ms, row_count, status, error_message) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                (
-                    entry.request_id.to_string(),
-                    entry.user_id.to_string(),
-                    entry.tenant_id.map(|t| t.to_string()),
-                    entry.cube.clone(),
-                    entry.mdx_text.clone(),
-                    entry.compiled_sql.clone(),
-                    entry.backend.clone(),
-                    entry.started_at.to_rfc3339(),
-                    entry.duration_ms,
-                    entry.row_count,
-                    serde_json::to_string(&entry.status).unwrap_or_default(),
-                    entry.error_message.clone(),
-                ),
-            )
-            .await
-            .map_err(|e| Error::Sink(e.to_string()))?;
-            Ok(())
-        }
-
-        // TODO: implement recent_for_user once the row -> QueryLogEntry
-        // deserialization helper is written (straightforward: SELECT ...
-        // WHERE user_id = ?1 ORDER BY started_at DESC LIMIT ?2, then map
-        // turso::Row -> QueryLogEntry column by column).
-    }
-}
+pub use turso_sink::TursoSink;
 
 #[cfg(feature = "postgres")]
 pub use postgres_sink::PostgresSink;

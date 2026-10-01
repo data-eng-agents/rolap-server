@@ -142,6 +142,113 @@ impl DatabaseConnector for FakeConnector {
     }
 }
 
+/// Mimics the ClickHouse **native** protocol, which hands back Arrow `Binary`
+/// for `SELECT name ...` rather than `Utf8`. A reader that only downcasts to
+/// `StringArray` finds nothing here and would report every table as missing.
+struct BinaryConnector {
+    fail: bool,
+}
+
+impl BinaryConnector {
+    fn new() -> Self {
+        Self { fail: false }
+    }
+}
+
+impl Default for BinaryConnector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn binary_batch(values: &[&str]) -> RecordBatch {
+    let mut b = arrow::array::BinaryBuilder::new();
+    for v in values {
+        b.append_value(v.as_bytes());
+    }
+    let arr: ArrayRef = Arc::new(b.finish());
+    RecordBatch::try_new(
+        Arc::new(arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
+            "name",
+            arrow::datatypes::DataType::Binary,
+            false,
+        )])),
+        vec![arr],
+    )
+    .expect("binary record batch")
+}
+
+#[async_trait::async_trait]
+impl DatabaseConnector for BinaryConnector {
+    async fn execute(&self, sql: &str) -> Result<Vec<RecordBatch>, Error> {
+        if self.fail {
+            return Err(Error::Connection("clickhouse: unreachable".to_string()));
+        }
+        // Mirrors GOOD: the cube qualifies its objects as `sales.*`.
+        if sql.contains("system.columns") {
+            let table = between(sql, "table = '").unwrap_or_default();
+            let cols: Vec<&str> = match table {
+                "dim_product" => vec!["id", "category", "subcategory", "name"],
+                "dim_date" => vec!["id", "year", "quarter", "month", "date"],
+                "fact_order_lines" => vec![
+                    "net_amount",
+                    "order_id",
+                    "product_id",
+                    "order_date_id",
+                ],
+                _ => vec![],
+            };
+            return Ok(vec![binary_batch(&cols)]);
+        }
+        if sql.contains("system.tables") {
+            return Ok(vec![binary_batch(&[
+                "fact_order_lines",
+                "dim_product",
+                "dim_date",
+            ])]);
+        }
+        Ok(Vec::new())
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    async fn cancel(&self, _q: &str) -> Result<(), Error> {
+        Err(Error::NotImplemented("fake"))
+    }
+}
+
+/// Returns rows in a column type the reader cannot decode at all, to prove it
+/// surfaces a read failure rather than fabricating "table does not exist".
+struct IntConnector;
+
+impl Default for IntConnector {
+    fn default() -> Self {
+        Self
+    }
+}
+
+#[async_trait::async_trait]
+impl DatabaseConnector for IntConnector {
+    async fn execute(&self, _sql: &str) -> Result<Vec<RecordBatch>, Error> {
+        let arr: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![1i64, 2, 3]));
+        Ok(vec![RecordBatch::try_new(
+            Arc::new(arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
+                "n",
+                arrow::datatypes::DataType::Int64,
+                false,
+            )])),
+            vec![arr],
+        )
+        .expect("int batch")])
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    async fn cancel(&self, _q: &str) -> Result<(), Error> {
+        Err(Error::NotImplemented("fake"))
+    }
+}
+
 const GOOD: &str = r#"cube:
   name: Sales
   description: "Order-line-level sales facts."
@@ -170,7 +277,10 @@ const GOOD: &str = r#"cube:
   roles: []
 "#;
 
-fn catalog_with(connector: FakeConnector) -> PhysicalCatalog {
+fn catalog_with<C>(connector: C) -> PhysicalCatalog
+where
+    C: DatabaseConnector + Send + Sync + 'static,
+{
     PhysicalCatalog::new(Arc::new(connector), "foodmart".to_string())
 }
 
@@ -196,8 +306,42 @@ fn messages(report: &serde_json::Value, level: &str) -> Vec<String> {
 
 // --- L3: semantic model -------------------------------------------------
 
-#[tokio::test]
-async fn l3_reports_missing_grain_with_a_rule_id() {
+    #[tokio::test]
+    async fn l4_decodes_binary_columns() {
+        // The ClickHouse NATIVE protocol returns Arrow Binary for
+        // `SELECT name ...`, not Utf8. A Utf8-only reader silently finds
+        // nothing and reports every table as missing.
+        let report = validate_content(GOOD, "x.yaml", &catalog_with(BinaryConnector::new()))
+            .await;
+        assert_eq!(
+            check(&report, "L4")["passed"], true,
+            "Binary columns must decode: {}",
+            check(&report, "L4")
+        );
+        assert_eq!(report["ok"], true, "{}", report);
+    }
+
+    #[tokio::test]
+    async fn l4_reports_undecodable_columns_instead_of_claiming_missing_tables() {
+        // A non-text column must surface as "cannot read", never as
+        // "table does not exist" — that would blame the user's schema for our
+        // own decoding failure.
+        let report =
+            validate_content(GOOD, "x.yaml", &catalog_with(IntConnector::default())).await;
+        assert_eq!(report["degraded"], true, "unreadable catalog degrades");
+        let msgs = messages(&report, "L4");
+        assert!(
+            msgs.iter().any(|m| m.contains("cannot read catalog result")),
+            "expected a read failure, got {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("does not exist")),
+            "must not fabricate missing-table errors: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn l3_reports_missing_grain_with_a_rule_id() {
     let bad = GOOD.replace("  grain: \"one row per order line\"\n", "");
     let report = validate_content(&bad, "x.yaml", &catalog_with(FakeConnector::new())).await;
     assert_eq!(report["ok"], false);

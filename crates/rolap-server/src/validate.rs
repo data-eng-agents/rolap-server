@@ -63,15 +63,17 @@ impl PhysicalCatalog {
         if !is_safe_ident(schema) {
             return Err(format!("unsafe schema identifier: {schema}"));
         }
-        let sql = format!(
-            "SELECT name FROM system.tables WHERE database = '{schema}' FORMAT TabSeparated"
-        );
+        // No FORMAT clause: this goes over the ClickHouse *native* protocol,
+        // which has its own typed serialization. Appending
+        // `FORMAT TabSeparated` makes the driver return untyped text, so the
+        // column no longer downcasts to Utf8 and every lookup comes back empty.
+        let sql = format!("SELECT name FROM system.tables WHERE database = '{schema}'");
         let batches = self
             .connector
             .execute(&sql)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(collect_first_string_column(&batches))
+        collect_first_string_column(&batches)
     }
 
     /// Column names present for `schema.table`, or `None` when unreachable.
@@ -79,38 +81,84 @@ impl PhysicalCatalog {
         if !is_safe_ident(schema) || !is_safe_ident(table) {
             return Err(format!("unsafe table identifier: {schema}.{table}"));
         }
+        // See `tables`: no FORMAT clause on the native protocol.
         let sql = format!(
-            "SELECT name FROM system.columns WHERE database = '{schema}' AND table = '{table}' FORMAT TabSeparated"
+            "SELECT name FROM system.columns WHERE database = '{schema}' AND table = '{table}'"
         );
         let batches = self
             .connector
             .execute(&sql)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(collect_first_string_column(&batches))
+        collect_first_string_column(&batches)
     }
 }
 
-/// Pull the first string column out of every returned batch.
-fn collect_first_string_column(batches: &[arrow::record_batch::RecordBatch]) -> BTreeSet<String> {
-    use arrow::array::StringArray;
+/// Pull the first string-like column out of every returned batch.
+///
+/// The ClickHouse **native** protocol does not always hand back `Utf8`:
+/// `SELECT name FROM system.tables` arrives as Arrow `Binary`. Both shapes are
+/// therefore decoded, because assuming `Utf8` made every lookup come back empty
+/// and L4 reported tables that demonstrably existed as missing.
+///
+/// Returns an error when rows came back but none could be decoded. Reporting
+/// that as "table does not exist" would be a false negative: it would blame
+/// the user's schema for what is actually our own decoding failure.
+fn collect_first_string_column(
+    batches: &[arrow::record_batch::RecordBatch],
+) -> Result<BTreeSet<String>, String> {
+    use arrow::array::{BinaryArray, LargeBinaryArray, StringArray};
     let mut out = BTreeSet::new();
+    let mut rows_seen = 0usize;
+    let mut decoded_any = false;
+
+    let mut push = |v: &str, out: &mut BTreeSet<String>| {
+        let v = v.trim();
+        if !v.is_empty() {
+            out.insert(v.to_string());
+        }
+    };
+
     for batch in batches {
         if batch.num_columns() == 0 {
             continue;
         }
-        if let Some(col) = batch.column(0).as_any().downcast_ref::<StringArray>() {
-            // arrow 57's StringArray is a GenericByteArray, so the row count
-            // comes from the batch and values are read with `value(i)`.
+        rows_seen += batch.num_rows();
+        let col = batch.column(0);
+        if let Some(s) = col.as_any().downcast_ref::<StringArray>() {
+            decoded_any = true;
             for i in 0..batch.num_rows() {
-                let v = col.value(i).trim();
-                if !v.is_empty() {
-                    out.insert(v.to_string());
+                push(s.value(i), &mut out);
+            }
+        } else if let Some(b) = col.as_any().downcast_ref::<BinaryArray>() {
+            decoded_any = true;
+            for i in 0..batch.num_rows() {
+                // Catalog names are UTF-8 text; skip anything that is not,
+                // rather than lossily replacing bytes.
+                if let Ok(s) = std::str::from_utf8(b.value(i)) {
+                    push(s, &mut out);
+                }
+            }
+        } else if let Some(b) = col.as_any().downcast_ref::<LargeBinaryArray>() {
+            decoded_any = true;
+            for i in 0..batch.num_rows() {
+                if let Ok(s) = std::str::from_utf8(b.value(i)) {
+                    push(s, &mut out);
                 }
             }
         }
     }
-    out
+
+    if rows_seen > 0 && !decoded_any {
+        let got = batches
+            .first()
+            .map(|b| b.schema().field(0).data_type().to_string())
+            .unwrap_or_else(|| "no columns".to_string());
+        return Err(format!(
+            "cannot read catalog result: expected a Utf8 or Binary column, got {got}"
+        ));
+    }
+    Ok(out)
 }
 
 fn err_at(line: usize, message: String, severity: &str) -> Value {

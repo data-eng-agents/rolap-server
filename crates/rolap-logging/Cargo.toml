@@ -1,0 +1,15 @@
+[package]
+name = "rolap-logging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Centralized operational logging: one daily-rotated JSON-lines sink shared by every rolap binary. Deliberately separate from the rolap-audit chain."
+
+[dependencies]
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-appender = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]

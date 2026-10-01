@@ -18,12 +18,15 @@ pub use rolap_xmla::routes::AppState;
 /// Load the semantic model from a schema file path (env `ROLAP_SCHEMA`,
 /// default `schemas/examples/sales_cube.yaml`).
 pub fn load_model() -> anyhow::Result<SemanticModel> {
-    let path = std::env::var("ROLAP_SCHEMA")
-        .unwrap_or_else(|_| "schemas/examples/sales_cube.yaml".to_string());
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| anyhow::anyhow!("cannot read schema {path}: {e}"))?;
-    let model = SemanticModel::load_str(&text, &path)
-        .map_err(|e| anyhow::anyhow!("schema {path} failed validation: {e}"))?;
+    load_model_from(&rolap_xmla::routes::default_schema_path())
+}
+
+/// Load a semantic model from an explicit path.
+pub fn load_model_from(path: &std::path::Path) -> anyhow::Result<SemanticModel> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("cannot read schema {}: {e}", path.display()))?;
+    let model = SemanticModel::load_str(&text, &path.display().to_string())
+        .map_err(|e| anyhow::anyhow!("schema {} failed validation: {e}", path.display()))?;
     Ok(model)
 }
 
@@ -44,8 +47,8 @@ pub fn clickhouse_connector() -> anyhow::Result<ClickHouseConnector> {
 pub fn app_state() -> anyhow::Result<AppState> {
     let model = load_model()?;
     let connector = clickhouse_connector()?;
-    Ok(AppState {
-        model,
-        connector: Arc::new(connector),
-    })
+    Ok(AppState::new(
+        Arc::new(model),
+        Arc::new(connector),
+    ))
 }

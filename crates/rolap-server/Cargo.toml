@@ -25,3 +25,11 @@ rolap-cache = { path = "../rolap-cache" }
 rolap-governor = { path = "../rolap-governor" }
 rolap-license = { path = "../rolap-license" }
 rolap-audit = { path = "../rolap-audit" }
+
+[dev-dependencies]
+# Test fakes implement DatabaseConnector, which names arrow types; async_trait
+# generates the impl.
+arrow = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+axum = { workspace = true }

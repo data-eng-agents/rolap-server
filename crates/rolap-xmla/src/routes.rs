@@ -5,7 +5,9 @@
 //! server-side sessions (the eMondrian session race in `test-workspace`
 //! is the cautionary tale). See `PLAN.md` Step 3.4 and `SPEC.md` §1.4.
 
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use axum::{
     body::Body,
@@ -21,10 +23,102 @@ use rolap_semantic::SemanticModel;
 use crate::{discover, execute};
 
 /// Shared state: the semantic model + the connector (one per deployment).
+///
+/// The model sits behind an [`RwLock`] so the control plane can reload it
+/// without a restart. **Callers must use [`AppState::model_snapshot`]**, which
+/// clones the model and drops the guard: a `RwLockReadGuard` is `!Send`, so
+/// holding one across the `.await` inside `execute_handler` -> `run_mdx` ->
+/// `connector.execute()` would not compile (and would be a deadlock if it
+/// could). Models are small metadata, so a clone per request is cheap.
+/// See `DESKTOP_SPEC.md` §2.
 #[derive(Clone)]
 pub struct AppState {
-    pub model: SemanticModel,
-    pub connector: Arc<dyn DatabaseConnector + Send + Sync>,
+    model: Arc<RwLock<SemanticModel>>,
+    connector: Arc<dyn DatabaseConnector + Send + Sync>,
+    schema_path: PathBuf,
+    started_at: Instant,
+}
+
+impl AppState {
+    /// Build state for a freshly loaded model.
+    pub fn new(
+        model: Arc<SemanticModel>,
+        connector: Arc<dyn DatabaseConnector + Send + Sync>,
+    ) -> Self {
+        Self::from_parts(model, connector, default_schema_path(), Instant::now())
+    }
+
+    /// Build state with an explicit schema path and start time (tests).
+    pub fn from_parts(
+        model: Arc<SemanticModel>,
+        connector: Arc<dyn DatabaseConnector + Send + Sync>,
+        schema_path: PathBuf,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            model: Arc::new(RwLock::new((*model).clone())),
+            connector,
+            schema_path,
+            started_at,
+        }
+    }
+
+    /// Build state around an existing lock. Production goes through
+    /// [`AppState::new`]; this exists so tests can exercise lock-poison
+    /// recovery without manufacturing a poisoned lock by other means.
+    pub fn from_lock(
+        model: Arc<RwLock<SemanticModel>>,
+        connector: Arc<dyn DatabaseConnector + Send + Sync>,
+    ) -> Self {
+        Self {
+            model,
+            connector,
+            schema_path: default_schema_path(),
+            started_at: Instant::now(),
+        }
+    }
+
+    /// Clone the model out of the lock. **Never hold the guard past this call.**
+    ///
+    /// Poisoning is tolerated: a panic in an unrelated task must not take down
+    /// Discover/Execute, both of which are read-only with respect to the model.
+    pub fn model_snapshot(&self) -> SemanticModel {
+        self.model
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Swap in a new model. The caller is responsible for having validated it —
+    /// reload must never install a model that failed to parse.
+    pub fn replace_model(&self, model: SemanticModel) {
+        *self
+            .model
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = model;
+    }
+
+    pub fn connector(&self) -> &Arc<dyn DatabaseConnector + Send + Sync> {
+        &self.connector
+    }
+
+    /// Schema file this server loaded, and the source for reload.
+    pub fn schema_path(&self) -> &Path {
+        &self.schema_path
+    }
+
+    /// Server uptime, for `/server/info`.
+    pub fn uptime(&self) -> std::time::Duration {
+        self.started_at.elapsed()
+    }
+}
+
+/// Default schema path: `ROLAP_SCHEMA`, else the shipped example.
+pub fn default_schema_path() -> PathBuf {
+    PathBuf::from(
+        std::env::var("ROLAP_SCHEMA")
+            .unwrap_or_else(|_| "schemas/examples/sales_cube.yaml".to_string()),
+    )
 }
 
 /// Build the XMLA router.
@@ -66,7 +160,8 @@ pub async fn handle_xmla(
 async fn discover_handler(state: AppState, body: String) -> Response<Body> {
     let request_type = extract_tag(&body, "RequestType").unwrap_or_default();
     let restrictions = extract_restrictions(&body);
-    match discover::rowset(&state.model, &request_type, &restrictions) {
+    let model = state.model_snapshot();
+    match discover::rowset(&model, &request_type, &restrictions) {
         Ok(rowset) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/xml")
@@ -83,8 +178,11 @@ async fn discover_handler(state: AppState, body: String) -> Response<Body> {
 async fn execute_handler(state: AppState, body: String) -> Response<Body> {
     let statement = extract_tag(&body, "Statement").unwrap_or_default();
     let session = std::collections::BTreeMap::new();
+    // Snapshot the model and drop the lock BEFORE the await below: run_mdx
+    // awaits the connector, and a guard held across it is !Send.
+    let model = state.model_snapshot();
     match execute::run_mdx(
-        &state.model,
+        &model,
         state.connector.as_ref(),
         &statement,
         None,

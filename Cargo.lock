@@ -5108,6 +5108,8 @@ name = "rolap-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrow",
+ "async-trait",
  "axum",
  "rolap-audit",
  "rolap-cache",
@@ -5119,6 +5121,7 @@ dependencies = [
  "rolap-semantic",
  "rolap-sql",
  "rolap-xmla",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

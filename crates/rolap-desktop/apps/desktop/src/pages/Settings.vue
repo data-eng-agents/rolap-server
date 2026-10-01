@@ -1,6 +1,6 @@
 ﻿<script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { Server, Database, Save, RefreshCw, Wifi, WifiOff, Trash2, Palette, Moon, Sun, Monitor } from '@lucide/vue'
+import { Server, Database, Save, RefreshCw, Trash2 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
@@ -37,12 +37,27 @@ const saveSettings = async () => {
 const testConnection = async () => {
   testing.value = true
   try {
-    const res = await invoke<{ version: string; backend: string; databases: string[]; queries_executed: number; active_db?: string }>('get_server_settings', {})
-    version.value = res.version
-    backend.value = res.backend
-    databases.value = res.databases
-    queriesExecuted.value = res.queries_executed
+    // Config-only fields (url, databases, active_db) are read locally. Version
+    // and backend come from the server, and are best-effort: if the control
+    // plane is unreachable we still want the configured databases listed
+    // rather than the whole panel blowing up on a missing field.
+    const res = await invoke<{
+      url?: string
+      databases?: string[]
+      active_db?: string
+    }>('get_server_settings', {})
+
+    databases.value = res.databases ?? []
     activeDb.value = res.active_db || ''
+
+    try {
+      const info = await invoke<Record<string, unknown>>('get_server_info', {})
+      version.value = String(info.version ?? info.server_version ?? 'unknown')
+      backend.value = String(info.backend ?? info.engine ?? 'unknown')
+    } catch {
+      version.value = 'unknown'
+      backend.value = 'unknown'
+    }
     toast.success('Connected')
   } catch {
     version.value = 'unknown'

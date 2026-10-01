@@ -234,6 +234,21 @@ const onKeydown = (e: KeyboardEvent) => {
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   await store.loadFiles()
+
+  // Preload the current schema instead of making the user pick one. Without
+  // this the page opens empty ("Select a schema file on the left") and the
+  // Current schema strip has nothing to show, which reads as a broken page
+  // rather than an empty one. Keeps whatever was already active (the store
+  // survives navigation), so this only fires on a cold visit.
+  if (!store.activePath && store.files.length > 0) {
+    try {
+      await store.selectFile(store.files[0].path)
+    } catch {
+      // An unreadable first file should not block the rest of the list.
+      toast.error('Could not open the first schema file')
+    }
+  }
+
   editorContent.value = activeFile.value?.content ?? ''
 })
 

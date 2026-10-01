@@ -488,13 +488,29 @@ fn summarize_errors(report: &serde_json::Value) -> String {
 }
 
 /// Current OlapAssistServer endpoint settings.
+///
+/// This is a pure config read - it does no I/O, so it stays usable when the
+/// server is down. The Settings page previously also expected `version` and
+/// `backend` here, which this command never returned; reading them made the
+/// whole panel throw on `databases.length`. Version/backend are server-derived
+/// and now come from `get_server_info` instead, with the page degrading to
+/// "unknown" when the server is unreachable.
 #[tauri::command]
 pub fn get_server_settings(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let config = state
         .assist_config
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
-    Ok(serde_json::json!({ "url": config.server_url() }))
+    let databases: Vec<&str> = config.databases.iter().map(|d| d.name.as_str()).collect();
+    let active_db = config
+        .active_database()
+        .map(|d| d.name.clone())
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "url": config.server_url(),
+        "databases": databases,
+        "active_db": active_db,
+    }))
 }
 
 /// Update the OlapAssistServer endpoint and persist to OlapAssist.yaml.

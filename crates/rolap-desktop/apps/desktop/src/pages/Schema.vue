@@ -1,8 +1,8 @@
 ﻿<script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import {
   FileText, Save, RefreshCw, CheckCircle, History, Plus, Search,
-  AlertTriangle, XCircle, Upload, Copy,
+  AlertTriangle, XCircle, Upload, Copy, Box, SquareDimensions, GitBranch, Database,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -23,6 +23,66 @@ const editorContent = ref('')
 const showArchive = ref(false)
 const confirmDiscard = ref(false)
 const pendingPath = ref<string | null>(null)
+
+/**
+ * "Current schema" summary. Reuses get_cube_graph (the same command the XMLA
+ * Cube Graph tab uses) so this panel and the graph can never disagree about
+ * what is loaded. Notes come back for things that could not be resolved
+ * (e.g. a ref dimension whose owning schema is not loaded), which we surface
+ * rather than silently dropping.
+ */
+interface ModelCube {
+  id?: string
+  name?: string
+  factTable?: string
+  grain?: string
+  measures?: Array<{ name?: string }>
+}
+interface ModelDim {
+  id?: string
+  name?: string
+  table?: string
+  ref?: string
+}
+
+const modelLoading = ref(false)
+const modelNote = ref<string | null>(null)
+const modelCubes = ref<ModelCube[]>([])
+const modelDims = ref<ModelDim[]>([])
+const modelJoins = ref<number>(0)
+
+const loadModel = async (path: string | null | undefined) => {
+  if (!path) {
+    modelCubes.value = []
+    modelDims.value = []
+    modelJoins.value = 0
+    modelNote.value = null
+    return
+  }
+  modelLoading.value = true
+  try {
+    const graph = await invoke<{
+      cubes?: ModelCube[]
+      dimensions?: ModelDim[]
+      edges?: unknown[]
+      notes?: Array<{ message: string }>
+    }>('get_cube_graph', { path })
+    modelCubes.value = graph.cubes ?? []
+    modelDims.value = graph.dimensions ?? []
+    modelJoins.value = (graph.edges ?? []).length
+    const notes = (graph.notes ?? []).map((n) => n.message).filter(Boolean)
+    modelNote.value = notes.length ? notes.join(' · ') : null
+  } catch (e: any) {
+    modelCubes.value = []
+    modelDims.value = []
+    modelJoins.value = 0
+    modelNote.value = String(e?.message ?? e)
+  } finally {
+    modelLoading.value = false
+  }
+}
+
+watch(() => store.activePath, loadModel, { immediate: true })
 
 const filteredFiles = computed(() =>
   store.files.filter((f) => f.name.toLowerCase().includes(search.value.toLowerCase())),
@@ -210,6 +270,59 @@ onUnmounted(() => {
         </Button>
       </div>
     </div>
+
+    <Card v-if="activeFile" class="p-3">
+      <div class="flex items-start gap-4 flex-wrap">
+        <div class="min-w-0">
+          <div class="text-xs text-muted-foreground">Current schema</div>
+          <div class="text-sm font-medium truncate flex items-center gap-2">
+            <FileText class="h-3.5 w-3.5 flex-shrink-0" />
+            {{ activeFile.name }}
+            <span v-if="activeFile.dirty" class="text-xs text-yellow-500">(unsaved)</span>
+          </div>
+          <div class="text-xs text-muted-foreground font-mono truncate">{{ activeFile.path }}</div>
+        </div>
+
+        <div class="flex items-center gap-4 flex-wrap text-xs ml-auto">
+          <span class="flex items-center gap-1.5">
+            <Box class="h-3.5 w-3.5 text-muted-foreground" />
+            <span class="font-medium">{{ modelCubes.length }}</span> cube(s)
+          </span>
+          <span class="flex items-center gap-1.5">
+            <SquareDimensions class="h-3.5 w-3.5 text-muted-foreground" />
+            <span class="font-medium">{{ modelDims.length }}</span> dimension(s)
+          </span>
+          <span class="flex items-center gap-1.5">
+            <GitBranch class="h-3.5 w-3.5 text-muted-foreground" />
+            <span class="font-medium">{{ modelJoins }}</span> join(s)
+          </span>
+          <span v-if="modelLoading" class="text-muted-foreground">loading…</span>
+        </div>
+      </div>
+
+      <div v-if="modelCubes.length || modelNote" class="mt-3 pt-3 border-t space-y-1.5">
+        <div v-for="c in modelCubes" :key="c.id ?? c.name" class="flex items-start gap-2 text-xs">
+          <Box class="h-3.5 w-3.5 mt-0.5 text-muted-foreground flex-shrink-0" />
+          <div class="min-w-0">
+            <span class="font-medium">{{ c.name }}</span>
+            <span class="text-muted-foreground font-mono ml-1.5">{{ c.factTable }}</span>
+            <span v-if="c.grain" class="text-muted-foreground ml-1.5">grain: {{ c.grain }}</span>
+            <span v-if="c.measures?.length" class="text-muted-foreground ml-1.5">
+              {{ c.measures.length }} measure(s)
+            </span>
+          </div>
+        </div>
+        <p v-if="modelNote" class="text-xs text-yellow-600 flex items-start gap-1.5">
+          <AlertTriangle class="h-3.5 w-3.5 mt-0.5 flex-shrink-0" />
+          <span>{{ modelNote }}</span>
+        </p>
+      </div>
+
+      <div v-else-if="!modelLoading" class="mt-3 pt-3 border-t text-xs text-muted-foreground flex items-center gap-1.5">
+        <Database class="h-3.5 w-3.5" />
+        No cubes declared in this file yet.
+      </div>
+    </Card>
 
     <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
       <Card class="lg:col-span-1">

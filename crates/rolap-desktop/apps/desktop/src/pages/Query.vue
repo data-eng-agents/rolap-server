@@ -509,7 +509,7 @@ onUnmounted(() => {
             </tbody>
           </table>
           <div v-if="truncatedRowCount > 0" class="px-3 py-2 text-xs text-muted-foreground">
-            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab.result.rows.length }} rows — download CSV for the full result.
+            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows — download CSV for the full result.
           </div>
         </div>
         <div v-if="activeTab?.result" class="flex h-7 items-center justify-between border-t px-3 text-xs text-muted-foreground">

@@ -41,6 +41,23 @@ export interface SavedQuery {
 
 const STORAGE_KEY = 'olapassist_query_workspace'
 
+/**
+ * Cheap change signatures for persistence.
+ *
+ * These read only the fields that are actually written to localStorage. In
+ * particular they must never touch `tab.result` — reading it would re-introduce
+ * the deep-traversal freeze documented at the watcher below. Exported so the
+ * "does not read rows" property is unit-testable (see queryTabs.test.ts).
+ */
+export const tabSignature = (t: QueryTab): string =>
+  `${t.id} ${t.title} ${t.mdx} ${t.lastExecutedMdx} ${t.executedAt}`
+
+export const historySignature = (h: HistoryEntry): string =>
+  `${h.executedAt} ${h.rowCount} ${h.success}`
+
+export const savedSignature = (q: SavedQuery): string =>
+  `${q.id} ${q.name} ${q.updatedAt} ${q.pinned} ${q.mdx}`
+
 function generateId(): string {
   return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 }
@@ -254,7 +271,18 @@ export const useQueryTabsStore = defineStore('queryTabs', () => {
     }, 500)
   }
 
-  watch([tabs, activeTabId, history, savedQueries], scheduleSave, { deep: true })
+  // Watch cheap signatures, NOT `tabs` with `deep: true`.
+  //
+  // A deep watcher on `tabs` traverses every property of every tab, which
+  // includes each result grid's full `rows` array. After a query runs, every
+  // later mutation (opening an example, typing in Monaco) re-walked all those
+  // cells on the main thread and froze the page, even though `snapshot()`
+  // deliberately persists no result data. These signatures touch only the
+  // fields that are actually written to localStorage.
+  watch(() => tabs.value.map(tabSignature).join(''), scheduleSave)
+  watch(activeTabId, scheduleSave)
+  watch(() => history.value.map(historySignature).join(''), scheduleSave)
+  watch(() => savedQueries.value.map(savedSignature).join(''), scheduleSave)
 
   return {
     tabs,
@@ -270,6 +298,7 @@ export const useQueryTabsStore = defineStore('queryTabs', () => {
     updateTabMdx,
     renameTab,
     setTabRunning,
+    cancelExecution,
     setTabResult,
     addHistory,
     clearHistory,

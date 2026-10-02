@@ -113,11 +113,18 @@ impl AppState {
     }
 }
 
-/// Default schema path: `ROLAP_SCHEMA`, else the shipped example.
+/// Default schema path: `ROLAP_SCHEMA`, else the runtime-verified example.
+///
+/// The default is foodmart_cube.yaml, not its sibling sales_cube.yaml, because
+/// only the former matches a real database: its tables and columns exist in the
+/// foodmart test cluster. The sales example is illustrative and points at a
+/// `sales` database that does not exist, so loading it made every query fail at
+/// execution with "Database sales does not exist" - even MDX that named real
+/// measures - which reads as a query bug rather than a configuration one.
 pub fn default_schema_path() -> PathBuf {
     PathBuf::from(
         std::env::var("ROLAP_SCHEMA")
-            .unwrap_or_else(|_| "schemas/examples/sales_cube.yaml".to_string()),
+            .unwrap_or_else(|_| "schemas/examples/foodmart_cube.yaml".to_string()),
     )
 }
 

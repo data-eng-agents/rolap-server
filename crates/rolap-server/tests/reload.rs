@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rolap_semantic::SemanticModel;
-use rolap_xmla::routes::AppState;
+use rolap_xmla::routes::{default_schema_path, AppState};
 
 /// Minimal connector stub: validation and reload never touch a datasource, so
 /// every operation here fails loudly if it is ever reached.
@@ -194,9 +194,18 @@ fn invalid_reload_is_rejected_before_touching_the_live_model() {
 fn schema_path_and_uptime_are_exposed_for_server_info() {
     let a = SemanticModel::load_str(CUBE_A, "a.yaml").unwrap();
     let state = AppState::new(Arc::new(a), Arc::new(NeverUsed));
+    // Asserted against the function rather than a literal: this used to pin
+    // "schemas/examples/sales_cube.yaml", and when the default moved to the
+    // runtime-verified foodmart cube the assertion failed - which is how the
+    // drift between the default schema and the shipped MDX examples was caught.
+    // A literal here would just be a second place to forget to update.
+    assert_eq!(state.schema_path(), default_schema_path());
+    // The default must be the cube that actually exists against the live
+    // ClickHouse. sales_cube.yaml points at a `sales` database that is not
+    // created, so every default query answered "Database sales does not exist".
     assert_eq!(
-        state.schema_path(),
-        std::path::Path::new("schemas/examples/sales_cube.yaml")
+        default_schema_path(),
+        std::path::Path::new("schemas/examples/foodmart_cube.yaml")
     );
     assert!(state.uptime().as_secs() < Duration::from_secs(60).as_secs());
 }

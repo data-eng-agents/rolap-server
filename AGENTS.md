@@ -290,13 +290,80 @@ Raw commands still work; the prefix for Rust is
 ### Desktop E2E
 
 `crates/rolap-desktop/apps/desktop/e2e/` holds regression tests for the bugs the
-centralized log caught. The app is a Tauri shell, so the suite installs a fake
-`window.__TAURI_INTERNALS__.invoke` and runs the real components in a browser.
-It serves a **built** bundle rather than the dev server, on port 1421, with
-Monaco stubbed (otherwise it wedges the browser's main thread) — see
-`playwright.config.ts`. When a component throws during render, read the log
-first (§ Centralized logging), then add a test here: that is the failure mode
-these tests exist for.
+centralized log caught, organized as journeys rather than one flat spec per page:
+
+- `e2e/harness/ipc.ts` — the fake Tauri IPC bridge. It records every command,
+  its arguments and its outcome, plus console errors, unhandled rejections, and
+  everything forwarded to `log_frontend_event`. Failures are JSON-safe data
+  (`fails('...')`) because `addInitScript` serializes its argument — a real
+  `Error` would arrive as `{}` and the command would resolve instead of
+  rejecting, silently inverting the test.
+- `e2e/harness/fixtures.ts` — named backend states (`populated`,
+  `connection-probe-fails`). A journey starts from a state, not from inline
+  JSON, so a test reads as a situation. `withFixture` overrides one command
+  without leaving everything else undefined.
+- `e2e/harness/journey.ts` — `startJourney`, `openPage` (waits on a real invoke
+  rather than a timeout, so assertions never race the app's first data load),
+  and the shared invariants: `assertJourneyInvariants`,
+  `assertErrorWasLogged`, `assertNoSecretLeaked`.
+- `e2e/journeys/*.spec.ts` — one spec per user area, numbered `J<n>`, each test
+  ending in the shared invariants so a failure names the journey that broke.
+
+The app is a Tauri shell, so the suite runs the real components in a browser
+against that fake bridge. It serves a **built** bundle rather than the dev
+server, on port 1421. Monaco is stubbed by default for determinism; run the
+same suite with `OLAP_E2E_MONACO=` (empty) to exercise the real editor — that
+is the check that found the Query example freeze, and it is the one to repeat
+when editor behaviour changes.
+
+When a component throws during render, read the log first (§ Centralized
+logging), then add a test here: that is the failure mode these tests exist for.
+
+### Starting the desktop app with the Tauri CLI
+
+The Tauri CLI is installed in the frontend workspace
+(`@tauri-apps/cli` 2.12.x), and `tauri.conf.json` lives one level up in
+`crates/rolap-desktop/`. Run the CLI from there:
+
+```powershell
+# Dev: runs `npm run dev` (Vite on :1420) then opens the window against devUrl.
+cd crates/rolap-desktop
+npx --prefix apps/desktop tauri dev
+
+# Release build + installers.
+npx --prefix apps/desktop tauri build
+
+# Debug binary without bundling installers - the fastest way to prove the
+# config, frontendDist and Rust build all line up.
+npx --prefix apps/desktop tauri build --debug --no-bundle
+
+# Environment / version report.
+npx --prefix apps/desktop tauri info
+```
+
+Two traps in that config, both fixed here and worth knowing before changing it
+again:
+
+- **The hooks run with CWD set to `apps/desktop`,** not the config directory.
+  So `beforeDevCommand`/`beforeBuildCommand` must be bare `npm run dev` /
+  `npm run build`. `npm --prefix apps\desktop ...` double-nests and fails with
+  ENOENT; `cd apps\desktop && ...` is not interpreted as a shell here; and
+  `pnpm --dir` fails to canonicalize.
+- **`frontendDist` is resolved relative to `tauri.conf.json`,** so it is
+  `apps/desktop/dist`. It was `../apps/desktop/dist`, which pointed one level
+  above the real bundle.
+- The frontend is an **npm** project (`package-lock.json`). Do not reintroduce
+  `pnpm` here: it creates its own lockfile and store alongside the npm ones.
+
+Verified: `tauri info` reports the corrected `frontendDist`, and
+`tauri build --debug --no-bundle` gets past the hook (Vite built) into the Rust
+compile. A full `tauri build` was not observed to finish on this machine — cargo
+stalled with no compiler children, an environment issue unrelated to the config,
+so treat that one as unverified rather than assume it.
+
+`scripts/rolap-start.ps1` remains the better entry point for day-to-day work —
+it also brings up ClickHouse, rolap-server and Vite in the right order. Use the
+CLI directly when you specifically want Tauri's own dev loop or an installer.
 
 ## Future work (desktop query console)
 

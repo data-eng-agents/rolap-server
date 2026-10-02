@@ -109,26 +109,24 @@ export const RESPONSES: Record<string, unknown> = {
 
   // --- query ----------------------------------------------------------------
   /**
-   * The Query page's example MDX references `[Measures].[Unit Sales]`, which the
-   * loaded cube does not define, so every example run comes back as
-   * `Failed to resolve: unknown member ...`. That string is what the UI shows
-   * and - before the cmd_err fix - was the *only* place it existed: nothing
-   * reached the log.
+   * The Query page's examples target the default cube, FoodMartSales, grouped
+   * by `[Product].[Brand]`, so the mock answers with that shape.
    *
-   * `execute_mdx` therefore rejects. The mock is data, so per-command
-   * behaviour lives in the test via installFailingCommand below.
+   * `execute_mdx` resolves here so a journey can assert the success path
+   * (result grid, row count). The rejection path is per-journey behaviour and
+   * lives in the test, via `fails(...)` - see e2e/journeys/query.spec.ts.
    */
   execute_mdx: {
     columns: [
-      { name: 'Product Family', type: 'string' },
+      { name: 'Brand', type: 'string' },
       { name: 'Unit Sales', type: 'number' },
     ],
     // QueryResultJson.rows is Vec<Vec<Value>>, so a row is a positional array -
     // not an object with named cells. Query.vue maps the snake_case wire shape
     // to its camelCase result, which is why rowCount/executionTimeMs work.
     rows: [
-      ['Produce', 286],
-      ['Meat', 152],
+      ['Buchanan', 286],
+      ['Flair', 152],
     ],
     row_count: 2,
     elapsed_ms: 12,

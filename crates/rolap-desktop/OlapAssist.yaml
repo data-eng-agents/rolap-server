@@ -20,4 +20,11 @@ databases:
     password: rolap
     database: foodmart
     # Optional: semantic model / schema file to load on the server.
-    schema: schemas/examples/sales_cube.yaml
+    #
+    # foodmart_cube.yaml is the runtime-verified cube: its tables and columns
+    # match the foodmart test cluster exactly, so L4 physical validation passes
+    # against live ClickHouse. The sibling sales_cube.yaml is illustrative only
+    # (it points at a `sales` database that does not exist), so loading it made
+    # every query fail with "Database sales does not exist" even when the MDX
+    # named real measures.
+    schema: schemas/examples/foodmart_cube.yaml

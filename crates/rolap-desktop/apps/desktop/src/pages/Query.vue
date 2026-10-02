@@ -24,30 +24,28 @@ const historyPageSize = 20
 
 const examples = [
   {
-    name: 'Unit Sales by Product Family (Q1 1997)',
+    name: 'Unit Sales by Brand',
     mdx: `SELECT
   {[Measures].[Unit Sales]} ON COLUMNS,
-  {[Product].[Product Family].Members} ON ROWS
-FROM [Sales]
-WHERE ([Time].[1997].[Q1])`
+  {[Product].[Brand].Members} ON ROWS
+FROM [FoodMartSales]`
   },
   {
-    name: 'Unit Sales by Product Category & Store (Q1-Q2 1997)',
+    name: 'Unit and Store Sales by Brand and Quarter',
     mdx: `SELECT
   {[Measures].[Unit Sales], [Measures].[Store Sales]} ON COLUMNS,
   CROSSJOIN(
-    {[Product].[Product Category].Members},
-    {[Store].[Store Name].Members}
+    {[Product].[Brand].Members},
+    {[Time].[Quarter].Members}
   ) ON ROWS
-FROM [Sales]
-WHERE ({[Time].[1997].[Q1], [Time].[1997].[Q2]})`
+FROM [FoodMartSales]`
   },
   {
-    name: 'Store Sales by Region',
+    name: 'Store Sales by Year',
     mdx: `SELECT
   {[Measures].[Store Sales]} ON COLUMNS,
-  {[Store].[Store Region].Members} ON ROWS
-FROM [Sales]`
+  {[Time].[Year].Members} ON ROWS
+FROM [FoodMartSales]`
   }
 ]
 

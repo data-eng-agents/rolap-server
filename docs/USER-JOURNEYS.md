@@ -1,0 +1,192 @@
+# User journey map — OlapAssist Studio
+
+Audience for this map: a **chief data engineer** who uses this to put a semantic
+layer in front of ClickHouse, and who has to hand the result to two clients that
+do not care about our UI at all — **Excel** and **Power BI**.
+
+That framing drives the ordering. A CDE's day is a sequence of jobs, and the
+questions are always the same: *what is loaded, does it validate against the real
+database, does my query work, and why did it fail.* Everything else is secondary.
+
+Each journey below is marked with its state:
+
+| Mark | Meaning |
+|---|---|
+| ✅ | Covered by a journey spec in `e2e/journeys/` |
+| ⚠️ | Partially covered, or covered only by an older flat spec in `e2e/regressions.spec.ts` |
+| ❌ | **Not covered at all** — and, where noted, the feature is unreachable |
+
+---
+
+## 1. Getting oriented
+
+| # | Journey | State |
+|---|---|---|
+| 1 | Land on the dashboard and see the *real* server state, database count, cube count and active connection | ✅ J1.1 |
+| 2 | See the server is **Offline** and find out why, in the log, not just a grey tile | ✅ J1.3 |
+| 3 | Navigate between all seven areas and always know where you are | ✅ J3.1 |
+| 4 | Jump back up the trail from a sub-view (e.g. XMLA → Cube Graph → back) | ✅ J3.2 |
+| 5 | Reach the Logs page from anywhere via the header bug icon and the badge count | ⚠️ flat spec only |
+| 6 | Reach **every** page from the Ctrl+K command palette | ❌ `/#/logs` is missing from the palette |
+
+## 2. Connecting to the warehouse
+
+| # | Journey | State |
+|---|---|---|
+| 7 | Add a ClickHouse connection with host/port/user/password/database | ✅ J5.1 |
+| 8 | Be told what is missing instead of saving a half-built connection | ✅ J5.2 |
+| 9 | Probe a connection and get a trustworthy reachable/unreachable verdict | ✅ J5.4 |
+| 10 | See a failed probe explained **and logged**, with no password in either | ✅ J5.5 |
+| 11 | **Edit** an existing connection and have it persist | ❌ untested |
+| 12 | Switch which connection is active, from the page **and** from the header dropdown | ⚠️ J5.3 covers the page only |
+| 13 | Delete a connection, with a confirmation | ⚠️ no confirm dialog exists — deletion is immediate |
+| 14 | Manage the databases in `OlapAssist.yaml` (add / remove / set active) | ❌ **no UI** — `add_database`, `remove_database`, `set_active_database`, `list_schemas` have zero callers |
+| 15 | Never have a credential leak into the UI, the log, or a copied connection string | ✅ J5.1, J5.5, `assertNoSecretLeaked` |
+
+## 3. Schema authoring — the core CDE job
+
+| # | Journey | State |
+|---|---|---|
+| 16 | Open Schema Studio and see **which registered schema is active**, then switch between them | ✅ J3.3, J3.4 |
+| 17 | Land on a schema already open rather than an empty editor | ⚠️ flat spec only |
+| 18 | Find a file by name in a long list (`Ctrl+P`) | ❌ |
+| 19 | Edit YAML and see the file marked dirty | ❌ |
+| 20 | Be asked before discarding unsaved edits when switching files or reloading | ❌ |
+| 21 | Validate locally (L1/L2) and see each check with its level and origin | ❌ |
+| 22 | **Click a validation error and jump the editor to that line/column** | ❌ a headline feature, entirely untested |
+| 23 | Understand a *degraded* validation (server unreachable → L1/L2 only, save still allowed) | ❌ |
+| 24 | Save, and be protected by the **optimistic-concurrency guard** when the file changed on disk | ❌ `decide_save` is unit-tested; the UI path is not |
+| 25 | See that a save produced an archive, with a diff summary | ❌ |
+| 26 | Restore a previous version from Archive History | ❌ |
+| 27 | Create a new schema file | ❌ uses a bare `window.prompt` |
+| 28 | Deploy to the running server and confirm the server actually swapped the model | ⚠️ Settings has its own Reload; the Schema Studio Deploy button is untested |
+| 29 | Save via `Ctrl+S`, focus search via `Ctrl+P`, validate via `F5` | ❌ |
+
+## 4. Reading the model
+
+| # | Journey | State |
+|---|---|---|
+| 30 | Inspect the cube graph — fact table, grain, measures, dimension joins | ❌ **entirely untested** |
+| 31 | Filter the graph to one dimension; auto-layout; hide/show measures | ❌ |
+| 32 | Click a node and inspect its details | ❌ |
+| 33 | Browse cubes/measures/dimensions via **Discover** with a `CUBE_NAME` restriction | ✅ J2.1 (request types), ⚠️ restriction round-trip |
+| 34 | Switch the schema file the Discover and Graph tabs act on | ⚠️ untested |
+
+## 5. Running queries — MDX
+
+| # | Journey | State |
+|---|---|---|
+| 35 | Run a shipped example and get rows back | ✅ J4.1–J4.3, plus `scripts/test-examples.ps1` against the live server |
+| 36 | Read a resolved result grid with correct columns and values | ✅ J4.5 |
+| 37 | See an MDX resolution failure explained, logged, and retryable | ✅ J4.6 |
+| 38 | Work with **several query tabs** at once and know which is active | ⚠️ trail shows it (J3.6); tab lifecycle untested |
+| 39 | Cancel a long-running query and be told late results are discarded | ❌ |
+| 40 | Save a query with a name; rename, pin, reopen, delete it | ❌ |
+| 41 | Search query history, page through it, clear it | ❌ |
+| 42 | Re-run a query from history | ❌ |
+| 43 | Copy or download results as CSV | ❌ |
+| 44 | Be told when a result set is **truncated at 500 rows** rather than silently showing less | ❌ |
+| 45 | Get a real row count and elapsed time | ⚠️ shown, untested |
+
+## 6. Running queries — the generated SQL / ClickHouse side
+
+A CDE debugging a slow or wrong query needs the **SQL that was generated**, not
+just the MDX and the result.
+
+| # | Journey | State |
+|---|---|---|
+| 46 | See the ClickHouse SQL behind an MDX query | ❌ **no UI at all** — the SQL is generated and logged, never surfaced |
+| 47 | Inspect executed queries (MDX, generated SQL, bound parameters) from the metadata DB | ❌ the `query_events` table is the documented source of truth and the app never reads it |
+| 48 | Correlate a slow query with the `query_id` in the log | ⚠️ logged, not linked from the UI |
+| 49 | Run a raw ClickHouse query against the same connection, outside MDX | ❌ |
+
+## 7. Settings
+
+| # | Journey | State |
+|---|---|---|
+| 50 | Change the server URL and have it validated and persisted | ❌ |
+| 51 | See connection state degrade to "unknown" rather than crash the panel | ⚠️ flat spec only |
+| 52 | Reload the schema on the server, including the **rejected** branch where the previous model is kept | ❌ |
+| 53 | See the log folder in use, and change it | ⚠️ only on the Logs page; not surfaced in Settings |
+| 54 | See the active databases and switch between them | ❌ read-only, no switch |
+| 55 | Clear query history | ❌ reads a key nothing writes, so the count is always 0 |
+
+## 8. Logs and diagnosis
+
+| # | Journey | State |
+|---|---|---|
+| 56 | Filter by level and free text and page through results | ⚠️ flat spec only |
+| 57 | Expand a row to read the raw JSON of an entry | ⚠️ flat spec only |
+| 58 | Copy a raw log entry to paste into a bug report | ⚠️ flat spec only |
+| 59 | Follow a user-visible error to the log line that recorded it | ⚌ |
+| 60 | Change the log folder and see logs move | ⚠️ |
+| 61 | Confirm **no credential** appears anywhere in the log | ✅ `assertNoSecretLeaked` on J5 |
+
+## 9. Excel and Power BI — the reason the server exists
+
+This is the part that most needs coverage and currently has none. The desktop app
+is not the delivery mechanism for these clients; the XMLA endpoint is.
+
+| # | Journey | State |
+|---|---|---|
+| 62 | Connect Excel to the endpoint and browse the cube tree via Discover | ⚠️ `test-workspace/` has XMLA compat goldens, but nothing asserts the **shape Excel actually consumes** |
+| 63 | Get the connection string / endpoint details to paste into Excel's Data-from-Analysis-Services wizard | ❌ no UI surfaces the URL, port, credentials source or the `msmdsrv`-style provider settings |
+| 64 | Have Power BI import a model and see measures/dimensions with correct data types | ❌ **untested** |
+| 65 | Run a Power BI DAX query that is rewritten to the backend | ❌ |
+| 66 | Diagnose a Power BI/Excel failure — the client usually reports only a generic XMLA error, so the server log is the only evidence | ❌ no path from "Excel said no" to the relevant log entry |
+| 67 | Authenticate: know whether credentials are configured at all (503) or merely wrong (401) | ⚠️ `scripts/test-control-plane.ps1` covers it outside the UI |
+| 68 | Handle the server being down while a client is connected | ❌ |
+
+---
+
+## Bugs the audit surfaced
+
+These came out of reading the pages against the commands they call. Each is a
+real defect, not a missing test.
+
+1. **Connections page subtitle is hardcoded.** It renders "No connections
+   configured." unconditionally, above a populated list.
+2. **Two models of the same data disagree.** `stores/connections.ts` seeds two
+   demo connections when `localStorage` is empty; `Connections.vue` shows none.
+   On a fresh install the sidebar says "ClickHouse Local" is active while the
+   Connections page says nothing is configured.
+3. **Settings "Saved queries" is always 0.** It reads
+   `localStorage['olapassist_query_history']`, which nothing in the app writes —
+   the Query page writes `olapassist_query_workspace`.
+4. **The Discover restriction/property UI is dead.** The panel collects
+   restrictions and properties, but the Rust `xmla_discover` command only accepts
+   `request_type` and always sends an empty `RestrictionList` plus a hardcoded
+   `Catalog` property. The controls cannot affect the request.
+5. **Dialogs have no accessible name.** `dialog.vue` takes its title from a
+   `title` slot, but `Connections.vue` and `Query.vue` pass a `title` **prop**,
+   which lands on `DialogRoot` and is never rendered.
+6. **The sidebar's connection probe bypasses the shell.** It calls
+   `fetch('http://{host}:8123/')` straight from the WebView instead of a Tauri
+   command, so it ignores `OlapAssist.yaml` credentials and is not logged.
+7. **Four commands and three components are unreachable.** `list_schemas`,
+   `add_database`, `remove_database`, `set_active_database` have no caller;
+   `ServerConfigDialog.vue`, `SchemaPanel.vue` and `ServerStatus.vue` are never
+   imported.
+8. **No 404 route.** An unknown hash renders the shell with an empty `RouterView`.
+9. **Deleting a connection has no confirmation**, unlike other destructive
+   actions in the app.
+
+---
+
+## What to build next, in order
+
+Ordered by what blocks the most work, not by effort.
+
+1. **Schema Studio journeys (J6)** — #19–#29. This is the core job and it is the
+   largest untested surface, including the click-an-error-to-jump feature.
+2. **Excel / Power BI surface (#63, #66)** — a connection-details panel and a
+   "copy connection string", without which a CDE cannot hand the endpoint to
+   anyone. Currently the app cannot even tell you its own URL in a copyable form.
+3. **Generated-SQL visibility (#46)** — surface the ClickHouse SQL for an MDX
+   query. Without it, journeys #35–#45 are half-blind.
+4. **Fix bugs 1–9** — several are one-liners and they undermine trust in every
+   screen.
+5. **Logs journeys (J8)** — #56–#60, mostly retrofitting the existing flat spec.
+6. **Query Console journeys** — #38–#45, especially cancel (#39) and the 500-row
+   truncation notice (#44).
+7. **Raw ClickHouse query path (#49)** — a new feature, not a gap.

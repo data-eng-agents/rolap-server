@@ -82,8 +82,11 @@ test('Schema page preloads the current schema instead of opening empty', async (
   // proves the active file was actually loaded and parsed.
   await expect(page.getByText('sales_fact')).toBeVisible()
 
-  // And the file must be marked active in the list.
-  await expect(page.getByRole('button', { name: /sales_cube\.yaml/ })).toBeVisible()
+  // And the file must be marked active in the list. Matched exactly: the
+  // breadcrumb picker also mentions the file name, but its accessible name is
+  // "Active schema: sales_cube.yaml. Change schema", so an exact match selects
+  // the sidebar list item and not the picker.
+  await expect(page.getByRole('button', { name: 'sales_cube.yaml', exact: true })).toBeVisible()
 
   expect(problems, `console/page errors:\n${problems.join('\n')}`).toEqual([])
 })

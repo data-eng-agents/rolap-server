@@ -1,7 +1,7 @@
-ï»¿<script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+<script setup lang="ts">
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin } from '@lucide/vue'
-import { useQueryTabsStore } from '@/stores/queryTabs'
+import { useQueryTabsStore, type QueryTab } from '@/stores/queryTabs'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import Editor from '@/components/QueryEditor.vue'
@@ -9,6 +9,7 @@ import Button from '@/components/ui/button.vue'
 import Input from '@/components/ui/input.vue'
 import Label from '@/components/ui/label.vue'
 import Dialog from '@/components/ui/dialog.vue'
+import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
 const store = useQueryTabsStore()
 const toast = useToast()
@@ -63,6 +64,43 @@ const pagedHistory = computed(() => {
 const totalHistoryPages = computed(() => Math.ceil(filteredHistory.value.length / historyPageSize))
 
 const activeTab = computed(() => store.activeTab)
+
+/**
+ * `Query Console > <tab title> > <state>`.
+ *
+ * The tab title matters here more than on other pages: the console holds several
+ * independent statements side by side, and without it in the trail there is no
+ * way to tell from the header which one is on screen. The third crumb carries
+ * the run state (Ready / N rows / Running / Error / Cancelled) so the outcome of
+ * a query is visible without scrolling back to the toolbar.
+ */
+const { setBreadcrumbs } = useBreadcrumbs()
+
+function tabState(tab: QueryTab): string {
+  if (tab.running) return 'Running'
+  if (tab.cancelled) return 'Cancelled'
+  if (tab.error) return 'Error'
+  if (tab.result) return `${tab.result.rowCount} rows`
+  return 'Ready'
+}
+
+function syncBreadcrumbs() {
+  const tab = activeTab.value
+  setBreadcrumbs([
+    { label: 'Query Console', to: '/query' },
+    { label: tab?.title ?? 'No query' },
+    ...(tab ? [{ label: tabState(tab) }] : []),
+  ])
+}
+
+watch(() => [activeTab.value?.id, activeTab.value?.title] as const, syncBreadcrumbs)
+watch(
+  () => {
+    const t = activeTab.value
+    return [t?.running, t?.cancelled, t?.error, t?.result?.rowCount] as const
+  },
+  syncBreadcrumbs,
+)
 
 /** Max rows rendered in the grid (full data stays in memory for CSV export). */
 const RESULT_RENDER_LIMIT = 500
@@ -125,7 +163,7 @@ const runFromHistory = (mdx: string) => {
 const executeQuery = async () => {
   const tab = activeTab.value
   if (!tab) {
-    toast.error('No active query tab â€” create one with +')
+    toast.error('No active query tab — create one with +')
     return
   }
   if (!tab.mdx?.trim()) {
@@ -151,7 +189,7 @@ const executeQuery = async () => {
       rowCount: res.row_count,
       executionTimeMs: res.elapsed_ms,
     }
-    // Detached via Cancel while in flight â†’ discard the late response
+    // Detached via Cancel while in flight ? discard the late response
     // instead of resurrecting a dead query.
     if (store.tabs.find(t => t.id === tab.id)?.cancelled) {
       return
@@ -164,9 +202,9 @@ const executeQuery = async () => {
       executionTimeMs: result.executionTimeMs,
       success: true,
     })
-    toast.success(`Query executed â€” ${result.rowCount} rows in ${result.executionTimeMs}ms`)
+    toast.success(`Query executed — ${result.rowCount} rows in ${result.executionTimeMs}ms`)
   } catch (e: any) {
-    // Tauri rejects with a plain string for Err(String) â€” preserve it verbatim
+    // Tauri rejects with a plain string for Err(String) — preserve it verbatim
     const errorMsg = typeof e === 'string' && e ? e : (e?.message || 'Query failed')
     store.setTabResult(tab.id, null, errorMsg)
     store.addHistory({
@@ -186,7 +224,7 @@ const cancelQuery = () => {
   const tab = activeTab.value
   if (tab?.running) {
     store.cancelExecution(tab.id)
-    toast.info('Query cancelled â€” late results will be discarded')
+    toast.info('Query cancelled — late results will be discarded')
   }
 }
 
@@ -231,7 +269,7 @@ const clearHistory = () => {
 const openSaveDialog = () => {
   const tab = activeTab.value
   if (!tab?.mdx.trim()) {
-    toast.error('Nothing to save â€” the query is empty')
+    toast.error('Nothing to save — the query is empty')
     return
   }
   saveName.value = tab.title.startsWith('Query ') ? '' : tab.title
@@ -293,6 +331,7 @@ onMounted(() => {
   } else if (!store.activeTabId && store.tabs.length > 0) {
     store.activateTab(store.tabs[0].id)
   }
+  syncBreadcrumbs()
 })
 
 onUnmounted(() => {
@@ -465,7 +504,7 @@ onUnmounted(() => {
             <span class="text-xs text-muted-foreground">Tip: make sure rolap-server and ClickHouse are running</span>
           </div>
           <div v-else-if="activeTab?.cancelled" class="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
-            <span>Query cancelled â€” late results were discarded</span>
+            <span>Query cancelled — late results were discarded</span>
             <button
               @click="executeQuery"
               class="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs transition-colors hover:bg-accent"
@@ -507,7 +546,7 @@ onUnmounted(() => {
             </tbody>
           </table>
           <div v-if="truncatedRowCount > 0" class="px-3 py-2 text-xs text-muted-foreground">
-            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows â€” download CSV for the full result.
+            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows — download CSV for the full result.
           </div>
         </div>
         <div v-if="activeTab?.result" class="flex h-7 items-center justify-between border-t px-3 text-xs text-muted-foreground">

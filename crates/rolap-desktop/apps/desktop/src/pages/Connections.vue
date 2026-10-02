@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, watch } from 'vue'
 import { Plus, Trash2, Wifi, Edit, TestTube, Save } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -9,6 +9,7 @@ import Badge from '@/components/ui/badge.vue'
 import Dialog from '@/components/ui/dialog.vue'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
+import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import type {} from 'vue'
 
 interface Connection {
@@ -112,8 +113,12 @@ const setActive = (id: string) => {
 const testConnection = async (_conn: Connection) => {
   toast.info('Testing server connection...')
   try {
+    // A reachability probe asks for the cube list. It used to ask for
+    // DISCOVER_DATASOURCES, which is a DSO enumeration request the server does
+    // not implement, so every probe - success or failure - was really testing
+    // whether Discover rejected an unknown request type.
     await invoke('xmla_discover', {
-      requestType: 'DISCOVER_DATASOURCES',
+      requestType: 'MDSCHEMA_CUBES',
       restrictions: {},
       properties: {},
     })
@@ -124,6 +129,28 @@ const testConnection = async (_conn: Connection) => {
 }
 
 onMounted(fetchConnections)
+
+/**
+ * `Connections > Add connection` / `Connections > Edit connection`.
+ *
+ * The dialog is a step of the journey rather than a floating overlay, so it gets
+ * a crumb. Without it, opening the dialog left the trail reading "Connections"
+ * with no indication that the list behind it was blocked - and the dialog has no
+ * accessible name of its own (see dialog.vue), so the header is the only place
+ * the current step is named.
+ */
+const { setBreadcrumbs } = useBreadcrumbs()
+
+function syncBreadcrumbs() {
+  setBreadcrumbs([
+    { label: 'Connections', to: '/connections' },
+    ...(dialogOpen.value
+      ? [{ label: editing.value ? `Edit ${editing.value.name}` : 'Add connection' }]
+      : []),
+  ])
+}
+
+watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: true })
 </script>
 
 <template>

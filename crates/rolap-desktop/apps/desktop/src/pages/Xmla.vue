@@ -1,11 +1,12 @@
 ﻿<script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { Server, FileCode, Network, FileText } from '@lucide/vue'
 import Select from '@/components/ui/select.vue'
 import Button from '@/components/ui/button.vue'
 import DiscoverPanel from '@/components/xmla/DiscoverPanel.vue'
 import CubeGraphPanel from '@/components/xmla/CubeGraphPanel.vue'
 import { useSchemaStore } from '@/stores/schema'
+import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
 type Tab = 'discover' | 'schema' | 'graph'
 
@@ -25,6 +26,28 @@ const tabs: Array<{ id: Tab; label: string; icon: typeof Server }> = [
   { id: 'schema', label: 'Schema', icon: FileCode },
   { id: 'graph', label: 'Cube Graph', icon: Network },
 ]
+
+/**
+ * `XMLA Studio > <section> > <schema file>`.
+ *
+ * The middle crumb is the section, so the trail shows which of the three views
+ * is open - otherwise switching tabs changed the page with no change in the
+ * trail to explain it. The schema file is included because Discover and the Cube
+ * Graph both act on whichever file is active in the shared store.
+ */
+const { setBreadcrumbs } = useBreadcrumbs()
+
+function syncBreadcrumbs() {
+  const label = tabs.find((t) => t.id === tab.value)?.label ?? 'Discover'
+  const file = store.files.find((f) => f.path === store.activePath)
+  setBreadcrumbs([
+    { label: 'XMLA Studio', to: '/xmla' },
+    { label },
+    ...(file ? [{ label: file.name, title: file.path }] : []),
+  ])
+}
+
+watch([tab, () => store.activePath], syncBreadcrumbs, { immediate: true })
 
 const onPickFile = async (path: string) => {
   try {

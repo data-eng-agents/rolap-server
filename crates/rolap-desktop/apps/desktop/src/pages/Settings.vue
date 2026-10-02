@@ -1,5 +1,5 @@
-﻿<script setup lang="ts">
-import { ref, onMounted } from 'vue'
+<script setup lang="ts">
+import { ref, onMounted, watch } from 'vue'
 import { Server, Database, Save, RefreshCw, Trash2 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -9,6 +9,7 @@ import Badge from '@/components/ui/badge.vue'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import { useServerStore } from '@/stores/server'
+import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import type {} from 'vue'
 
 const serverStore = useServerStore()
@@ -74,11 +75,20 @@ const testConnection = async () => {
 const reloadSchema = async () => {
   dbLoading.value = true
   try {
-    await invoke('xmla_discover', { requestType: 'DISCOVER_DATASOURCES', restrictions: {}, properties: {} })
+    // This used to call `xmla_discover` and then toast "Schema reloaded", which
+    // reloaded nothing - Discover only reads. `reload_schema` is the command that
+    // actually POSTs /schema/reload and swaps the live model; if the new schema
+    // fails to parse, the server keeps the previous model and says so, which is
+    // worth surfacing rather than reporting a success that did not happen.
+    const res = await invoke<{ reloaded?: boolean; error?: string }>('reload_schema')
+    if (res?.reloaded === false) {
+      toast.error(res.error || 'Schema reload rejected; previous schema kept')
+      return
+    }
     await testConnection()
     toast.success('Schema reloaded')
-  } catch {
-    toast.error('Error')
+  } catch (e) {
+    toast.error(`Schema reload failed: ${typeof e === 'string' ? e : String(e)}`)
   } finally {
     dbLoading.value = false
   }
@@ -95,7 +105,27 @@ onMounted(() => {
   if (saved) {
     queriesExecuted.value = JSON.parse(saved).length
   }
+  syncBreadcrumbs()
 })
+
+/**
+ * `Settings > OlapAssistServer` or `Settings > ... (offline)`.
+ *
+ * The trailing crumb is the connection state rather than a section, because on
+ * this page the server's reachability decides whether any of the controls mean
+ * anything - the URL box and Reload Schema both act on it. Surfacing it in the
+ * trail means a screenshot of the header says whether the page is usable.
+ */
+const { setBreadcrumbs } = useBreadcrumbs()
+
+function syncBreadcrumbs() {
+  setBreadcrumbs([
+    { label: 'Settings', to: '/settings' },
+    { label: version.value && version.value !== 'unknown' ? `Connected - ${version.value}` : 'Server offline' },
+  ])
+}
+
+watch([version, backend], syncBreadcrumbs)
 </script>
 
 <template>
@@ -147,7 +177,7 @@ onMounted(() => {
             <p class="font-mono text-lg">{{ databases.length }}</p>
           </div>
           <div>
-            <p class="text-sm text-muted-foreground">Queries executed this session.</p>
+            <p class="text-sm text-muted-foreground">Saved queries</p>
             <p class="font-mono text-lg">{{ queriesExecuted }}</p>
           </div>
         </div>

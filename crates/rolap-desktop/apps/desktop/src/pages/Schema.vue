@@ -11,10 +11,13 @@ import ScrollArea from '@/components/ui/scroll-area.vue'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import Editor from '@/components/QueryEditor.vue'
+import SchemaPicker from '@/components/SchemaPicker.vue'
 import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
+import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
 const store = useSchemaStore()
 const toast = useToast()
+const { setBreadcrumbs } = useBreadcrumbs()
 
 const search = ref('')
 const searchInput = ref<InstanceType<typeof Input> | null>(null)
@@ -250,7 +253,45 @@ onMounted(async () => {
   }
 
   editorContent.value = activeFile.value?.content ?? ''
+
+  // Name the open schema in the trail. Without this, arriving via the sidebar
+  // gave no indication of which registered schema was active - the page just
+  // showed a file in a list.
+  syncBreadcrumbs()
 })
+
+/**
+ * Publish the trail for this page.
+ *
+ * The file name is the last crumb and is rendered as a picker (see the `crumb`
+ * slot below), so the trail answers "which schema am I in" and offers the switch
+ * in the same place. `activeFile()` is read through the store so the trail
+ * follows the file rather than duplicating the lookup.
+ */
+function syncBreadcrumbs() {
+  setBreadcrumbs([
+    { label: 'Schema Studio', to: '/schema' },
+    {
+      label: activeFile.value?.name ?? 'No schema selected',
+      title: store.activePath ?? undefined,
+      // The active schema is both the last crumb and the control for changing
+      // it, so the trail answers "which schema am I in" and offers the switch in
+      // the same place.
+      as: SchemaPicker,
+      props: {
+        files: store.files,
+        activePath: store.activePath,
+        dirty: activeFile.value?.dirty ?? false,
+        onSelect: selectFile,
+      },
+    },
+  ])
+}
+
+watch(
+  () => [store.activePath, activeFile.value?.dirty] as const,
+  () => syncBreadcrumbs(),
+)
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)

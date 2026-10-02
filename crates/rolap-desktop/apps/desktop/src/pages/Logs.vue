@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import {
   Bug, RefreshCw, Copy, Check, ChevronLeft, ChevronRight, FolderOpen,
   XCircle, AlertTriangle, Info, RotateCcw,
@@ -9,6 +9,7 @@ import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
 import { useLogStore, type LogEntry } from '@/stores/logs'
 import { useToast } from '@/composables/useToast'
+import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
 const store = useLogStore()
 const toast = useToast()
@@ -75,7 +76,35 @@ onMounted(async () => {
   await store.load(0)
   const s = await store.loadSettings()
   dirInput.value = s?.dir ?? ''
+  syncBreadcrumbs()
 })
+
+/**
+ * `Errors & Logs > <level> > Page N`.
+ *
+ * The filter and the page are in the trail because they are the two things that
+ * decide what the table below contains, and both are easy to lose track of: the
+ * page number is in the footer and the level in a dropdown. With them in the
+ * header, a screenshot of the trail says what you were looking at.
+ */
+const { setBreadcrumbs } = useBreadcrumbs()
+
+function syncBreadcrumbs() {
+  const level = LEVELS.find((l) => l.value === store.level)?.label ?? store.level
+  const total = store.page?.total ?? 0
+  const size = store.page?.pageSize ?? store.pageSize ?? 50
+  const pages = Math.max(1, Math.ceil(total / size))
+  setBreadcrumbs([
+    { label: 'Errors & Logs', to: '/logs' },
+    { label: level },
+    { label: `Page ${store.currentPage + 1} of ${pages}` },
+  ])
+}
+
+watch(
+  () => [store.level, store.currentPage, store.page?.total, store.search] as const,
+  syncBreadcrumbs,
+)
 </script>
 
 <template>

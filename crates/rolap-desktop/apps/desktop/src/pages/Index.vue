@@ -1,45 +1,99 @@
-﻿<script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import { Server, Database, Zap, Activity, RefreshCw } from '@lucide/vue'
+<script setup lang="ts">
+import { ref, onMounted, watch } from 'vue'
+import { Server, Database, Boxes, Activity, RefreshCw } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import { invoke } from '@/lib/tauri'
+import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
-interface ServerInfo {
+/**
+ * Everything the dashboard shows is read from the control plane.
+ *
+ * This used to call `xmla_discover` with request type `DISCOVER_DATASOURCES` -
+ * a DSO request the server does not implement, so it rejected - and then either
+ * fell into the Offline branch or invented the numbers:
+ * `databases: ['foodmart']`, `queries_executed: 0`. The dashboard could therefore
+ * report "Online, 1 database, 0 queries" for a server it had never reached, and
+ * would keep claiming 1 database after a second was configured.
+ *
+ * The three sources are:
+ *   - `get_server_info`      GET /server/info    - reachability, version, backend
+ *   - `list_databases`       OlapAssist.yaml    - the configured connections
+ *   - `get_active_database`  OlapAssist.yaml    - the selected connection
+ *
+ * `connected` is derived from whether `get_server_info` succeeded, which makes
+ * it a real probe rather than a label.
+ *
+ * Note there is no query counter anywhere in the control plane, so the old
+ * "Queries" tile was permanently 0 - indistinguishable from "nothing has run
+ * yet". It is replaced by the cube count, which /server/info does report.
+ */
+interface ServerInfoResponse {
+  version: string
+  backend: string
+  uptime: string
+  schema_path: string
+  cube_count: number
+}
+
+interface DatabaseEntry {
+  name: string
+  type: string
+  host: string
+  port: number
+  database: string
+}
+
+interface ActiveDatabase {
+  name: string
+  type: string
+  host: string
+  port: number
+  user?: string
+  database: string
+  schema?: string
+}
+
+interface DashboardState {
   version: string
   backend: string
   databases: string[]
-  queries_executed: number
+  cubes: number
   active_db?: string
   connected: boolean
 }
 
-const serverInfo = ref<ServerInfo | null>(null)
+const serverInfo = ref<DashboardState | null>(null)
 const loading = ref(true)
 
 const fetchServerInfo = async () => {
+  loading.value = true
   try {
-    const res = await invoke<ServerInfo>('xmla_discover', {
-      requestType: 'DISCOVER_DATASOURCES',
-      restrictions: {},
-      properties: {},
-    })
-    if (res) {
-      serverInfo.value = {
-        version: '1.0.0',
-        backend: 'ClickHouse',
-        databases: ['foodmart'],
-        queries_executed: 0,
-        active_db: 'foodmart',
-        connected: true,
-      }
+    // Reachability and identity first: if this fails there is nothing to report,
+    // and the remaining calls would only add two more error paths.
+    const info = await invoke<ServerInfoResponse>('get_server_info')
+
+    // These come from the local config rather than the server, so a failure
+    // here degrades the two figures it feeds rather than the whole page.
+    const [dbs, active] = await Promise.all([
+      invoke<{ databases: DatabaseEntry[] }>('list_databases').catch(() => ({ databases: [] })),
+      invoke<ActiveDatabase>('get_active_database').catch(() => undefined),
+    ])
+
+    serverInfo.value = {
+      version: info.version,
+      backend: info.backend,
+      databases: dbs.databases.map((d) => d.name),
+      cubes: info.cube_count,
+      active_db: active?.name,
+      connected: true,
     }
-  } catch (e) {
+  } catch {
     serverInfo.value = {
       version: 'unknown',
       backend: 'unknown',
       databases: [],
-      queries_executed: 0,
+      cubes: 0,
       connected: false,
     }
   } finally {
@@ -49,7 +103,31 @@ const fetchServerInfo = async () => {
 
 onMounted(() => {
   fetchServerInfo()
+  syncBreadcrumbs()
 })
+
+/**
+ * `Dashboard > <connection state>`, with the active database when there is one.
+ *
+ * The dashboard is the landing page, so its trail has to carry the one fact that
+ * matters before clicking anything - whether the server is reachable and which
+ * connection it is - because the tiles below are all derived from that.
+ */
+const { setBreadcrumbs } = useBreadcrumbs()
+
+function syncBreadcrumbs() {
+  const info = serverInfo.value
+  setBreadcrumbs([
+    { label: 'Dashboard', to: '/' },
+    {
+      label: info?.connected ? 'Online' : 'Offline',
+      ...(info?.connected && info.active_db ? { title: info.active_db } : {}),
+    },
+    ...(info?.connected && info.active_db ? [{ label: info.active_db }] : []),
+  ])
+}
+
+watch(() => serverInfo.value, syncBreadcrumbs, { deep: true })
 </script>
 
 <template>
@@ -92,12 +170,12 @@ onMounted(() => {
 
       <Card>
         <div class="flex items-center gap-4 p-4">
-          <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-blue/10">
-            <Zap class="h-6 w-6 text-blue-600" />
+          <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-blue/100 dark:bg-blue/950">
+            <Boxes class="h-6 w-6 text-blue-600" />
           </div>
           <div>
-            <p class="text-sm font-medium text-muted-foreground">Queries</p>
-            <p class="text-2xl font-bold">{{ serverInfo?.queries_executed || 0 }}</p>
+            <p class="text-sm font-medium text-muted-foreground">Cubes</p>
+            <p class="text-2xl font-bold">{{ serverInfo?.cubes ?? 0 }}</p>
           </div>
         </div>
       </Card>

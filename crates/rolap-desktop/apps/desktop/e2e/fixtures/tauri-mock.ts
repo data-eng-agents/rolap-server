@@ -142,7 +142,42 @@ export const RESPONSES: Record<string, unknown> = {
     databases: ['foodmart', 'sales'],
     active_db: 'foodmart',
   },
-  get_server_info: { version: '0.1.0', backend: 'clickhouse' },
+
+  // --- dashboard -------------------------------------------------------------
+  // The wire shape of GET /server/info in crates/rolap-server/src/control.rs.
+  // The dashboard used to call `xmla_discover` and then hardcode
+  // `databases: ['foodmart']` / `queries_executed: 0`, so these three commands
+  // are what it must actually ask.
+  get_server_info: {
+    version: '0.1.0',
+    backend: 'clickhouse',
+    uptime: '42s',
+    schema_path: 'schemas/examples/foodmart_cube.yaml',
+    cube_count: 1,
+  },
+
+  // Shape of the `list_databases` Tauri command: { databases: [...] } with the
+  // per-connection fields it projects out of OlapAssist.yaml. Three entries, so
+  // a hardcoded count of 1 fails J1.1.
+  list_databases: {
+    databases: [
+      { name: 'ClickHouse Local', type: 'clickhouse', host: '127.0.0.1', port: 9000, database: 'default' },
+      { name: 'ClickHouse Dev', type: 'clickhouse', host: '127.0.0.1', port: 9000, database: 'foodmart' },
+      { name: 'ClickHouse Prod', type: 'clickhouse', host: 'ch.internal', port: 9000, database: 'foodmart' },
+    ],
+  },
+
+  // Shape of the `get_active_database` command. Note `schema` is present but
+  // `password` is not: the command deliberately never returns the credential.
+  get_active_database: {
+    name: 'ClickHouse Dev',
+    type: 'clickhouse',
+    host: '127.0.0.1',
+    port: 9000,
+    user: 'rolap',
+    database: 'foodmart',
+    schema: 'schemas/examples/foodmart_cube.yaml',
+  },
 
   // Recorded even though no test asserts on its value: the logging wrapper
   // calls this command for every IPC failure, and journey tests assert on the

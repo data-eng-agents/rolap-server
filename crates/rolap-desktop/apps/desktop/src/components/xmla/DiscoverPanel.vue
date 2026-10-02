@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import {
-  Database, FileCode, Box, SquareDimensions, GitBranch, Layers,
+  Database, Box, SquareDimensions, GitBranch, Layers,
   Activity, RefreshCw, Plus, Trash2, Copy, Download,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
@@ -12,20 +12,41 @@ import Label from '@/components/ui/label.vue'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 
+/**
+ * The rowsets this server actually serves.
+ *
+ * These names must match `SUPPORTED` in crates/rolap-xmla/src/discover.rs. The
+ * panel previously offered `DISCOVER_*` request types, which are the DSO/Analysis
+ * *verb* names, not rowset names - the server implements none of them, so every
+ * option in the dropdown answered "unknown Discover request type" and the panel
+ * was dead on arrival.
+ *
+ * Cube-scoped rowsets (MEASURES, DIMENSIONS, HIERARCHIES, LEVELS, MEMBERS) take
+ * a `CUBE_NAME` restriction. It is the only restriction the server accepts;
+ * anything else is rejected with UnsupportedRestriction.
+ */
 const requestTypes = [
-  { value: 'DISCOVER_DATASOURCES', label: 'Data Sources', icon: Database },
-  { value: 'DISCOVER_SCHEMA_ROWSETS', label: 'Schema Rowsets', icon: FileCode },
-  { value: 'DISCOVER_CATALOGS', label: 'Catalogs', icon: Database },
-  { value: 'DISCOVER_CUBES', label: 'Cubes', icon: Box },
-  { value: 'DISCOVER_DIMENSIONS', label: 'Dimensions', icon: SquareDimensions },
-  { value: 'DISCOVER_HIERARCHIES', label: 'Hierarchies', icon: GitBranch },
-  { value: 'DISCOVER_LEVELS', label: 'Levels', icon: Layers },
-  { value: 'DISCOVER_MEASURES', label: 'Measures', icon: Activity },
-  { value: 'DISCOVER_PROPERTIES', label: 'Properties', icon: FileCode },
-  { value: 'DISCOVER_KEYWORDS', label: 'Keywords', icon: FileCode },
+  { value: 'MDSCHEMA_CUBES', label: 'Cubes', icon: Box },
+  { value: 'MDSCHEMA_MEASURES', label: 'Measures', icon: Activity },
+  { value: 'MDSCHEMA_DIMENSIONS', label: 'Dimensions', icon: SquareDimensions },
+  { value: 'MDSCHEMA_HIERARCHIES', label: 'Hierarchies', icon: GitBranch },
+  { value: 'MDSCHEMA_LEVELS', label: 'Levels', icon: Layers },
+  { value: 'MDSCHEMA_MEMBERS', label: 'Members', icon: Database },
 ]
 
-const selectedType = ref('DISCOVER_DATASOURCES')
+/** Rowsets that take a CUBE_NAME restriction to be scoped. */
+const CUBE_SCOPED = new Set([
+  'MDSCHEMA_MEASURES',
+  'MDSCHEMA_DIMENSIONS',
+  'MDSCHEMA_HIERARCHIES',
+  'MDSCHEMA_LEVELS',
+  'MDSCHEMA_MEMBERS',
+])
+
+/** The only restriction names the server accepts; anything else is rejected. */
+const restrictionKeys = [{ value: 'CUBE_NAME', label: 'CUBE_NAME' }]
+
+const selectedType = ref('MDSCHEMA_CUBES')
 const restrictions = ref<Array<{ key: string; value: string }>>([])
 const properties = ref<Array<{ key: string; value: string }>>([])
 const result = ref<string>('')
@@ -95,7 +116,10 @@ const downloadResult = () => {
 }
 
 const addRestriction = () => {
-  restrictions.value = [...restrictions.value, { key: '', value: '' }]
+  // Defaulted rather than blank: `CUBE_NAME` is the only restriction the server
+  // accepts, so an empty key only ever produced
+  // "restriction '' is not supported for this request type".
+  restrictions.value = [...restrictions.value, { key: 'CUBE_NAME', value: '' }]
 }
 
 const removeRestriction = (index: number) => {
@@ -132,8 +156,13 @@ onMounted(executeDiscover)
               <Label class="text-sm font-medium mb-2 block">Restrictions</Label>
               <div class="space-y-2">
                 <div v-for="(r, i) in restrictions" :key="i" class="flex gap-2">
-                  <Input v-model="r.key" type="text" class="flex-1" placeholder="Key" />
-                  <Input v-model="r.value" type="text" class="flex-1" placeholder="Value" />
+                  <Select
+                    v-model="r.key"
+                    class="flex-1"
+                    :options="restrictionKeys"
+                    placeholder="CUBE_NAME"
+                  />
+                  <Input v-model="r.value" type="text" class="flex-1" placeholder="Cube name" />
                   <Button @click="removeRestriction(i)" variant="ghost" size="icon">
                     <Trash2 class="h-4 w-4" />
                   </Button>
@@ -141,6 +170,10 @@ onMounted(executeDiscover)
                 <Button @click="addRestriction" variant="outline" size="sm">
                   <Plus class="mr-1 h-3 w-3" /> Add
                 </Button>
+                <p v-if="CUBE_SCOPED.has(selectedType)" class="text-xs text-muted-foreground">
+                  {{ selectedType }} is cube-scoped: add a CUBE_NAME restriction to scope it to one
+                  cube. Without one the server uses the first cube in the model.
+                </p>
               </div>
             </div>
             <div>

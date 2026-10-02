@@ -54,6 +54,28 @@ $cargoArgs > "$out" 2>&1
     if ($code -ne 0) { $script:failed += $label }
 }
 
+# Runs FIRST, before the Rust block below stops rolap-server.
+#
+# The shipped MDX examples can only be checked against a real semantic model,
+# and the Playwright suite deliberately does not provide one (it runs against a
+# fake IPC bridge). This asks the live server whether every example in
+# Query.vue still resolves.
+#
+# Order matters: the Rust block kills rolap-server to release target\debug for
+# relinking, so a check placed at the end of the script could never run. It is
+# skipped - loudly, never silently passed - when no server is listening.
+Write-Host '=== shipped MDX examples (live server) ==='
+$serverUp = & curl.exe -s -m 5 -o NUL -w '%{http_code}' 'http://127.0.0.1:8081/schema/list'
+if ($serverUp -match '^[1-5]\d\d$') {
+    & powershell -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts/test-examples.ps1') 2>&1 |
+        Select-String -Pattern 'PASS|FAIL|examples' |
+        ForEach-Object { Write-Host ("  " + $_.Line.Trim()) }
+    if ($LASTEXITCODE -ne 0) { $failed += 'shipped MDX examples' }
+} else {
+    Write-Host '  SKIPPED - rolap-server is not running on :8081.' -ForegroundColor Yellow
+    Write-Host '  Run scripts/rolap-start.ps1, then scripts/test-examples.ps1.' -ForegroundColor Yellow
+}
+
 if (-not $SkipRust) {
     # Stops the two binaries that would otherwise lock target\debug.
     Get-Process -Name 'rolap-server', 'rolap-desktop' -ErrorAction SilentlyContinue |
@@ -98,27 +120,6 @@ if (-not $SkipFrontend) {
     npx playwright test 2>&1 | Select-String -Pattern 'passed|failed' | Select-Object -Last 3 |
         ForEach-Object { Write-Host ("  " + $_.Line.Trim()) }
     if ($LASTEXITCODE -ne 0) { $failed += 'playwright e2e' }
-
-    # The shipped MDX examples can only be checked against a real semantic model,
-    # which the Playwright suite deliberately does not stand up (it runs against a
-    # fake IPC bridge). So this asks the live server whether every example in
-    # Query.vue still resolves, and is skipped - not silently passed - when no
-    # server is running.
-    Write-Host '=== shipped MDX examples (live server) ==='
-    # Any HTTP status means something is listening; 000 means nothing is. curl
-    # fails with 000 on connection refused, and the exact code does not matter
-    # here - /schema/list is behind Basic Auth (401 with credentials configured,
-    # 503 with none), and that is the example script's problem, not the gate's.
-    $serverUp = & curl.exe -s -m 5 -o NUL -w '%{http_code}' 'http://127.0.0.1:8081/schema/list'
-    if ($serverUp -match '^[1-5]\d\d$') {
-        & powershell -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts/test-examples.ps1') 2>&1 |
-            Select-String -Pattern 'PASS|FAIL|examples' |
-            ForEach-Object { Write-Host ("  " + $_.Line.Trim()) }
-        if ($LASTEXITCODE -ne 0) { $failed += 'shipped MDX examples' }
-    } else {
-        Write-Host '  SKIPPED - rolap-server is not running on :8081.' -ForegroundColor Yellow
-        Write-Host '  Run scripts/rolap-start.ps1, then scripts/test-examples.ps1.' -ForegroundColor Yellow
-    }
 }
 
 Write-Host ''

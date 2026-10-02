@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import { invoke } from '@/lib/tauri'
 
 export interface SchemaFile {
   path: string
@@ -51,7 +52,6 @@ export const useSchemaStore = defineStore('schema', () => {
   const activeFile = () => files.value.find((f) => f.path === activePath.value) ?? null
 
   const loadFiles = async () => {
-    const { invoke } = await import('@tauri-apps/api/core')
     const res = await invoke<{ files: Array<{ path: string; name: string; kind: string }> }>(
       'list_schema_files',
     )
@@ -69,7 +69,6 @@ export const useSchemaStore = defineStore('schema', () => {
   }
 
   const selectFile = async (path: string) => {
-    const { invoke } = await import('@tauri-apps/api/core')
     activePath.value = path
     validation.value = null
     const res = await invoke<{ content: string }>('read_schema_file', { path })
@@ -93,8 +92,7 @@ export const useSchemaStore = defineStore('schema', () => {
     if (!file) return
     validating.value = true
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      const local = await invoke<ValidationResult>('validate_local', {
+        const local = await invoke<ValidationResult>('validate_local', {
         path: file.path,
         content: file.content,
       })
@@ -122,8 +120,7 @@ export const useSchemaStore = defineStore('schema', () => {
     if (!file) return null
     saving.value = true
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      const res = await invoke<{ noop?: boolean; archive_path?: string }>(
+        const res = await invoke<{ noop?: boolean; archive_path?: string }>(
         'save_schema_file_archived',
         {
           path: file.path,
@@ -145,7 +142,6 @@ export const useSchemaStore = defineStore('schema', () => {
   const loadArchive = async () => {
     const file = activeFile()
     if (!file) return
-    const { invoke } = await import('@tauri-apps/api/core')
     const res = await invoke<{ archives: ArchiveEntry[] }>('list_schema_archive', {
       path: file.path,
     })
@@ -155,14 +151,12 @@ export const useSchemaStore = defineStore('schema', () => {
   const restore = async (archivePath: string) => {
     const file = activeFile()
     if (!file) return
-    const { invoke } = await import('@tauri-apps/api/core')
     await invoke('restore_schema_archive', { path: file.path, archive_path: archivePath })
     await selectFile(file.path)
     await loadArchive()
   }
 
   const createFile = async (path: string, content: string) => {
-    const { invoke } = await import('@tauri-apps/api/core')
     await invoke('save_schema_file_archived', {
       path,
       content,

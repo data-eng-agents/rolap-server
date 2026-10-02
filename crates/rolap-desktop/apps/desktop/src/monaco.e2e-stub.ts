@@ -1,33 +1,97 @@
 /**
- * Stand-in for `@/monaco`, used only when the E2E suite runs (see
- * `vite.config.ts`, gated on `OLAP_E2E`).
+ * Stand-in for `@/monaco`, used only when the E2E suite opts in with
+ * `OLAP_E2E_MONACO=stub` (see `vite.config.ts`).
  *
- * The real module pulls in `monaco-editor` plus five bundled workers and sets
- * `self.MonacoEnvironment`. Loaded in a plain browser that wedges the main
- * thread hard enough that `page.evaluate` never gets a turn, which makes any
- * test of the page that hosts the editor impossible.
+ * The editor is replaced with an object exposing the surface `QueryEditor.vue`
+ * touches. This keeps the deterministic browser suite fast. If that surface
+ * grows, this stub must grow with it; a missing method shows up as a failed
+ * test rather than a silent pass.
  *
- * What the tests actually assert is the Schema page's data flow - the preload,
- * the model summary, the file list - none of which lives in the editor. So the
- * editor is replaced with a textarea-backed object exposing just the surface
- * `QueryEditor.vue` touches. If that surface grows, this stub must grow with it;
- * a missing method here shows up as a failed test rather than a silent pass.
+ * WHAT THIS HIDES: the real editor is where the Query example freeze lived. It
+ * was reproduced by running the same suite with OLAP_E2E_MONACO unset; that is
+ * the check to repeat if editor behavior changes. The stub keeps the default
+ * suite fast and deterministic, not a substitute for that check.
  */
 
 type Listener = () => void
 
-const createStubEditor = (initial: string) => {
-  let value = initial
-  const listeners: Listener[] = []
+interface StubModel {
+  uri: { toString: () => string }
+  getValue: () => string
+  setValue: (value: string) => void
+  getLineCount: () => number
+  getLineMaxColumn: (line: number) => number
+  isDisposed: () => boolean
+  dispose: () => void
+  _onChange: (fn: Listener) => { dispose: () => void }
+  _emit: () => void
+}
+
+const createStubModel = (value = '', uriText = 'inmemory://stub'): StubModel => {
+  let text = value
+  let disposed = false
+  const listeners = new Set<Listener>()
+  const emit = () => {
+    listeners.forEach((fn) => fn())
+  }
+
   return {
-    getValue: () => value,
+    uri: { toString: () => uriText },
+    getValue: () => text,
     setValue: (next: string) => {
-      value = next
-      listeners.forEach((fn) => fn())
+      text = next
+      emit()
     },
-    getModel: () => ({ getLineCount: () => value.split('\n').length }),
+    getLineCount: () => text.split('\n').length,
+    getLineMaxColumn: (line: number) => (text.split('\n')[line - 1] ?? '').length + 1,
+    isDisposed: () => disposed,
+    dispose: () => {
+      disposed = true
+      listeners.clear()
+    },
+    _onChange: (fn: Listener) => {
+      listeners.add(fn)
+      return {
+        dispose: () => {
+          listeners.delete(fn)
+        },
+      }
+    },
+    _emit: emit,
+  }
+}
+
+const createStubEditor = (initial?: StubModel) => {
+  let attached = initial ?? createStubModel('', 'inmemory://stub')
+  const listeners = new Set<Listener>()
+  const emit = () => {
+    listeners.forEach((fn) => fn())
+  }
+
+  return {
+    getValue: () => attached.getValue(),
+    // Route direct editor writes through the model and then notify the editor's
+    // listeners, matching the observable behaviour QueryEditor depends on.
+    setValue: (next: string) => {
+      attached.setValue(next)
+      emit()
+    },
+    setModel: (model: StubModel | null) => {
+      if (model) attached = model
+    },
+    getModel: () => attached,
     onDidChangeModelContent: (fn: Listener) => {
-      listeners.push(fn)
+      listeners.add(fn)
+      return {
+        dispose: () => {
+          listeners.delete(fn)
+        },
+      }
+    },
+    // QueryEditor uses this only as a readiness signal in tests; invoke once the
+    // editor object exists.
+    onDidLayoutChange: (fn: Listener) => {
+      queueMicrotask(fn)
       return { dispose: () => {} }
     },
     revealLineInCenter: () => {},
@@ -35,15 +99,27 @@ const createStubEditor = (initial: string) => {
     focus: () => {},
     layout: () => {},
     dispose: () => {
-      listeners.length = 0
+      listeners.clear()
     },
   }
 }
 
 export const monaco = {
+  Uri: {
+    parse: (text: string) => ({ toString: () => text }),
+  },
+  languages: {
+    // QueryEditor falls back to plaintext for IDs Monaco does not know, so the
+    // stub only needs to report the languages the app actually uses.
+    getLanguages: () => [{ id: 'plaintext' }, { id: 'yaml' }, { id: 'xml' }],
+  },
   editor: {
-    create: (_el: unknown, _options: { value?: string } = {}) =>
-      createStubEditor(_options?.value ?? ''),
+    createModel: (value = '', _language?: string, uri?: { toString: () => string }) =>
+      createStubModel(value, uri?.toString?.() ?? 'inmemory://stub'),
+    create: (
+      _el: unknown,
+      options: { value?: string; model?: StubModel } = {},
+    ) => createStubEditor(options.model ?? createStubModel(options.value ?? '')),
     setTheme: () => {},
   },
 }

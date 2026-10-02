@@ -121,7 +121,7 @@ onMounted(() => {
           :model-value="store.search"
           class="h-7 flex-1 text-xs"
           placeholder="Filter message / module"
-          @update:model-value="store.setSearch($event)"
+          @update:model-value="store.setSearch(String($event ?? ''))"
         />
       </div>
 

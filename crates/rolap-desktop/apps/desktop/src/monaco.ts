@@ -12,25 +12,40 @@ import tsWorker from 'monaco-editor/language/typescript/ts.worker?worker'
 // `./esm/vs/*.js`. Spelling out `esm/vs/...` double-prefixes the path and
 // fails to resolve. YAML needs no worker: it is a bundled basic-language
 // definition, not a language service.
+
+// One worker per language, reused. Monaco can request a worker for each model it
+// opens, so memoising by label avoids constructing more OS threads than the
+// language service needs.
+const workers = new Map<string, Worker>()
+
 self.MonacoEnvironment = {
   getWorker(_workerId: string, label: string) {
-    switch (label) {
-      case 'json':
-        return new jsonWorker()
-      case 'css':
-      case 'scss':
-      case 'less':
-        return new cssWorker()
-      case 'html':
-      case 'handlebars':
-      case 'razor':
-        return new htmlWorker()
-      case 'typescript':
-      case 'javascript':
-        return new tsWorker()
-      default:
-        return new editorWorker()
+    const existing = workers.get(label)
+    if (existing) return existing
+
+    const create = () => {
+      switch (label) {
+        case 'json':
+          return new jsonWorker()
+        case 'css':
+        case 'scss':
+        case 'less':
+          return new cssWorker()
+        case 'html':
+        case 'handlebars':
+        case 'razor':
+          return new htmlWorker()
+        case 'typescript':
+        case 'javascript':
+          return new tsWorker()
+        default:
+          return new editorWorker()
+      }
     }
+
+    const worker = create()
+    workers.set(label, worker)
+    return worker
   },
 }
 

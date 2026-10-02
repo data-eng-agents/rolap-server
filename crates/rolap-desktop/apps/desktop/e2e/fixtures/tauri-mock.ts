@@ -145,15 +145,20 @@ export const RESPONSES: Record<string, unknown> = {
     active_db: 'foodmart',
   },
   get_server_info: { version: '0.1.0', backend: 'clickhouse' },
+
+  // Recorded even though no test asserts on its value: the logging wrapper
+  // calls this command for every IPC failure, and journey tests assert on the
+  // resulting call rather than on a returned payload.
+  log_frontend_event: null,
 }
 
-/** Commands the shell may call whose result these tests do not care about. */
-const SILENT = ['log_frontend_event', 'load_config', 'set_server_settings', 'save_config']
+/** Commands that succeed without a meaningful fixture payload. */
+const NULL_COMMANDS = ['load_config', 'set_server_settings', 'save_config']
 
 export async function installTauriMock(page: Page) {
   await page.addInitScript(
-    ({ responses, silent }: { responses: Record<string, unknown>; silent: string[] }) => {
-      const ignore = new Set(silent)
+    ({ responses, passthrough }: { responses: Record<string, unknown>; passthrough: string[] }) => {
+      const ignore = new Set(passthrough)
       const w = window as unknown as {
         __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: unknown) => Promise<unknown> }
         __MOCKED_CMDS__?: string[]
@@ -172,7 +177,7 @@ export async function installTauriMock(page: Page) {
         },
       }
     },
-    { responses: RESPONSES, silent: SILENT },
+    { responses: RESPONSES, passthrough: NULL_COMMANDS },
   )
 }
 
@@ -212,6 +217,37 @@ export async function installFailingCommand(page: Page, cmd: string, message: st
     },
     { cmd, msg: message },
   )
+}
+
+/**
+ * Wait until Monaco is genuinely interactive, then prove the page still answers.
+ *
+ * Monaco's first layout can be expensive and synchronous. Interacting before it
+ * is ready makes the main-thread behavior timing-dependent, so tests gate on
+ * the editor's own readiness signal rather than a sleep. QueryEditor sets
+ * data-monaco-ready once the editor exists and has painted.
+ *
+ * Pages with no editor are ready as soon as they paint, so this is safe to call
+ * anywhere; it just returns immediately when there is nothing to wait for.
+ */
+export async function waitForEditorReady(page: Page) {
+  await page
+    .waitForFunction(
+      () => {
+        const el = document.querySelector('[data-monaco-ready]')
+        // No editor on this page, or the editor is ready.
+        return !el || el.getAttribute('data-monaco-ready') === 'true'
+      },
+      undefined,
+      { timeout: 30_000 },
+    )
+    .catch(() => {
+      throw new Error(
+        'Monaco never became ready - the editor never finished its first layout, ' +
+          'so any interaction would block the main thread',
+      )
+    })
+  await expectResponsive(page)
 }
 
 /**

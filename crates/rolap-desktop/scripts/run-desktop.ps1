@@ -1,28 +1,92 @@
-$ErrorActionPreference = "Continue"
-Set-Location "F:\MyProjects\ROLAP"
+# Builds and launches the OlapAssist Studio desktop shell.
+#
+#   powershell -ExecutionPolicy Bypass -File crates/rolap-desktop/scripts/run-desktop.ps1
+#
+# Two things this handles that are easy to get wrong on this machine:
+#
+# 1. Rust is not on PATH in a plain agent shell. It lives in
+#    %USERPROFILE%\.cargo\bin, so we prepend it.
+# 2. The desktop crate compiles C via cc-rs (rolap-audit -> turso). Without the
+#    MSVC environment initialised, cc-rs looks for clang-cl.exe and fails with
+#    "failed to find tool". So we run cargo through vcvarsall.bat with CC=cl.
+#
+# The Vite dev server is NOT started here. Run start-vite.ps1 first, or use
+# scripts/rolap-start.ps1 at the repo root which does both. If the window comes
+# up blank, check that something is serving http://localhost:1420.
+#
+# -SkipBuild reuses the existing binary (useful while iterating on the frontend
+# only, since the shell embeds apps\desktop\dist).
 
-# Clear the log so we can prove the CLIENT wrote fresh entries.
-Remove-Item "$env:USERPROFILE\OlapAssistant\logs\app.log.*" -Force -ErrorAction SilentlyContinue
+param(
+    [switch]$SkipBuild,
+    # Point the shell at the Vite dev server instead of the embedded dist.
+    [switch]$Dev,
+    [string]$Config = (Join-Path $PSScriptRoot '..\OlapAssist.yaml')
+)
 
-# The app looks for OlapAssist.yaml next to the exe; point it at the real one.
-$env:ROLAP_ASSIST_CONFIG = "F:\MyProjects\ROLAP\crates\rolap-desktop\OlapAssist.yaml"
+$ErrorActionPreference = 'Stop'
+$repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..\..\..')
+$crateDir = Join-Path $repoRoot 'crates\rolap-desktop'
+$appDir = Join-Path $crateDir 'apps\desktop'
+$exe = Join-Path $repoRoot 'target\debug\rolap-desktop.exe'
 
-Write-Output "=== launching rolap-desktop ==="
-$p = Start-Process -FilePath ".\target\debug\rolap-desktop.exe" `
-     -WorkingDirectory "F:\MyProjects\ROLAP\crates\rolap-desktop" `
-     -RedirectStandardOutput "$env:TEMP\desktop.log" `
-     -RedirectStandardError "$env:TEMP\desktop.err" `
-     -PassThru
-Start-Sleep -Seconds 20
+$vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat'
+if (-not (Test-Path $vcvars)) {
+    $vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+}
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 
-Write-Output "process alive: $(-not $p.HasExited)"
-if ($p.HasExited) { Write-Output "exit code: $($p.ExitCode)" }
+function Invoke-Cargo([string[]]$CargoArgs, [string]$Label) {
+    Write-Host "--- $Label ---"
+    if (-not (Test-Path $vcvars)) {
+        throw 'vcvarsall.bat not found. Without the MSVC environment the build fails with "failed to find tool clang-cl.exe".'
+    }
+    Push-Location $repoRoot
+    try {
+        & cmd /c "`"$vcvars`" x64 >nul 2>&1 && set CC=cl && set CXX=cl && cargo $CargoArgs"
+        if ($LASTEXITCODE -ne 0) { throw "cargo $Label failed with exit code $LASTEXITCODE" }
+    }
+    finally { Pop-Location }
+}
 
-Write-Output "=== stdout ==="
-Get-Content "$env:TEMP\desktop.log" -ErrorAction SilentlyContinue | Select-Object -First 10
-Write-Output "=== stderr ==="
-Get-Content "$env:TEMP\desktop.err" -ErrorAction SilentlyContinue | Select-Object -First 10
+# Keep config discovery out of target\debug\, where the exe lives.
+if (Test-Path $Config) {
+    $env:ROLAP_ASSIST_CONFIG = (Resolve-Path $Config).Path
+    Write-Host "Config: $($env:ROLAP_ASSIST_CONFIG)"
+} else {
+    Write-Warning "Config not found at $Config - the app will use defaults."
+}
 
-Write-Output "=== log file written by the client ==="
-Get-ChildItem "$env:USERPROFILE\OlapAssistant\logs" -ErrorAction SilentlyContinue |
-  Select-Object Name, Length
+if (-not $SkipBuild) {
+    Get-Process -Name 'rolap-desktop' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+    if ($Dev) {
+        Invoke-Cargo @('build', '-p', 'rolap-desktop') 'build desktop'
+    } else {
+        # No -Dev: the shell embeds apps\desktop\dist, so make sure it is current.
+        Write-Host '--- building frontend (dist) ---'
+        Push-Location $appDir
+        try {
+            npx.cmd vite build
+            if ($LASTEXITCODE -ne 0) { throw "vite build failed with exit code $LASTEXITCODE" }
+        }
+        finally { Pop-Location }
+        Invoke-Cargo @('build', '-p', 'rolap-desktop') 'build desktop'
+    }
+}
+
+if (-not (Test-Path $exe)) { throw "Binary not found: $exe" }
+
+Write-Host ''
+Write-Host 'Launching OlapAssist Studio ...'
+Write-Host '  logs: ~/OlapAssistant/logs/app.log.<YYYY-MM-DD>  (JSON lines)'
+Write-Host '  view them in-app via the bug icon in the header, or /logs'
+Write-Host ''
+
+$proc = Start-Process -FilePath $exe -WorkingDirectory $crateDir -PassThru
+Write-Host "pid: $($proc.Id)"
+
+Start-Sleep -Seconds 4
+if ($proc.HasExited) {
+    throw "Exited immediately with code $($proc.ExitCode). Check the log file for the reason."
+}

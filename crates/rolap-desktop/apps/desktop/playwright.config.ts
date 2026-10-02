@@ -47,9 +47,8 @@ export default defineConfig({
     // get a suite that passes alone and fails in a full run. Serving the built
     // output removes that contention and validates the artifact that ships.
     //
-    // Built to dist-e2e, NOT dist: the build runs with OLAP_E2E=1 (see
-    // vite.config.ts), which swaps Monaco for a stub. Writing that over dist/
-    // would leave the Tauri app pointed at a bundle with a fake editor in it.
+    // Built to dist-e2e, NOT dist: a test-only bundle must never be what the
+    // Tauri app loads. dist-e2e/ is gitignored.
     command:
       'npm run typecheck && npx vite build --outDir dist-e2e && npx vite preview --outDir dist-e2e --port ' +
       port +
@@ -58,6 +57,9 @@ export default defineConfig({
     reuseExistingServer: !process.env.CI,
     // Generous, because the build is the slow part and happens here.
     timeout: 300_000,
-    env: { OLAP_E2E: '1' },
+    // The suite defaults to the Monaco stub for determinism. Set OLAP_E2E_MONACO
+    // to an empty value to run the same suite against the real editor, which is
+    // how the Query example freeze was reproduced and verified fixed.
+    env: { OLAP_E2E_MONACO: process.env.OLAP_E2E_MONACO ?? 'stub' },
   },
 })

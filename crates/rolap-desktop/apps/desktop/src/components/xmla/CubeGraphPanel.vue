@@ -11,7 +11,7 @@ import { Search, Eye, EyeOff, LayoutGrid, Info, Network } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '@/lib/tauri'
 import { toFlowGraph, starLayout, type FlowNode, type FlowEdge } from '@/lib/xmla/cube-graph-adapter'
 import CubeNode from './CubeNode.vue'
 

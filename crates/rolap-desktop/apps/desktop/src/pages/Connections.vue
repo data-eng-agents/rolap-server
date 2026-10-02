@@ -8,7 +8,7 @@ import Label from '@/components/ui/label.vue'
 import Badge from '@/components/ui/badge.vue'
 import Dialog from '@/components/ui/dialog.vue'
 import { useToast } from '@/composables/useToast'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '@/lib/tauri'
 import type {} from 'vue'
 
 interface Connection {
@@ -133,7 +133,7 @@ onMounted(fetchConnections)
         <h1 class="text-3xl font-bold tracking-tight">Connections</h1>
         <p class="text-muted-foreground">No connections configured.</p>
       </div>
-      <Button @click="openDialog">
+      <Button @click="openDialog()">
         <Plus class="mr-2 h-4 w-4" />
         Add Connection
       </Button>
@@ -160,23 +160,23 @@ onMounted(fetchConnections)
           </div>
         </div>
         <div class="flex items-center gap-2 ml-4">
-          <Button @click="testConnection(conn)" :disabled="loading" variant="outline" size="sm">
+          <Button @click="testConnection(conn)" :disabled="loading" variant="outline" size="sm" title="Test connection" aria-label="Test connection">
             <TestTube class="mr-1 h-3 w-3" /> Test
           </Button>
-          <Button @click="setActive(conn.id)" :disabled="conn.active || loading" variant="outline" size="sm">
+          <Button @click="setActive(conn.id)" :disabled="conn.active || loading" variant="outline" size="sm" title="Use connection" aria-label="Use connection">
             <Wifi class="mr-1 h-3 w-3" /> Use
           </Button>
-          <Button @click="openDialog(conn)" variant="ghost" size="icon">
+          <Button @click="openDialog(conn)" variant="ghost" size="icon" title="Edit connection" aria-label="Edit connection">
             <Edit class="h-4 w-4" />
           </Button>
-          <Button @click="deleteConnection(conn.id)" variant="ghost" size="icon" class="text-destructive">
+          <Button @click="deleteConnection(conn.id)" variant="ghost" size="icon" class="text-destructive" title="Delete connection" aria-label="Delete connection">
             <Trash2 class="h-4 w-4" />
           </Button>
         </div>
       </Card>
     </div>
 
-    <Dialog v-model="dialogOpen" :title="editing ? 'Edit Connection' : 'Add Connection'">
+    <Dialog v-model:open="dialogOpen" :title="editing ? 'Edit Connection' : 'Add Connection'">
       <form @submit.prevent="submitForm" class="space-y-4 p-4">
         <div class="space-y-2">
           <Label for="name">Name</Label>

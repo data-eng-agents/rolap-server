@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin } from '@lucide/vue'
 import { useQueryTabsStore } from '@/stores/queryTabs'
 import { useToast } from '@/composables/useToast'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '@/lib/tauri'
 import Editor from '@/components/QueryEditor.vue'
 import Button from '@/components/ui/button.vue'
 import Input from '@/components/ui/input.vue'
@@ -406,11 +406,11 @@ onUnmounted(() => {
 
       <!-- Editor -->
       <div class="min-h-48 flex-1">
-        <Editor
-          v-if="activeTab"
-          :key="activeTab.id"
-          :content="activeTab.mdx"
-          language="mdx"
+<Editor
+        v-if="activeTab"
+        :model-key="activeTab.id"
+        :content="activeTab.mdx"
+        language="mdx"
           @update:content="onEditorChange"
         />
         <div v-else class="flex h-full items-center justify-center text-sm text-muted-foreground">
@@ -644,7 +644,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <Dialog v-model="saveDialogOpen" title="Save query">
+    <Dialog v-model:open="saveDialogOpen" title="Save query">
       <form @submit.prevent="confirmSave" class="space-y-3 p-4">
         <div class="space-y-1.5">
           <Label for="save-name">Name</Label>

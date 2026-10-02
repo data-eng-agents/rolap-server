@@ -3,6 +3,7 @@ import {
   installTauriMock,
   installFailingCommand,
   expectResponsive,
+  waitForEditorReady,
   watchForErrors,
 } from './fixtures/tauri-mock'
 
@@ -42,6 +43,7 @@ test.beforeEach(async ({ page }) => {
 test('clicking each example loads its MDX without freezing the page', async ({ page }) => {
   const problems = watchForErrors(page)
   await page.goto('/#/query', { waitUntil: 'domcontentloaded' })
+  await waitForEditorReady(page)
 
   // The page has no h1, so readiness is the Run button being actionable.
   await expect(page.getByRole('button', { name: /^Run$/ })).toBeVisible()
@@ -68,6 +70,7 @@ test('a rejected MDX command surfaces the error and leaves the page usable', asy
   await installFailingCommand(page, 'execute_mdx', MDX_FAILURE)
 
   await page.goto('/#/query', { waitUntil: 'domcontentloaded' })
+  await waitForEditorReady(page)
 
   await page.getByRole('button', { name: EXAMPLES[1] }).click()
   await expectResponsive(page)
@@ -93,6 +96,7 @@ test('a rejected MDX command surfaces the error and leaves the page usable', asy
 test('a successful MDX run renders the result grid', async ({ page }) => {
   const problems = watchForErrors(page)
   await page.goto('/#/query', { waitUntil: 'domcontentloaded' })
+  await waitForEditorReady(page)
 
   await page.getByRole('button', { name: EXAMPLES[0] }).click()
   await page.getByRole('button', { name: /^Run$/ }).click()

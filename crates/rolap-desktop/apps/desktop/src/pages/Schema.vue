@@ -9,7 +9,7 @@ import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
 import ScrollArea from '@/components/ui/scroll-area.vue'
 import { useToast } from '@/composables/useToast'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '@/lib/tauri'
 import Editor from '@/components/QueryEditor.vue'
 import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
 

@@ -117,7 +117,7 @@ onMounted(async () => {
             :model-value="store.search"
             class="h-8 text-xs"
             placeholder="message, module or field"
-            @update:model-value="store.setSearch($event)"
+            @update:model-value="store.setSearch(String($event ?? ''))"
           />
         </div>
         <div class="min-w-[20rem]">

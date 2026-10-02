@@ -3,7 +3,7 @@ import { ref, onMounted } from 'vue'
 import { Server, Database, Zap, Activity, RefreshCw } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '@/lib/tauri'
 
 interface ServerInfo {
   version: string

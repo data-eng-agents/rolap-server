@@ -3,17 +3,41 @@ import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { monaco } from '@/monaco'
 import { useThemeStore } from '@/stores/theme'
 
-const editorRef = ref<HTMLDivElement>()
-const editor = ref<monaco.editor.IStandaloneCodeEditor | null>(null)
-const themeStore = useThemeStore()
-
+/**
+ * One Monaco editor for the lifetime of this component, with a *model* per tab.
+ *
+ * Previously this was keyed per tab (`:key="activeTab.id"`), so switching tabs
+ * destroyed and rebuilt the whole editor. That made every tab switch do the most
+ * expensive possible Monaco operation. Model swapping keeps tab switching cheap
+ * and preserves each tab's text and undo state while it is open.
+ */
 const props = defineProps<{
   content: string
   language?: string
+  /** Identifies the document behind `content` (the query tab id). */
+  modelKey?: string
   theme?: string
 }>()
 
 const emit = defineEmits<{ 'update:content': [value: string] }>()
+
+const editorRef = ref<HTMLDivElement>()
+const editor = ref<monaco.editor.IStandaloneCodeEditor | null>(null)
+/**
+ * True once the editor exists and has painted its first frame.
+ *
+ * Exposed on the container as data-ready because Monaco's first layout can be
+ * expensive and synchronous. Tests and interactions should use this observable
+ * readiness signal rather than assuming mount completion means interactivity.
+ */
+const ready = ref(false)
+let model: monaco.editor.ITextModel | null = null
+/** One model per open tab, so switching tabs is a setModel and nothing more. */
+const models = new Map<string, monaco.editor.ITextModel>()
+/** Guards the content watcher while we push text into the editor ourselves. */
+let applying = false
+
+const themeStore = useThemeStore()
 
 const currentTheme = () => {
   if (themeStore.mode === 'dark') return 'vs-dark'
@@ -21,14 +45,69 @@ const currentTheme = () => {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'vs-dark' : 'vs'
 }
 
+const requestedLanguage = () => (props.language || 'plaintext').toLowerCase()
+
+/**
+ * Monaco only understands registered language IDs. `mdx` is not one of them,
+ * and passing an unknown ID leaves Monaco's language-dependent pipelines
+ * without a tokenizer or bracket configuration. Treat unknown languages as
+ * plaintext rather than handing Monaco a language it cannot resolve.
+ */
+const languageId = () => {
+  const requested = requestedLanguage()
+  if (requested === 'mdx') return 'plaintext'
+  if (monaco.languages.getLanguages().some((entry) => entry.id === requested)) {
+    return requested
+  }
+  return 'plaintext'
+}
+
+const modelKeyFor = (key?: string) => key ?? '__shared__'
+
+const createModel = (value: string, key?: string) => {
+  // A URI keeps each tab's model distinct; without one, Monaco reuses the
+  // "inmemory://model/1" default and two tabs would share text. The extension
+  // follows the resolved language so Monaco does not infer an unregistered
+  // language from the resource path either.
+  const resolved = languageId()
+  const extension = resolved === 'plaintext' ? 'txt' : resolved
+  const uri = key
+    ? monaco.Uri.parse(`inmemory://query/${encodeURIComponent(key)}.${extension}`)
+    : undefined
+  return monaco.editor.createModel(value, resolved, uri)
+}
+
+const setModel = (value: string) => {
+  if (!editor.value) return
+  applying = true
+  try {
+    // Keep one model per open tab instead of disposing the previous one on
+    // every switch. This also preserves per-tab undo history while the tab is
+    // open. All models are released together on unmount.
+    const key = modelKeyFor(props.modelKey)
+    let next = models.get(key)
+    if (!next || next.isDisposed()) {
+      next = createModel(value, key)
+      models.set(key, next)
+    } else if (next.getValue() !== value) {
+      next.setValue(value)
+    }
+    editor.value.setModel(next)
+  } finally {
+    applying = false
+  }
+  // Keep layout responsive after document switches.
+  editor.value.layout()
+}
+
 /// Scroll to and select a 1-indexed line — used by click-to-error in the
 /// validation panel (SCHEMA_SPEC.md §2.4).
 const revealLine = (line: number, col = 1) => {
   if (!editor.value) return
-  const model = editor.value.getModel()
-  if (!model) return
-  const clamped = Math.max(1, Math.min(line, model.getLineCount()))
-  const column = Math.max(1, Math.min(col, model.getLineMaxColumn(clamped)))
+  const m = editor.value.getModel()
+  if (!m) return
+  const clamped = Math.max(1, Math.min(line, m.getLineCount()))
+  const column = Math.max(1, Math.min(col, m.getLineMaxColumn(clamped)))
   editor.value.revealLineInCenter(clamped)
   editor.value.setPosition({ lineNumber: clamped, column })
   editor.value.focus()
@@ -38,47 +117,90 @@ defineExpose({ revealLine })
 
 onMounted(async () => {
   await nextTick()
-  if (editorRef.value && !editor.value) {
-    editor.value = monaco.editor.create(editorRef.value, {
-      value: props.content,
-      language: props.language || 'plaintext',
-      theme: currentTheme(),
-      automaticLayout: true,
-      minimap: { enabled: false },
-      fontSize: 13,
-      lineNumbers: 'on',
-      scrollBeyondLastLine: false,
-      wordWrap: 'on',
-      tabSize: 2,
-      insertSpaces: true,
-      bracketPairColorization: { enabled: true },
-      guides: { bracketPairs: true },
-    })
+  if (!editorRef.value || editor.value) return
 
-    editor.value.onDidChangeModelContent(() => {
-      emit('update:content', editor.value!.getValue())
-    })
-  }
+  model = createModel(props.content, modelKeyFor(props.modelKey))
+  models.set(modelKeyFor(props.modelKey), model)
+  editor.value = monaco.editor.create(editorRef.value, {
+    model,
+    theme: currentTheme(),
+    automaticLayout: true,
+    minimap: { enabled: false },
+    fontSize: 13,
+    lineNumbers: 'on',
+    scrollBeyondLastLine: false,
+    wordWrap: 'on',
+    tabSize: 2,
+    insertSpaces: true,
+    bracketPairColorization: { enabled: true },
+    guides: { bracketPairs: true },
+  })
+
+  editor.value.onDidChangeModelContent(() => {
+    // Ignore our own writes, or this echoes back into the store and re-enters.
+    if (applying) return
+    emit('update:content', editor.value!.getValue())
+  })
+
+  // Let Monaco finish its first layout before declaring the editor usable.
+  editor.value.onDidLayoutChange(() => {
+    if (!ready.value) ready.value = true
+  })
+  // Belt and braces: some configurations never fire onDidLayoutChange.
+  requestAnimationFrame(() => {
+    if (!ready.value) ready.value = true
+  })
 })
 
 onUnmounted(() => {
+  // Release everything here rather than during normal tab switches. Detach the
+  // active model before disposing the editor, then dispose every retained model.
+  // getModel() returns null after the editor is disposed, so read it first.
+  const attached = editor.value?.getModel() ?? null
+  editor.value?.setModel(null)
   editor.value?.dispose()
+  if (attached && !attached.isDisposed()) attached.dispose()
+  for (const m of models.values()) {
+    if (!m.isDisposed()) m.dispose()
+  }
+  models.clear()
+  model = null
   editor.value = null
+  ready.value = false
 })
 
-watch(() => props.content, (newVal) => {
-  if (editor.value && editor.value.getValue() !== newVal) {
-    editor.value.setValue(newVal)
-  }
-})
+// A different document: swap the model rather than rebuilding the editor.
+watch(
+  () => props.modelKey,
+  () => {
+    if (!editor.value) return
+    setModel(props.content)
+  },
+)
 
-watch(() => themeStore.mode, () => {
-  if (editor.value) {
-    monaco.editor.setTheme(currentTheme())
-  }
-})
+// Same document, new text (typing, or a loadExample into the current tab).
+watch(
+  () => props.content,
+  (newVal) => {
+    if (!editor.value || applying) return
+    if (editor.value.getValue() === newVal) return
+    applying = true
+    try {
+      editor.value.setValue(newVal)
+    } finally {
+      applying = false
+    }
+  },
+)
+
+watch(
+  () => themeStore.mode,
+  () => {
+    if (editor.value) monaco.editor.setTheme(currentTheme())
+  },
+)
 </script>
 
 <template>
-  <div ref="editorRef" class="w-full h-full" />
+  <div ref="editorRef" class="w-full h-full" :data-monaco-ready="ready ? 'true' : 'false'" />
 </template>

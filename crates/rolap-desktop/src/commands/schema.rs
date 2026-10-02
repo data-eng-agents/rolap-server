@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 
+use super::cmd_err;
+
 /// Archive dir name, relative to the pinned workspace root.
 pub const ARCHIVE_DIR_NAME: &str = "archive/xmla";
 /// Archive metadata schema version.
@@ -65,13 +67,15 @@ pub fn workspace_root() -> PathBuf {
 /// Rejects absolute escapes and `..` traversal outside the root. For files
 /// that do not exist yet (explicit saves of new paths), the parent must
 /// exist inside the root.
-pub fn resolve_schema_path(root: &Path, path: &str) -> Result<PathBuf, String> {
+/// `command` is only used to label failures in the log, so the entry says
+/// which command failed rather than just that something did.
+pub fn resolve_schema_path(root: &Path, path: &str, command: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("empty schema path".to_string());
     }
     let root_canon = root
         .canonicalize()
-        .map_err(|e| format!("workspace root not accessible: {e}"))?;
+        .map_err(|e| cmd_err(command, format!("workspace root not accessible: {e}")))?;
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
@@ -80,7 +84,7 @@ pub fn resolve_schema_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     let canonical = if candidate.exists() {
         candidate
             .canonicalize()
-            .map_err(|e| format!("cannot resolve path: {e}"))?
+            .map_err(|e| cmd_err(command, format!("cannot resolve path: {e}")))?
     } else {
         let parent = candidate.parent().ok_or("path has no parent")?;
         if !parent.exists() {
@@ -91,7 +95,7 @@ pub fn resolve_schema_path(root: &Path, path: &str) -> Result<PathBuf, String> {
         }
         let parent_canon = parent
             .canonicalize()
-            .map_err(|e| format!("cannot resolve parent: {e}"))?;
+            .map_err(|e| cmd_err(command, format!("cannot resolve parent: {e}")))?;
         if !parent_canon.starts_with(&root_canon) {
             return Err(format!("path traversal detected: {path}"));
         }
@@ -657,9 +661,11 @@ pub fn archive_current(
     diff_summary_text: &str,
     validation_passed: Option<bool>,
     physical_check: &str,
+    command: &str,
 ) -> Result<ArchiveOutcome, String> {
     let base = archive_base_for(abs_path, root_canon);
-    std::fs::create_dir_all(&base).map_err(|e| format!("cannot create archive dir: {e}"))?;
+    std::fs::create_dir_all(&base)
+        .map_err(|e| cmd_err(command, format!("cannot create archive dir: {e}")))?;
     let basename = abs_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -671,7 +677,8 @@ pub fn archive_current(
         n += 1;
         bak = base.join(format!("{stem}-{n:02}.bak"));
     }
-    std::fs::write(&bak, current_bytes).map_err(|e| format!("archive write failed: {e}"))?;
+    std::fs::write(&bak, current_bytes)
+        .map_err(|e| cmd_err(command, format!("archive write failed: {e}")))?;
     let meta_path = PathBuf::from(format!("{}.meta.json", bak.to_string_lossy()));
     let meta = serde_json::json!({
         "v": META_VERSION,
@@ -688,7 +695,7 @@ pub fn archive_current(
         &meta_path,
         serde_json::to_string_pretty(&meta).unwrap_or_default(),
     )
-    .map_err(|e| format!("archive meta write failed: {e}"))?;
+    .map_err(|e| cmd_err(command, format!("archive meta write failed: {e}")))?;
     enforce_retention(&base, &basename);
     Ok(ArchiveOutcome {
         bak_path: display_path(root_canon, &bak),
@@ -774,10 +781,11 @@ pub fn list_archives(root_canon: &Path, abs_path: &Path) -> Vec<serde_json::Valu
 }
 
 /// Atomic write: temp file in same dir + rename.
-pub fn write_atomic(abs_path: &Path, content: &str) -> Result<(), String> {
+pub fn write_atomic(abs_path: &Path, content: &str, command: &str) -> Result<(), String> {
     let tmp = abs_path.with_extension("tmp.rolap-write");
-    std::fs::write(&tmp, content).map_err(|e| format!("write failed: {e}"))?;
-    std::fs::rename(&tmp, abs_path).map_err(|e| format!("atomic rename failed: {e}"))?;
+    std::fs::write(&tmp, content).map_err(|e| cmd_err(command, format!("write failed: {e}")))?;
+    std::fs::rename(&tmp, abs_path)
+        .map_err(|e| cmd_err(command, format!("atomic rename failed: {e}")))?;
     Ok(())
 }
 
@@ -789,10 +797,11 @@ pub fn write_atomic(abs_path: &Path, content: &str) -> Result<(), String> {
 #[tauri::command]
 pub fn read_schema_file(path: String) -> Result<serde_json::Value, String> {
     let root = workspace_root();
-    let abs = resolve_schema_path(&root, &path)?;
+    let abs = resolve_schema_path(&root, &path, "read_schema_file")?;
     let kind = SchemaKind::detect(&abs)
         .ok_or_else(|| format!("unsupported schema extension (want .yaml/.yml/.xml): {path}"))?;
-    let content = std::fs::read_to_string(&abs).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let content = std::fs::read_to_string(&abs)
+        .map_err(|e| cmd_err("read_schema_file", format!("cannot read {path}: {e}")))?;
     let root_canon = root.canonicalize().unwrap_or(root);
     Ok(serde_json::json!({
         "path": display_path(&root_canon, &abs),
@@ -806,9 +815,12 @@ pub fn read_schema_file(path: String) -> Result<serde_json::Value, String> {
 #[tauri::command]
 pub fn list_schema_files() -> Result<serde_json::Value, String> {
     let root = workspace_root();
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| format!("workspace root not accessible: {e}"))?;
+    let root_canon = root.canonicalize().map_err(|e| {
+        cmd_err(
+            "list_schema_files",
+            format!("workspace root not accessible: {e}"),
+        )
+    })?;
     Ok(serde_json::json!({ "files": collect_schema_files(&root_canon) }))
 }
 
@@ -822,10 +834,13 @@ pub fn validate_local(path: String, content: String) -> Result<serde_json::Value
 #[tauri::command]
 pub fn list_schema_archive(path: String) -> Result<serde_json::Value, String> {
     let root = workspace_root();
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| format!("workspace root not accessible: {e}"))?;
-    let abs = resolve_schema_path(&root, &path)?;
+    let root_canon = root.canonicalize().map_err(|e| {
+        cmd_err(
+            "list_schema_archive",
+            format!("workspace root not accessible: {e}"),
+        )
+    })?;
+    let abs = resolve_schema_path(&root, &path, "list_schema_archive")?;
     Ok(serde_json::json!({ "archives": list_archives(&root_canon, &abs) }))
 }
 
@@ -837,17 +852,25 @@ pub fn restore_schema_archive(
     archive_path: String,
 ) -> Result<serde_json::Value, String> {
     let root = workspace_root();
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| format!("workspace root not accessible: {e}"))?;
-    let abs = resolve_schema_path(&root, &path)?;
-    let bak = resolve_schema_path(&root, &archive_path)?;
+    let root_canon = root.canonicalize().map_err(|e| {
+        cmd_err(
+            "restore_schema_archive",
+            format!("workspace root not accessible: {e}"),
+        )
+    })?;
+    let abs = resolve_schema_path(&root, &path, "restore_schema_archive")?;
+    let bak = resolve_schema_path(&root, &archive_path, "restore_schema_archive")?;
     // The backup must live inside the pinned archive base (abuse guard).
     let base = archive_base_for(&abs, &root_canon);
     if !bak.starts_with(&base) {
         return Err("archive path is outside the archive directory".to_string());
     }
-    let bak_bytes = std::fs::read(&bak).map_err(|e| format!("cannot read archive: {e}"))?;
+    let bak_bytes = std::fs::read(&bak).map_err(|e| {
+        cmd_err(
+            "restore_schema_archive",
+            format!("cannot read archive: {e}"),
+        )
+    })?;
     // Verify hash against meta when present.
     let meta_path = PathBuf::from(format!("{}.meta.json", bak.to_string_lossy()));
     if let Ok(meta_text) = std::fs::read_to_string(&meta_path) {
@@ -867,10 +890,22 @@ pub fn restore_schema_archive(
         let existing = String::from_utf8_lossy(&current).to_string();
         if restored != existing {
             let summary = diff_summary(&existing, &restored);
-            archive_current(&root_canon, &abs, &current, &summary, None, "not-run")?;
+            archive_current(
+                &root_canon,
+                &abs,
+                &current,
+                &summary,
+                None,
+                "not-run",
+                "restore_schema_archive",
+            )?;
         }
     }
-    write_atomic(&abs, &String::from_utf8_lossy(&bak_bytes))?;
+    write_atomic(
+        &abs,
+        &String::from_utf8_lossy(&bak_bytes),
+        "restore_schema_archive",
+    )?;
     Ok(serde_json::json!({
         "success": true,
         "bak_path": display_path(&root_canon, &bak),
@@ -897,9 +932,13 @@ fn y_seq<'a>(m: &'a serde_yaml::Mapping, k: &str) -> Option<&'a Vec<serde_yaml::
 /// XMLA_PLAN.md §1.1: pure `serde_yaml`, no semantic-model or connector
 /// dependency, so the star canvas and model tree work with the server
 /// stopped. L3/L4 correctness is still the server's call.
-pub fn extract_cube_graph(content: &str, source_path: &str) -> Result<serde_json::Value, String> {
-    let value: serde_yaml::Value =
-        serde_yaml::from_str(content).map_err(|e| format!("YAML parse error: {e}"))?;
+pub fn extract_cube_graph(
+    content: &str,
+    source_path: &str,
+    command: &str,
+) -> Result<serde_json::Value, String> {
+    let value: serde_yaml::Value = serde_yaml::from_str(content)
+        .map_err(|e| cmd_err(command, format!("YAML parse error in {source_path}: {e}")))?;
     let root = value.as_mapping().ok_or("root must be a mapping")?;
     let cube = root
         .get(serde_yaml::Value::String("cube".to_string()))
@@ -1019,13 +1058,17 @@ pub fn extract_cube_graph(content: &str, source_path: &str) -> Result<serde_json
 #[tauri::command]
 pub fn get_cube_graph(path: String) -> Result<serde_json::Value, String> {
     let root = workspace_root();
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| format!("workspace root not accessible: {e}"))?;
-    let abs = resolve_schema_path(&root, &path)?;
+    let root_canon = root.canonicalize().map_err(|e| {
+        cmd_err(
+            "get_cube_graph",
+            format!("workspace root not accessible: {e}"),
+        )
+    })?;
+    let abs = resolve_schema_path(&root, &path, "get_cube_graph")?;
     let kind =
         SchemaKind::detect(&abs).ok_or_else(|| format!("unsupported schema extension: {path}"))?;
-    let content = std::fs::read_to_string(&abs).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let content = std::fs::read_to_string(&abs)
+        .map_err(|e| cmd_err("get_cube_graph", format!("cannot read {path}: {e}")))?;
     let rel = display_path(&root_canon, &abs);
     if kind == SchemaKind::Xml {
         return Ok(serde_json::json!({
@@ -1036,7 +1079,7 @@ pub fn get_cube_graph(path: String) -> Result<serde_json::Value, String> {
             }],
         }));
     }
-    extract_cube_graph(&content, &rel)
+    extract_cube_graph(&content, &rel, "get_cube_graph")
 }
 
 #[cfg(test)]
@@ -1083,8 +1126,10 @@ mod tests {
     fn traversal_rejected() {
         let root = tmp_root("traversal");
         let canon = root.canonicalize().unwrap();
-        assert!(resolve_schema_path(&canon, "../../../etc/passwd").is_err());
-        assert!(resolve_schema_path(&canon, "C:/Windows/System32/drivers/etc/hosts").is_err());
+        assert!(resolve_schema_path(&canon, "../../../etc/passwd", "test").is_err());
+        assert!(
+            resolve_schema_path(&canon, "C:/Windows/System32/drivers/etc/hosts", "test").is_err()
+        );
     }
 
     #[test]
@@ -1132,7 +1177,7 @@ mod tests {
         let abs = schema.canonicalize().unwrap();
         for i in 0..(RETENTION_PER_FILE + 5) {
             let bytes = format!("{GOOD_YAML}# {i}\n").into_bytes();
-            archive_current(&canon, &abs, &bytes, "test", Some(true), "passed").unwrap();
+            archive_current(&canon, &abs, &bytes, "test", Some(true), "passed", "test").unwrap();
         }
         let entries = list_archives(&canon, &abs);
         assert_eq!(entries.len(), RETENTION_PER_FILE);
@@ -1226,7 +1271,7 @@ mod tests {
 
     #[test]
     fn cube_graph_golden_shape() {
-        let g = extract_cube_graph(SALES_CUBE, "schemas/examples/sales_cube.yaml").unwrap();
+        let g = extract_cube_graph(SALES_CUBE, "schemas/examples/sales_cube.yaml", "test").unwrap();
         let cubes = g["cubes"].as_array().unwrap();
         assert_eq!(cubes.len(), 1, "one cube per file");
         let c = &cubes[0];
@@ -1275,8 +1320,8 @@ mod tests {
 
     #[test]
     fn cube_graph_rejects_malformed_yaml() {
-        assert!(extract_cube_graph("cube: [unclosed", "x.yaml").is_err());
-        assert!(extract_cube_graph("not_a_cube: true", "x.yaml").is_err());
+        assert!(extract_cube_graph("cube: [unclosed", "x.yaml", "test").is_err());
+        assert!(extract_cube_graph("not_a_cube: true", "x.yaml", "test").is_err());
     }
 
     #[test]
@@ -1293,7 +1338,7 @@ mod tests {
         dim_column: id
         relationship: many_to_one
 "#;
-        let g = extract_cube_graph(src, "x.yaml").unwrap();
+        let g = extract_cube_graph(src, "x.yaml", "test").unwrap();
         let d = &g["cubes"][0]["dimensions"][0];
         assert_eq!(d["ref"], "shared/dimensions/geo.yaml");
         assert!(d["table"].is_null(), "conformed dims carry no local table");

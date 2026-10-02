@@ -8,19 +8,9 @@ import ConnectionSelect from '@/components/connection-select.vue'
 import LogViewer from '@/components/LogViewer.vue'
 import ToggleTheme from '@/components/toggle-theme.vue'
 import ThemePopover from '@/components/theme-popover.vue'
-import { computed } from 'vue'
 
 const themeStore = useThemeStore()
 useTheme()
-
-const currentConnection = computed(() => {
-  const saved = localStorage.getItem('olapassist_connections')
-  if (saved) {
-    const connections = JSON.parse(saved)
-    return connections.find((c: any) => c.active)
-  }
-  return null
-})
 </script>
 
 <template>

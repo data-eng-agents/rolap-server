@@ -17,6 +17,10 @@ node_modules/
 crates/rolap-desktop/apps/desktop/dist/
 # Vite/tsbuildinfo caches
 *.tsbuildinfo
+# Playwright E2E output (traces, screenshots, html report)
+crates/rolap-desktop/apps/desktop/test-results/
+crates/rolap-desktop/apps/desktop/playwright-report/
+crates/rolap-desktop/apps/desktop/.playwright/
 # Stray local artifacts in the desktop app dir
 *.rolap-write
 .tmp.rolap-write

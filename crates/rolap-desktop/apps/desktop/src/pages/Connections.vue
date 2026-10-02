@@ -1,6 +1,6 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { Plus, Trash2, Check, Wifi, Edit, TestTube, Save } from '@lucide/vue'
+import { Plus, Trash2, Wifi, Edit, TestTube, Save } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
@@ -105,15 +105,19 @@ const setActive = (id: string) => {
   toast.success('Set as active')
 }
 
-const testConnection = async (conn: Connection) => {
-  toast.info('Testing...')
+// `conn` is accepted because the row button passes it, but the XMLA probe goes
+// to the configured server endpoint rather than to that row's host - so this
+// reports server reachability, not per-connection health. Named `_conn` to say
+// so at the call site; a per-connection probe needs a dedicated command.
+const testConnection = async (_conn: Connection) => {
+  toast.info('Testing server connection...')
   try {
     await invoke('xmla_discover', {
       requestType: 'DISCOVER_DATASOURCES',
       restrictions: {},
       properties: {},
     })
-    toast.success('Connected')
+    toast.success('Server reachable')
   } catch {
     toast.error('Connection failed')
   }

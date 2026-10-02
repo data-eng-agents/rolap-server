@@ -37,8 +37,66 @@ export interface LoggingSettings {
   tempDirSource: string
   retentionDays: number
   filePrefix: string
-  envOverride: string | null
 }
+
+/**
+ * The wire shapes returned by the Rust commands, in the snake_case they
+ * actually use. Tauri does not rename JSON keys, so these are what arrives.
+ *
+ * This indirection is not ceremony: the store used to type the response as the
+ * camelCase `LogPage` and assign it straight through, which silently made
+ * errorCount/warnCount/hasNext/hasPrev/pageSize/logDir all `undefined`. The
+ * error badge read 0 with errors present, paging never advanced, and the folder
+ * controls showed blanks. The compiler could not catch it because the shape was
+ * only an assertion on `invoke<...>`.
+ */
+interface LogPageWire {
+  entries: LogEntry[]
+  total: number
+  page: number
+  page_size: number
+  has_next: boolean
+  has_prev: boolean
+  error_count: number
+  warn_count: number
+  log_dir: string
+  files: string[]
+}
+
+interface LoggingSettingsWire {
+  dir: string
+  configured_dir: string
+  project_root: string
+  project_log_dir: string | null
+  temp_dir: string
+  temp_dir_source: string
+  retention_days: number
+  file_prefix: string
+}
+
+const toLogPage = (w: LogPageWire): LogPage => ({
+  entries: w.entries ?? [],
+  total: w.total ?? 0,
+  page: w.page ?? 0,
+  pageSize: w.page_size ?? 50,
+  hasNext: w.has_next ?? false,
+  hasPrev: w.has_prev ?? false,
+  errorCount: w.error_count ?? 0,
+  warnCount: w.warn_count ?? 0,
+  logDir: w.log_dir ?? '',
+  files: w.files ?? [],
+})
+
+const toLoggingSettings = (w: LoggingSettingsWire): LoggingSettings => ({
+  dir: w.dir ?? '',
+  configuredDir: w.configured_dir ?? '',
+  projectRoot: w.project_root ?? '',
+  projectLogDir: w.project_log_dir ?? null,
+  tempDir: w.temp_dir ?? '',
+  tempDirSource: w.temp_dir_source ?? '',
+  retentionDays: w.retention_days ?? 30,
+  filePrefix: w.file_prefix ?? 'app.log',
+})
 
 export const useLogStore = defineStore('logs', () => {
   const page = ref<LogPage | null>(null)
@@ -55,23 +113,28 @@ export const useLogStore = defineStore('logs', () => {
   const load = async (targetPage = currentPage.value) => {
     loading.value = true
     try {
-      const res = await invoke<LogPage>('read_logs', {
+      // `LogQuery` has no serde rename, so the wire key is snake_case. Sending
+      // `pageSize` was ignored and the page size silently fell back to the
+      // Rust default.
+      const res = await invoke<LogPageWire>('read_logs', {
         query: {
           level: level.value,
           page: targetPage,
-          pageSize: pageSize.value,
+          page_size: pageSize.value,
           search: search.value,
         },
       })
-      page.value = res
-      currentPage.value = res.page
+      page.value = toLogPage(res)
+      currentPage.value = page.value.page
     } finally {
       loading.value = false
     }
   }
 
   const loadSettings = async () => {
-    settings.value = await invoke<LoggingSettings>('get_logging_settings')
+    settings.value = toLoggingSettings(
+      await invoke<LoggingSettingsWire>('get_logging_settings'),
+    )
     return settings.value
   }
 

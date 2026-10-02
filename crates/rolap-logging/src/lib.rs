@@ -357,9 +357,113 @@ pub fn sweep_old_logs(dir: &Path, retention_days: u32) {
     }
 }
 
-/// Mask a secret. Never log the value itself.
-pub fn redact_secret(_value: &str) -> String {
-    "***".to_string()
+/// Replacement text written in place of a masked secret.
+const MASK: &str = "***";
+
+/// Keys whose value is a secret when they appear as `key=value` or `key: value`
+/// in a line that is about to be logged.
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "access_key",
+    "secret_key",
+    "authorization",
+    "auth",
+];
+
+/// Mask secrets inside a free-text line, preserving everything else.
+///
+/// The failure mode this replaces was worse than leaking: the old version
+/// returned a bare `"***"` for *any* input, so every frontend error was logged
+/// as `"message":"***"` with no description at all - which defeats the whole
+/// point of having a log to read. So mask in place instead:
+///
+/// ```text
+/// "connect failed: password=hunter2 host=db" -> "connect failed: password=*** host=db"
+/// ```
+///
+/// A value is masked when it is labelled by one of [`SECRET_KEYS`], either as
+/// `key=value` or `key: value`, with optional surrounding quotes.
+///
+/// A bare, unlabelled secret cannot be recognised and is therefore *not*
+/// masked. Do not rely on this for one: pass such values through
+/// [`redact_connection_string`] for URLs, or log them in a dedicated
+/// always-masked field instead of concatenating them into a message.
+pub fn redact_secret(input: &str) -> String {
+    if input.is_empty() {
+        return MASK.to_string();
+    }
+    let mut out = input.to_string();
+    for key in SECRET_KEYS {
+        for sep in ['=', ':'] {
+            // `key<sep>` then everything up to whitespace, minus trailing quotes.
+            let needle = format!("{key}{sep}");
+            let mut from = 0usize;
+            while let Some(found) = out[from..].find(&needle) {
+                let value_start = from + found + needle.len();
+                // Require a boundary before the key so `mypassword=x` and
+                // `notpassword=x` are left alone.
+                let key_start = from + found;
+                let boundary_ok = key_start == 0
+                    || !out[..key_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if !boundary_ok {
+                    from = value_start;
+                    continue;
+                }
+                // `password: hunter2` has a gap after the separator. Skip it,
+                // otherwise the space reads as an empty value and the real
+                // value is left in the clear.
+                let mut value_start = value_start;
+                let gap: String = out[value_start..]
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .collect();
+                value_start += gap.len();
+                let rest = &out[value_start..];
+                // A quoted value may contain spaces (passwords do), so take it
+                // to the closing quote rather than the next whitespace.
+                let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'');
+                let (value_end, quoted) = match quote {
+                    Some(q) => {
+                        let body = &rest[q.len_utf8()..];
+                        match body.find(q) {
+                            Some(rel) => (q.len_utf8() + rel + q.len_utf8(), true),
+                            None => (rest.len(), false),
+                        }
+                    }
+                    None => (rest.find(char::is_whitespace).unwrap_or(rest.len()), false),
+                };
+                let value = &rest[..value_end];
+                let replacement = if value.is_empty() {
+                    String::new()
+                } else if quoted {
+                    format!(
+                        "{}{MASK}{}",
+                        value.chars().next().unwrap(),
+                        value.chars().last().unwrap()
+                    )
+                } else {
+                    MASK.to_string()
+                };
+                out = format!(
+                    "{}{}{}",
+                    &out[..value_start],
+                    replacement,
+                    &out[value_start + value_end..]
+                );
+                from = value_start + replacement.len();
+            }
+        }
+    }
+    out
 }
 
 /// Mask credentials inside a connection string or URL.
@@ -421,9 +525,52 @@ mod tests {
     }
 
     #[test]
-    fn redact_secret_never_leaks_the_value() {
-        assert_eq!(redact_secret("hunter2"), "***");
+    fn redact_secret_masks_labelled_values_in_place() {
+        // The whole point: the failure description survives, the value does not.
+        assert_eq!(
+            redact_secret("connect failed: password=hunter2 host=db"),
+            "connect failed: password=*** host=db"
+        );
+        assert_eq!(redact_secret("token=abc123"), "token=***");
+        assert_eq!(redact_secret("api_key: xyz789"), "api_key: ***");
+        // Quoted values keep their quotes.
+        assert_eq!(redact_secret("pwd=\"s3 cr3t\""), "pwd=\"***\"");
+        assert_eq!(redact_secret("secret='abc'"), "secret='***'");
+        // Several in one line.
+        assert_eq!(
+            redact_secret("password=a token=b host=c"),
+            "password=*** token=*** host=c"
+        );
+    }
+
+    #[test]
+    fn redact_secret_leaves_ordinary_text_intact() {
+        // A description with no secret in it must come through verbatim. The
+        // old blanket "***" hid exactly these, which is why frontend errors
+        // were unreadable.
+        assert_eq!(
+            redact_secret("Cannot read properties of undefined (reading 'length')"),
+            "Cannot read properties of undefined (reading 'length')"
+        );
+        assert_eq!(
+            redact_secret("connection to 127.0.0.1:9000 refused"),
+            "connection to 127.0.0.1:9000 refused"
+        );
+        // Similar-looking words must not trigger masking.
+        assert_eq!(redact_secret("mypassword=x"), "mypassword=x");
+        assert_eq!(redact_secret("author=alice"), "author=alice");
+        assert_eq!(redact_secret("no secrets here"), "no secrets here");
         assert_eq!(redact_secret(""), "***");
+    }
+
+    #[test]
+    fn redact_secret_covers_every_declared_key() {
+        for key in SECRET_KEYS {
+            let line = format!("{key}=value123");
+            let masked = redact_secret(&line);
+            assert!(!masked.contains("value123"), "{key} leaked: {masked}");
+            assert!(masked.contains(MASK), "{key} was not masked: {masked}");
+        }
     }
 
     #[test]

@@ -3,10 +3,7 @@ import { ref, onMounted } from 'vue'
 import { Server, Database, Zap, Activity, RefreshCw } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
-import Badge from '@/components/ui/badge.vue'
-import { useToast } from '@/composables/useToast'
 import { invoke } from '@tauri-apps/api/core'
-import type {} from 'vue'
 
 interface ServerInfo {
   version: string
@@ -19,7 +16,6 @@ interface ServerInfo {
 
 const serverInfo = ref<ServerInfo | null>(null)
 const loading = ref(true)
-const toast = useToast()
 
 const fetchServerInfo = async () => {
   try {

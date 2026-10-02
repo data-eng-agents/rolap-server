@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use rolap_logging::{current_dir, FILE_PREFIX, RETENTION_SWEEP_DAYS};
 use serde_json::{json, Value};
 
+use super::cmd_err;
+
 /// Most recent lines considered for a page. Older entries stay on disk and are
 /// reachable with the CLI; the UI is for "what just went wrong".
 pub const MAX_TAIL_LINES: usize = 5000;
@@ -139,7 +141,7 @@ pub fn read_logs(query: LogQuery) -> Result<Value, String> {
             .unwrap_or("")
             .to_string();
         let lines = tail_lines(file, MAX_TAIL_LINES)
-            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+            .map_err(|e| cmd_err("read_logs", format!("cannot read {}: {e}", file.display())))?;
         // Parse in reverse so `all` ends up newest-first.
         for (i, raw) in lines.iter().rev().enumerate() {
             let Some(entry) = entry_from_line(raw, &name, i) else {
@@ -244,7 +246,7 @@ pub fn set_log_dir(state: tauri::State<'_, crate::AppState>, dir: String) -> Res
         let mut config = state
             .assist_config
             .lock()
-            .map_err(|e| format!("lock failed: {e}"))?;
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         config.logging.dir = Some(trimmed.to_string());
         config.save()?;
     }

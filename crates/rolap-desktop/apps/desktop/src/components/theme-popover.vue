@@ -39,9 +39,11 @@ const setAccent = (color: string) => {
   document.documentElement.style.setProperty('--primary', `var(--${color}-500)`)
 }
 
-const setLayout = (layout: ContentLayout) => {
-  themeStore.setLayout(layout)
-}
+  // The store action is setContentLayout, not setLayout - the old name did not
+  // exist, so choosing a layout threw instead of applying it.
+  const setLayout = (layout: ContentLayout) => {
+    themeStore.setContentLayout(layout)
+  }
 </script>
 
 <template>

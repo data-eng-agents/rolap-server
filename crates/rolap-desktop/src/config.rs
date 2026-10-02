@@ -119,10 +119,14 @@ impl AssistConfig {
 
     /// Load from a specific path.
     pub fn load_from(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let cfg: AssistConfig =
-            serde_yaml::from_str(&text).map_err(|e| format!("invalid OlapAssist.yaml: {e}"))?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            tracing::error!(target: "command", command = "config.load", "cannot read config: {e}");
+            format!("cannot read {}: {e}", path.display())
+        })?;
+        let cfg: AssistConfig = serde_yaml::from_str(&text).map_err(|e| {
+                tracing::error!(target: "command", command = "config.load", "invalid OlapAssist.yaml: {e}");
+                format!("invalid OlapAssist.yaml: {e}")
+            })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -167,8 +171,14 @@ impl AssistConfig {
     pub fn save(&self) -> Result<(), String> {
         self.validate()?;
         let path = config_path();
-        let yaml = serde_yaml::to_string(self).map_err(|e| format!("serialization failed: {e}"))?;
-        std::fs::write(&path, yaml).map_err(|e| format!("failed to write config: {e}"))?;
+        let yaml = serde_yaml::to_string(self).map_err(|e| {
+                tracing::error!(target: "command", command = "config.save", "serialization failed: {e}");
+                format!("serialization failed: {e}")
+            })?;
+        std::fs::write(&path, yaml).map_err(|e| {
+                tracing::error!(target: "command", command = "config.save", "failed to write config: {e}");
+                format!("failed to write config: {e}")
+            })?;
         Ok(())
     }
 

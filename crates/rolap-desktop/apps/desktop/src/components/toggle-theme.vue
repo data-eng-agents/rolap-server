@@ -22,9 +22,14 @@ const modes: { value: ThemeMode; label: string; icon: any }[] = [
   { value: 'system', label: 'System', icon: Monitor },
 ]
 
-const setMode = (mode: ThemeMode) => {
-  themeStore.setMode(mode)
-  open.value = false
+// reka-ui types the radio group's update payload as AcceptableValue (string |
+// number | boolean | object), not as the store's ThemeMode. Narrow it here
+// rather than widening ThemeMode, so a bad value cannot reach the store.
+const setMode = (value: unknown) => {
+  if (typeof value === 'string') {
+    themeStore.setMode(value as ThemeMode)
+    open.value = false
+  }
 }
 </script>
 

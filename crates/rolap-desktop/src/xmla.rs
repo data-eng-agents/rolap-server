@@ -35,10 +35,10 @@ pub struct QueryResultJson {
 /// Also used by the control-plane calls in `commands`, so the desktop keeps
 /// exactly one HTTP client (DESKTOP_SPEC.md §5.3).
 pub(crate) fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|e| format!("http client: {e}"))
+    reqwest::Client::builder().no_proxy().build().map_err(|e| {
+        tracing::error!(target: "command", command = "xmla", "http client: {e}");
+        format!("http client: {e}")
+    })
 }
 
 /// Base64 for the Basic Auth header. Standard alphabet, no dependencies.
@@ -140,13 +140,16 @@ pub async fn post_soap(base: &str, envelope: &str, soap_action: &str) -> Result<
         .body(envelope.to_string())
         .send()
         .await
-        .map_err(|e| format!("request to {url} failed: {e}"))?;
+        .map_err(|e| {
+            tracing::error!(target: "command", command = "xmla", "request to {url} failed: {e}");
+            format!("request to {url} failed: {e}")
+        })?;
 
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("read response: {e}"))?;
+    let body = resp.text().await.map_err(|e| {
+        tracing::error!(target: "command", command = "xmla", "read response: {e}");
+        format!("read response: {e}")
+    })?;
     if !status.is_success() {
         return Err(fault_string(&body)
             .unwrap_or_else(|| format!("HTTP {status}: {}", truncate(&body, 400))));

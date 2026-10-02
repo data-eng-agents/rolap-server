@@ -32,10 +32,18 @@ pub fn log_frontend_event(
     message: String,
     stack: Option<String>,
 ) -> Result<(), String> {
+    // redact_secret masks labelled secrets in place and leaves everything else
+    // alone, so the description survives and only the value goes. The stack can
+    // carry a URL, so it also goes through redact_connection_string.
+    let stack = stack
+        .as_deref()
+        .map(rolap_logging::redact_connection_string)
+        .map(|s| rolap_logging::redact_secret(&s))
+        .unwrap_or_default();
     tracing::error!(
         target: "frontend",
         context = %rolap_logging::redact_secret(&context),
-        stack = stack.as_deref().unwrap_or(""),
+        stack = %stack,
         "{}",
         rolap_logging::redact_secret(&message),
     );
@@ -391,10 +399,13 @@ pub async fn save_schema_file_archived(
     expected_disk: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let root = schema::workspace_root();
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| format!("workspace root not accessible: {e}"))?;
-    let abs = schema::resolve_schema_path(&root, &path)?;
+    let root_canon = root.canonicalize().map_err(|e| {
+        cmd_err(
+            "write_schema",
+            format!("workspace root not accessible: {e}"),
+        )
+    })?;
+    let abs = schema::resolve_schema_path(&root, &path, "write_schema")?;
 
     // 1-3. Local L1/L2, remote L3/L3b/L4, idempotency, concurrency.
     let local = schema::validate_local_report(&path, &content, "");
@@ -444,12 +455,13 @@ pub async fn save_schema_file_archived(
             &summary,
             validation_passed,
             physical_check,
+            "write_schema",
         )?;
         Some(o)
     } else {
         None
     };
-    schema::write_atomic(&abs, &content)?;
+    schema::write_atomic(&abs, &content, "write_schema")?;
 
     Ok(serde_json::json!({
         "success": true,
@@ -549,7 +561,7 @@ pub async fn execute_mdx(
         config.server_url().to_string()
     };
     let result = crate::xmla::execute_mdx(&base, &mdx).await?;
-    serde_json::to_value(result).map_err(|e| e.to_string())
+    serde_json::to_value(result).map_err(|e| cmd_err("execute_mdx", e))
 }
 
 /// XMLA Discover request; returns the raw SOAP response XML.

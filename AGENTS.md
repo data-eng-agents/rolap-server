@@ -76,9 +76,20 @@ verbosity here must never change what the audit records.
   30 days, swept by `rolap_logging::sweep_old_logs` at startup. A filename it
   cannot parse is left alone.
 - **Never log a password, token, or connection string with credentials.**
-  Pass the username and the failure reason only, and run
-  `rolap_logging::redact_secret` / `redact_connection_string` over anything
-  user-supplied.
+  `rolap_logging::redact_secret` masks secrets **in place**, leaving the rest of
+  the line intact: `"connect failed: password=hunter2 host=db"` becomes
+  `"connect failed: password=*** host=db"`. It masks any value labelled by a
+  known secret key (`password`, `passwd`, `pwd`, `secret`, `token`, `api_key`,
+  `apikey`, `access_key`, `secret_key`, `authorization`, `auth`) as `key=value`
+  or `key: value`, honouring quotes so a password containing spaces is still
+  fully masked.
+  A **bare, unlabelled secret is not recognised** and will not be masked, so do
+  not concatenate one into a message. Use `redact_connection_string` for
+  anything shaped like a URL (`ch://user:pass@host` → `ch://user:***@host`),
+  otherwise pass the value in its own always-masked field. Do not "fix" this by
+  masking whole lines: an earlier version returned a bare `***` for every input
+  and made every frontend error log as `"message":"***"`, which is why the rule
+  is *preserve the description, replace the value*.
 - **Command failures** go through `cmd_err` in `src/commands/mod.rs` (which
   logs `target: "command"`), never a bare `map_err(|e| e.to_string())`. A
   toast and the log must never disagree about what failed.

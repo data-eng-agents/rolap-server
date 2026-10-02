@@ -183,7 +183,9 @@ pub fn get_active_database(state: State<'_, AppState>) -> Result<serde_json::Val
         .assist_config
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
-    let db = config.active_database()?;
+    let db = config
+        .active_database()
+        .map_err(|e| cmd_err("active_database", e))?;
     Ok(serde_json::json!({
         "name": db.name,
         "type": db.db_type,
@@ -218,7 +220,7 @@ pub fn add_database(
     config.databases.push(database.clone());
 
     // Save to file
-    config.save()?;
+    config.save().map_err(|e| cmd_err("config.save", e))?;
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -248,7 +250,7 @@ pub fn remove_database(
     }
 
     // Save to file
-    config.save()?;
+    config.save().map_err(|e| cmd_err("config.save", e))?;
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -272,7 +274,7 @@ pub fn set_active_database(
     config.active = Some(name);
 
     // Save to file
-    config.save()?;
+    config.save().map_err(|e| cmd_err("config.save", e))?;
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -540,7 +542,7 @@ pub fn set_server_settings(
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
     config.set_server_url(url);
-    config.save()?;
+    config.save().map_err(|e| cmd_err("config.save", e))?;
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -560,7 +562,13 @@ pub async fn execute_mdx(
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         config.server_url().to_string()
     };
-    let result = crate::xmla::execute_mdx(&base, &mdx).await?;
+    // `?` here would hand the failure straight to the UI with no log entry at
+    // all: Tauri serialises Err into a rejected promise that the page catches
+    // and renders, so a bad MDX statement was visible on screen and absent
+    // everywhere else. Map it through cmd_err so the toast and the log agree.
+    let result = crate::xmla::execute_mdx(&base, &mdx)
+        .await
+        .map_err(|e| cmd_err("execute_mdx", e))?;
     serde_json::to_value(result).map_err(|e| cmd_err("execute_mdx", e))
 }
 
@@ -577,7 +585,9 @@ pub async fn xmla_discover(
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         config.server_url().to_string()
     };
-    crate::xmla::discover(&base, &request_type).await
+    crate::xmla::discover(&base, &request_type)
+        .await
+        .map_err(|e| cmd_err("xmla_discover", e))
 }
 
 #[cfg(test)]

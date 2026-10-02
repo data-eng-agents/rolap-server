@@ -15,11 +15,10 @@ import { defineConfig, devices } from '@playwright/test'
  * downloaded Chromium, because the Playwright browser download is blocked on
  * this machine. Override with PLAYWRIGHT_BROWSER_CHANNEL=chromium if the
  * browsers are installed.
+ *
+ * Serves a real build (`vite preview`), not the dev server - see the comment on
+ * `webServer` below for why.
  */
-// A dedicated port, not Tauri's 1420. The suite needs a server started with
-// OLAP_E2E=1 (see vite.config.ts), and reusing a plain `npm run dev` on 1420
-// would silently drop the Monaco stub and hang the Schema test. A separate port
-// means the two can run side by side.
 const port = 1421
 const baseURL = `http://localhost:${port}`
 
@@ -41,13 +40,24 @@ export default defineConfig({
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
 
   webServer: {
-    // Vite binds "localhost", which on Windows resolves to ::1 first, so the
-    // server listens on [::1]:<port>. Playwright's baseURL uses localhost,
-    // which matches. See docs/adr/0010 for the same trap on ClickHouse native.
-    command: `npx vite --port ${port} --strictPort`,
+    // A dedicated port, not Tauri's 1420, so an E2E run and a dev server can
+    // coexist. This builds first, then serves the bundle, rather than running
+    // the dev server. A dev server transforms modules on demand, so the first
+    // hit on each route is slow - and several workers hitting it cold is how you
+    // get a suite that passes alone and fails in a full run. Serving the built
+    // output removes that contention and validates the artifact that ships.
+    //
+    // Built to dist-e2e, NOT dist: the build runs with OLAP_E2E=1 (see
+    // vite.config.ts), which swaps Monaco for a stub. Writing that over dist/
+    // would leave the Tauri app pointed at a bundle with a fake editor in it.
+    command:
+      'npm run typecheck && npx vite build --outDir dist-e2e && npx vite preview --outDir dist-e2e --port ' +
+      port +
+      ' --strictPort',
     url: baseURL,
     reuseExistingServer: !process.env.CI,
-    timeout: 180_000,
+    // Generous, because the build is the slow part and happens here.
+    timeout: 300_000,
     env: { OLAP_E2E: '1' },
   },
 })

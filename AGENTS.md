@@ -188,9 +188,17 @@ Then, task-specific:
   `sample-data/`, `emondrian-config/`, `tests/compat_corpus/` placeholders
   stay frozen. Never edit both sides independently — fix the live copy in
   `test-workspace/`. The workspace member (`crates/rolap-test-harness`)
-  runs against the live stack via env overrides
-  (`CLICKHOUSE_HTTP_PORT=8123`, `CLICKHOUSE_NATIVE_PORT=9000`,
-  `ROLAP_DUCKDB_SAMPLE=test-workspace/sample-data/duckdb/sample.duckdb`).
+  runs against the live stack via env overrides: `CLICKHOUSE_HTTP_PORT=8123`,
+  `CLICKHOUSE_NATIVE_PORT=9000`, `CLICKHOUSE_USER=rolap`,
+  `CLICKHOUSE_PASSWORD=rolap`. Those credentials are not optional — the harness
+  defaults to ClickHouse user `default` with an empty password, which the
+  compose stack rejects with `AUTHENTICATION_FAILED`.
+  Do **not** set `ROLAP_DUCKDB_SAMPLE` to a relative path: the harness takes it
+  verbatim, while the test's working directory is the crate, not the repo root,
+  so `test-workspace/sample-data/duckdb/sample.duckdb` resolves to nothing.
+  Leave it unset and the harness finds the sample itself relative to
+  `CARGO_MANIFEST_DIR`. eMondrian must also be up — it is a cold-starting
+  Tomcat/JVM app, so give it a moment before running the suite.
   New MDX seed cases go only in `test-workspace/tests/mdx/`.
 
 ## Architecture Decision Records
@@ -246,23 +254,49 @@ someone creates it, use the Windows-native environment (§0 above), which
 is verified working. If you do create the `rolap` distro, update this
 section and `PLAN.md` to say so.
 
-## Quick command reference (prefix with `$env:Path` cargo setup, §0)
+## Quick command reference
+
+Scripts in `scripts/` wrap the Windows-specific setup (Rust not on PATH, the
+MSVC environment for crates that compile C, cargo `-j 2` to avoid an OOM on
+`rolap-test-harness`) so you do not have to retype it. Run any of them with
+`powershell -ExecutionPolicy Bypass -File scripts/<name>.ps1`.
 
 | Task | Command |
 |---|---|
+| **Start everything** (Compose + server + Vite + client) | `scripts/rolap-start.ps1` — add `-Stop` to tear down, `-SkipInfra` if the containers are already up |
+| Full verification gate | `scripts/verify.ps1` — fmt, clippy, Rust tests, `vue-tsc`, frontend tests, build, Playwright |
+| Smoke-check the control plane | `scripts/test-control-plane.ps1` — the three auth outcomes plus a live L4 validation |
+| Run the member harness vs the live stack | `scripts/test-harness.ps1` — `-TestTarget <name>` for one target |
+| Start just the Vite dev server | `crates/rolap-desktop/scripts/start-vite.ps1` |
+| Build + launch just the desktop client | `crates/rolap-desktop/scripts/run-desktop.ps1` (`-SkipBuild` to reuse the binary) |
 | Build everything | `cargo build` |
 | Unit tests | `cargo test --workspace` |
 | Lint | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings` |
-| Bring up dev backend (ClickHouse) | `docker compose -f docker/docker-compose.dev.yml up -d` |
 | Bring up compatibility environment | `docker compose -f test-workspace/docker-compose.test.yml up -d emondrian foodmart-db clickhouse` |
 | Run the compatibility/harness suite | `cargo test --manifest-path test-workspace/Cargo.toml` |
-| Run the member harness vs live stack | `CLICKHOUSE_HTTP_PORT=8123 CLICKHOUSE_NATIVE_PORT=9000 ROLAP_DUCKDB_SAMPLE=test-workspace/sample-data/duckdb/sample.duckdb cargo test -p rolap-test-harness` |
 | Review golden-file changes | `cargo insta review` (run with CWD=`test-workspace`) |
 | Run the server locally | `cargo run -p rolap-server` |
 | Run the CLI | `cargo run -p rolap-cli -- <subcommand>` |
-| Run the desktop app | `cmd /c "...vcvarsall.bat x64 ... && set CC=cl && set CXX=cl && cargo run -p rolap-desktop"` (see HOW-To-Guides.md) |
 | Type-check frontend | `cd crates/rolap-desktop/apps/desktop; npx vue-tsc -b` |
 | Build frontend | `cd crates/rolap-desktop/apps/desktop; npx vite build` |
+| Desktop E2E | `cd crates/rolap-desktop/apps/desktop; npm run test:e2e` |
+
+Raw commands still work; the prefix for Rust is
+`$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"` and anything linking C
+(`rolap-server`, `rolap-desktop`) needs the `vcvarsall.bat` wrapper from §0.
+`cargo test --workspace` needs `-j 2` here or rustc-LLVM runs out of memory on
+`rolap-test-harness`.
+
+### Desktop E2E
+
+`crates/rolap-desktop/apps/desktop/e2e/` holds regression tests for the bugs the
+centralized log caught. The app is a Tauri shell, so the suite installs a fake
+`window.__TAURI_INTERNALS__.invoke` and runs the real components in a browser.
+It serves a **built** bundle rather than the dev server, on port 1421, with
+Monaco stubbed (otherwise it wedges the browser's main thread) — see
+`playwright.config.ts`. When a component throws during render, read the log
+first (§ Centralized logging), then add a test here: that is the failure mode
+these tests exist for.
 
 ## Future work (desktop query console)
 

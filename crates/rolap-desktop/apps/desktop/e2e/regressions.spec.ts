@@ -62,17 +62,11 @@ test('Settings page renders server details without reading absent fields', async
 })
 
 test('Schema page preloads the current schema instead of opening empty', async ({ page }) => {
-  // Schema Studio mounts the Monaco editor. Against the Vite dev server the
-  // first visit has to transform Monaco's whole module graph on the fly, which
-  // takes longer than the suite default on a cold cache.
-  // Monaco is stubbed for E2E (src/monaco.e2e-stub.ts), so this should be quick;
-  // the generous budget only covers a cold Vite transform on first run.
-  test.setTimeout(120_000)
-
   const problems = watchForErrors(page)
 
-  // Also do not wait for `load`: Monaco's workers keep the page from settling
-  // on that event. Wait for the content we actually care about instead.
+  // `domcontentloaded`, not `load`: the editor's workers keep the page from
+  // settling on the load event even with Monaco stubbed. Waiting for the content
+  // we actually care about is the real assertion.
   await page.goto('/#/schema', { waitUntil: 'domcontentloaded' })
 
   // The bug: onMounted listed the files but never selected one, so the page sat

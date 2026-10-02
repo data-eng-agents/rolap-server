@@ -107,6 +107,33 @@ export const RESPONSES: Record<string, unknown> = {
   // --- xmla -----------------------------------------------------------------
   xmla_discover: '<?xml version="1.0"?><root><DataSource name="foodmart"/></root>',
 
+  // --- query ----------------------------------------------------------------
+  /**
+   * The Query page's example MDX references `[Measures].[Unit Sales]`, which the
+   * loaded cube does not define, so every example run comes back as
+   * `Failed to resolve: unknown member ...`. That string is what the UI shows
+   * and - before the cmd_err fix - was the *only* place it existed: nothing
+   * reached the log.
+   *
+   * `execute_mdx` therefore rejects. The mock is data, so per-command
+   * behaviour lives in the test via installFailingCommand below.
+   */
+  execute_mdx: {
+    columns: [
+      { name: 'Product Family', type: 'string' },
+      { name: 'Unit Sales', type: 'number' },
+    ],
+    // QueryResultJson.rows is Vec<Vec<Value>>, so a row is a positional array -
+    // not an object with named cells. Query.vue maps the snake_case wire shape
+    // to its camelCase result, which is why rowCount/executionTimeMs work.
+    rows: [
+      ['Produce', 286],
+      ['Meat', 152],
+    ],
+    row_count: 2,
+    elapsed_ms: 12,
+  },
+
   // --- settings / server ----------------------------------------------------
   // The shape get_server_settings actually returns. The Settings page used to
   // read version/backend/queries_executed from here, which it never returned,
@@ -154,6 +181,53 @@ export function mockedCommands(page: Page) {
   return page.evaluate(
     () => (window as unknown as { __MOCKED_CMDS__: string[] }).__MOCKED_CMDS__ ?? [],
   )
+}
+
+/**
+ * Make one command reject, mirroring how Tauri surfaces a command failure.
+ *
+ * `execute_mdx` is the case that matters: the Query page catches the rejection
+ * and renders it, so nothing reaches the global handlers and no pageerror fires.
+ * That is precisely why a failing query left no trace in the log and the page
+ * could wedge with nothing to read - so the test has to drive the failure
+ * explicitly instead of relying on an uncaught error.
+ */
+export async function installFailingCommand(page: Page, cmd: string, message: string) {
+  await page.addInitScript(
+    ({ cmd: name, msg }: { cmd: string; msg: string }) => {
+      const w = window as unknown as {
+        __TAURI_INTERNALS__?: { invoke: (c: string, a?: unknown) => Promise<unknown> }
+        __FAILING__?: Record<string, string>
+      }
+      w.__FAILING__ = { ...(w.__FAILING__ ?? {}), [name]: msg }
+      const inner = w.__TAURI_INTERNALS__?.invoke
+      if (!inner) return
+      w.__TAURI_INTERNALS__ = {
+        invoke: async (c: string, a?: unknown) => {
+          const failure = w.__FAILING__?.[c]
+          if (failure) throw new Error(failure)
+          return inner(c, a)
+        },
+      }
+    },
+    { cmd, msg: message },
+  )
+}
+
+/**
+ * Resolve as soon as the main thread answers, or throw if it does not.
+ *
+ * A freeze in this app looks like an idle process, not a busy one, so CPU-based
+ * checks are useless. The only reliable signal is whether the page can still
+ * run a task: a wedged renderer never resolves the evaluate. Use it after any
+ * action that is supposed to be quick.
+ */
+export async function expectResponsive(page: Page, timeout = 5_000) {
+  await page.evaluate(() => 1, undefined, { timeout }).catch(() => {
+    throw new Error(
+      'page main thread did not respond within the timeout - the renderer is wedged (freeze)',
+    )
+  })
 }
 
 /**

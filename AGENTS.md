@@ -175,6 +175,23 @@ Then, task-specific:
   single-node deployment) never gains a license check.** Paid-tier gating
   happens at the entry point of the specific enterprise feature, never
   inside the query path. See `docs/LICENSING.md`.
+- **The Monaco editor instance is never a `ref()`.** Keep it as a plain
+  `let editor: monaco.editor.IStandaloneCodeEditor | null = null`. Vue deep-proxies
+  a `ref`'s value, and Monaco mutates its own fields constantly — view state,
+  decorations, scroll position, the model pointer — so every internal write goes
+  through the reactivity proxy, recurses, and **wedges the renderer with no crash
+  and no memory growth**. The page simply stops answering `page.evaluate`.
+
+  It presented as the "clicking a second query tab freezes the window" bug and
+  survived every layout change, because it was never a layout problem: the wedge
+  was inside `editor.setModel()`. See microsoft/monaco-editor#3154. Only
+  `data-monaco-ready` needs to be reactive; the editor itself is never rendered
+  by Vue.
+
+  **The Monaco stub cannot reproduce this.** It has no layout engine, no workers
+  and no tokenizer, so the stub suite went green while the shipped editor was
+  broken. Any change to `QueryEditor.vue` must be verified against the real
+  editor — see § Desktop E2E for how to select it and how to prove you did.
 - **MDX grammar scope is corpus-driven, not spec-driven.** If you're adding
   grammar support, point to the corpus case
   (`test-workspace/tests/mdx/`) that needs it. "The spec allows it" is

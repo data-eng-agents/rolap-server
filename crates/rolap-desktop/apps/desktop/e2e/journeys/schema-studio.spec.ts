@@ -84,7 +84,10 @@ test.describe('J6 schema authoring', () => {
     // The model summary is fed by get_cube_graph, so a fact table on screen
     // proves the active file was actually parsed rather than just listed.
     await expect(page.getByText('1 cube(s)')).toBeVisible()
-    await expect(page.getByText('sales_fact')).toBeVisible()
+    // Scoped to the summary strip: with real Monaco the editor renders the YAML
+    // text, so the fact table appears there too and an unscoped lookup matches
+    // two elements. The stub hid this - it drew an empty div.
+    await expect(page.getByTestId('current-schema').getByText('sales_fact')).toBeVisible()
 
     await assertJourneyInvariants(page)
   })

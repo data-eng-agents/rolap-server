@@ -139,66 +139,88 @@ is not the delivery mechanism for these clients; the XMLA endpoint is.
 
 ---
 
-## Open defect: the Query console wedge, reproduced against the real editor
+## The Query console wedge — FIXED, and why the stub hid it
 
-**Status: open, not fixed. This is the highest-priority item on this page.**
+**Status: fixed. Root cause was `const editor = ref(...)` in `QueryEditor.vue`.**
 
-The suite ran against the Monaco stub until `7c35aba`, so every earlier claim
-that "the freeze is fixed" was verified against a stub that has no layout engine,
-no workers, and no tokenizer. Against a real Monaco bundle the original bug is
-still there:
+This is the highest-value thing in this document, because the bug was reported
+twice and "fixed" once already, and the fix survived review because the suite
+tested a stub.
+
+The symptom, reproduced against a real Monaco bundle:
 
 ```
 open /#/query                      -> renderer alive and responsive
-click any example button           -> renderer never responds again
-                                    -> page.evaluate(() => 1) fails permanently
-                                    -> the page target disappears (renderer crash)
+open a second query tab             -> renderer never responds again
+                                     -> page.evaluate(() => 1) fails permanently
 ```
 
-Measured, not inferred: the click was given **150 s** and still did not complete,
-which rules out "this machine is slow". Loading `/#/query` and `/#/logs` are both
-fine, so it is specific to a document swap in a real editor, not to booting one.
+Measured, not inferred: given **150 s** the operation still did not complete. It
+was not slowness, not OOM (heap 18.9 MB), and not a crash — no `page:crash`, no
+browser disconnect. A stuck main thread.
 
-What is ruled out:
+The cause: the editor instance was a Vue `ref`.
 
-- Not `createTab` — the store push is trivial.
-- Not slow layout — 150 s did not elapse into a result.
-- Not machine load or memory — 12.8 GB free, and a page with a real editor
-  mounts and stays responsive.
-- Not the model-swap design — `QueryEditor` keeps one editor for its lifetime and
-  calls `setModel`, which is the correct approach and reads correctly.
-
-Suspected, and the next thing to bisect:
-
-1. `editor.layout()` is called synchronously at the end of `setModel` while
-   `automaticLayout: true` is also set. Monaco's automatic layout is itself a
-   `ResizeObserver`, so an explicit synchronous layout on top of it can feed back
-   into its own observer if any container's size depends on the editor's.
-   The editor card is `flex-1 min-h-[400px]` inside a grid whose row height is
-   driven by sibling `ScrollArea`s sized with `calc(100vh - 280px)`, and the page
-   scrolls. That is a plausible scrollbar/size oscillation.
-2. One model retained per tab in the `models` map, disposed only on unmount.
-   Worth ruling out by switching a tab rather than opening one.
-
-How to reproduce, and how not to fool yourself:
-
-```powershell
-cd crates/rolap-desktop/apps/desktop
-$env:CI = '1'                      # force a fresh webServer; reuse hides the change
-npx vite build --outDir dist-e2e   # confirm REAL, see below
-npx playwright test journeys/query -g J4.5 --workers=1 --retries=0
+```ts
+const editor = ref<monaco.editor.IStandaloneCodeEditor | null>(null)   // wrong
+let editor: monaco.editor.IStandaloneCodeEditor | null = null          // right
 ```
 
-Confirm the artifact before trusting the result — a stub bundle reports success
-here:
+Vue deep-proxies a `ref`'s value. Monaco mutates its own fields constantly — view
+state, decorations, scroll position, the model pointer — so every internal write
+went through the reactivity proxy, which recurses. `ready` stays a `ref` because
+the template renders it; the editor itself is never rendered by Vue. Upstream:
+microsoft/monaco-editor#3154.
 
-```powershell
-Select-String dist-e2e/assets/*.js '__E2E_EDIT__'   # present => stub, not a real run
-```
+### What the bisect eliminated
 
-Every test that needs to *drive* the editor (`J6.3`, `J6.5`) therefore runs
-against the stub, and the real-editor run is the one that has to stay green
-before the Query console is trustworthy again.
+Useful because each of these looked plausible and none was:
+
+| Hypothesis | Result |
+|---|---|
+| `editor.layout()` fighting `automaticLayout` | Refuted — removing **both** still wedged |
+| A bad model URI (`inmemory://query/…`) | Refuted — plain URIs still wedged |
+| An OOM kill | Refuted — heap 18.9 MB, 12.8 GB free |
+| A renderer/browser crash | Refuted — no crash or disconnect event |
+| The toast, or the example's content | Refuted — the `+` new-tab button wedged identically |
+| Mounting a real editor | Refuted — `/#/query` sat alive for 90 s untouched |
+
+What actually narrowed it: tracing each step inside `setModel` with `console.log`.
+Console events stream to the test client as they are emitted, so they survive the
+renderer dying. The trace stopped dead at `setModel:editor.setModel:enter` —
+everything before it completed in 1 ms. That pointed at the editor object itself
+rather than at layout or URI handling, and from there at the reactive wrapper.
+
+### Why the stub could never catch this
+
+The Monaco stub has no layout engine, no workers and no tokenizer. It cannot
+represent an object that mutates itself internally, so `ref(editor)` is harmless
+under the stub and fatal in production. This is now a hard rule in AGENTS.md, and
+the real editor is the suite default.
+
+Two test selectors were also wrong in a way only the real editor exposed: with
+real Monaco the schema YAML is in the DOM, so `getByText('sales_fact')` matched
+both the summary and the editor text. That assertion is now scoped to the
+`current-schema` strip. The lesson generalises — **a stub does not just hide bugs,
+it hides the DOM your selectors were written against.**
+
+### Operating notes
+
+- `vite preview` on Windows occasionally drops a keep-alive connection under
+  parallel load, producing `net::ERR_EMPTY_RESPONSE` console errors that fail
+  `assertJourneyInvariants`. That is transport, not app. The harness now records
+  the failing resource's URL (a capture-phase `error` listener) so it is
+  identifiable rather than opaque.
+- `scripts/verify.ps1` runs the live MDX example check **first**, before it stops
+  `rolap-server` to release `target\debug`. On Windows a running `rolap-server`
+  locks its own exe, so cargo cannot relink until it is stopped.
+- If the example check fails with `no ExecuteResponse`, check the log before
+  suspecting the schema. During this session it was ClickHouse being down:
+  `clickhouse_arrow::client::connection` logging `os error 10061`. Bring the
+  cluster back with
+  `docker compose -f test-workspace/docker-compose.test.yml up -d clickhouse foodmart-db`
+  and wait for `healthy` — the container authenticates as `rolap:rolap`, so an
+  unauthenticated `SELECT 1` on :8123 failing is expected, not a fault.
 
 ---
 

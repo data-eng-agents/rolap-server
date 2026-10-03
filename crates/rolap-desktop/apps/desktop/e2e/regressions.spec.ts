@@ -79,8 +79,10 @@ test('Schema page preloads the current schema instead of opening empty', async (
   await expect(page.getByText('1 join(s)')).toBeVisible()
 
   // The model summary is fed by get_cube_graph, so the fact table appearing
-  // proves the active file was actually loaded and parsed.
-  await expect(page.getByText('sales_fact')).toBeVisible()
+  // proves the active file was actually loaded and parsed. Scoped to the summary
+  // because real Monaco also renders the YAML text, so the fact table name
+  // appears in the editor as well.
+  await expect(page.getByTestId('current-schema').getByText('sales_fact')).toBeVisible()
 
   // And the file must be marked active in the list. Matched exactly: the
   // breadcrumb picker also mentions the file name, but its accessible name is

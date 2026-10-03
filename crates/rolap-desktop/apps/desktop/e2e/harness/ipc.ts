@@ -64,6 +64,22 @@ export async function installTauriMock(
         }
         originalError(...args)
       }
+
+      // A subresource that fails to load makes the browser log
+      // "net::ERR_..." to the console with no URL in the text, so the failure
+      // message alone cannot be acted on. A capture-phase error listener sees
+      // the element that failed, which does carry its src/href.
+      window.addEventListener(
+        'error',
+        (event: Event) => {
+          const el = event.target as { src?: string; href?: string } | null
+          const url = el?.src || el?.href
+          if (url && /favicon/.test(url)) return
+          if (url) ipc.consoleErrors.push(`resource load failed: ${url}`)
+        },
+        true,
+      )
+
       window.addEventListener('unhandledrejection', (event) => {
         ipc.consoleErrors.push(`unhandledrejection: ${String((event as PromiseRejectionEvent).reason)}`)
       })

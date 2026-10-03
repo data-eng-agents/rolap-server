@@ -343,7 +343,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <Card v-if="activeFile" class="p-3">
+    <Card v-if="activeFile" class="p-3" data-testid="current-schema">
       <div class="flex items-start gap-4 flex-wrap">
         <div class="min-w-0">
           <div class="text-xs text-muted-foreground">Current schema</div>

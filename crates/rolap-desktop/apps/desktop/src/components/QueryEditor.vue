@@ -22,7 +22,22 @@ const props = defineProps<{
 const emit = defineEmits<{ 'update:content': [value: string] }>()
 
 const editorRef = ref<HTMLDivElement>()
-const editor = ref<monaco.editor.IStandaloneCodeEditor | null>(null)
+
+/**
+ * The editor instance is a plain variable, deliberately NOT a `ref`.
+ *
+ * Vue deep-proxies a `ref`'s value, and Monaco mutates its own fields constantly
+ * - view state, decorations, scroll position, the model pointer. Every one of
+ * those writes then goes through the reactivity proxy, which recurses and wedges
+ * the renderer with no crash and no memory growth: the page simply stops
+ * answering. It reproduced on `editor.setModel()` when a second query tab opened,
+ * which is why the symptom looked like a layout freeze and survived every layout
+ * change.
+ *
+ * See microsoft/monaco-editor#3154. `ready` below stays a `ref` because the
+ * template renders it; the editor itself is never rendered by Vue.
+ */
+let editor: monaco.editor.IStandaloneCodeEditor | null = null
 /**
  * True once the editor exists and has painted its first frame.
  *
@@ -78,7 +93,7 @@ const createModel = (value: string, key?: string) => {
 }
 
 const setModel = (value: string) => {
-  if (!editor.value) return
+  if (!editor) return
   applying = true
   try {
     // Keep one model per open tab instead of disposing the previous one on
@@ -92,36 +107,36 @@ const setModel = (value: string) => {
     } else if (next.getValue() !== value) {
       next.setValue(value)
     }
-    editor.value.setModel(next)
+    editor.setModel(next)
   } finally {
     applying = false
   }
   // Keep layout responsive after document switches.
-  editor.value.layout()
+  editor.layout()
 }
 
 /// Scroll to and select a 1-indexed line — used by click-to-error in the
 /// validation panel (SCHEMA_SPEC.md §2.4).
 const revealLine = (line: number, col = 1) => {
-  if (!editor.value) return
-  const m = editor.value.getModel()
+  if (!editor) return
+  const m = editor.getModel()
   if (!m) return
   const clamped = Math.max(1, Math.min(line, m.getLineCount()))
   const column = Math.max(1, Math.min(col, m.getLineMaxColumn(clamped)))
-  editor.value.revealLineInCenter(clamped)
-  editor.value.setPosition({ lineNumber: clamped, column })
-  editor.value.focus()
+  editor.revealLineInCenter(clamped)
+  editor.setPosition({ lineNumber: clamped, column })
+  editor.focus()
 }
 
 defineExpose({ revealLine })
 
 onMounted(async () => {
   await nextTick()
-  if (!editorRef.value || editor.value) return
+  if (!editorRef.value || editor) return
 
   model = createModel(props.content, modelKeyFor(props.modelKey))
   models.set(modelKeyFor(props.modelKey), model)
-  editor.value = monaco.editor.create(editorRef.value, {
+  editor = monaco.editor.create(editorRef.value, {
     model,
     theme: currentTheme(),
     automaticLayout: true,
@@ -136,14 +151,14 @@ onMounted(async () => {
     guides: { bracketPairs: true },
   })
 
-  editor.value.onDidChangeModelContent(() => {
+  editor.onDidChangeModelContent(() => {
     // Ignore our own writes, or this echoes back into the store and re-enters.
     if (applying) return
-    emit('update:content', editor.value!.getValue())
+    emit('update:content', editor!.getValue())
   })
 
   // Let Monaco finish its first layout before declaring the editor usable.
-  editor.value.onDidLayoutChange(() => {
+  editor.onDidLayoutChange(() => {
     if (!ready.value) ready.value = true
   })
   // Belt and braces: some configurations never fire onDidLayoutChange.
@@ -156,16 +171,16 @@ onUnmounted(() => {
   // Release everything here rather than during normal tab switches. Detach the
   // active model before disposing the editor, then dispose every retained model.
   // getModel() returns null after the editor is disposed, so read it first.
-  const attached = editor.value?.getModel() ?? null
-  editor.value?.setModel(null)
-  editor.value?.dispose()
+  const attached = editor?.getModel() ?? null
+  editor?.setModel(null)
+  editor?.dispose()
   if (attached && !attached.isDisposed()) attached.dispose()
   for (const m of models.values()) {
     if (!m.isDisposed()) m.dispose()
   }
   models.clear()
   model = null
-  editor.value = null
+  editor = null
   ready.value = false
 })
 
@@ -173,7 +188,7 @@ onUnmounted(() => {
 watch(
   () => props.modelKey,
   () => {
-    if (!editor.value) return
+    if (!editor) return
     setModel(props.content)
   },
 )
@@ -182,11 +197,11 @@ watch(
 watch(
   () => props.content,
   (newVal) => {
-    if (!editor.value || applying) return
-    if (editor.value.getValue() === newVal) return
+    if (!editor || applying) return
+    if (editor.getValue() === newVal) return
     applying = true
     try {
-      editor.value.setValue(newVal)
+      editor.setValue(newVal)
     } finally {
       applying = false
     }
@@ -196,7 +211,7 @@ watch(
 watch(
   () => themeStore.mode,
   () => {
-    if (editor.value) monaco.editor.setTheme(currentTheme())
+    if (editor) monaco.editor.setTheme(currentTheme())
   },
 )
 </script>

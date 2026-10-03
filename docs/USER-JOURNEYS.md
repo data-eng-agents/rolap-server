@@ -139,6 +139,69 @@ is not the delivery mechanism for these clients; the XMLA endpoint is.
 
 ---
 
+## Open defect: the Query console wedge, reproduced against the real editor
+
+**Status: open, not fixed. This is the highest-priority item on this page.**
+
+The suite ran against the Monaco stub until `7c35aba`, so every earlier claim
+that "the freeze is fixed" was verified against a stub that has no layout engine,
+no workers, and no tokenizer. Against a real Monaco bundle the original bug is
+still there:
+
+```
+open /#/query                      -> renderer alive and responsive
+click any example button           -> renderer never responds again
+                                    -> page.evaluate(() => 1) fails permanently
+                                    -> the page target disappears (renderer crash)
+```
+
+Measured, not inferred: the click was given **150 s** and still did not complete,
+which rules out "this machine is slow". Loading `/#/query` and `/#/logs` are both
+fine, so it is specific to a document swap in a real editor, not to booting one.
+
+What is ruled out:
+
+- Not `createTab` — the store push is trivial.
+- Not slow layout — 150 s did not elapse into a result.
+- Not machine load or memory — 12.8 GB free, and a page with a real editor
+  mounts and stays responsive.
+- Not the model-swap design — `QueryEditor` keeps one editor for its lifetime and
+  calls `setModel`, which is the correct approach and reads correctly.
+
+Suspected, and the next thing to bisect:
+
+1. `editor.layout()` is called synchronously at the end of `setModel` while
+   `automaticLayout: true` is also set. Monaco's automatic layout is itself a
+   `ResizeObserver`, so an explicit synchronous layout on top of it can feed back
+   into its own observer if any container's size depends on the editor's.
+   The editor card is `flex-1 min-h-[400px]` inside a grid whose row height is
+   driven by sibling `ScrollArea`s sized with `calc(100vh - 280px)`, and the page
+   scrolls. That is a plausible scrollbar/size oscillation.
+2. One model retained per tab in the `models` map, disposed only on unmount.
+   Worth ruling out by switching a tab rather than opening one.
+
+How to reproduce, and how not to fool yourself:
+
+```powershell
+cd crates/rolap-desktop/apps/desktop
+$env:CI = '1'                      # force a fresh webServer; reuse hides the change
+npx vite build --outDir dist-e2e   # confirm REAL, see below
+npx playwright test journeys/query -g J4.5 --workers=1 --retries=0
+```
+
+Confirm the artifact before trusting the result — a stub bundle reports success
+here:
+
+```powershell
+Select-String dist-e2e/assets/*.js '__E2E_EDIT__'   # present => stub, not a real run
+```
+
+Every test that needs to *drive* the editor (`J6.3`, `J6.5`) therefore runs
+against the stub, and the real-editor run is the one that has to stay green
+before the Query console is trustworthy again.
+
+---
+
 ## Bugs the audit surfaced
 
 These came out of reading the pages against the commands they call. Each is a

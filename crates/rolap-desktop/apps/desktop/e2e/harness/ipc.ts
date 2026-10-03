@@ -33,6 +33,23 @@ export function fails(message: string): CommandFailure {
 }
 
 /**
+ * A response that resolves after `ms`, for journeys that must act while a
+ * command is still in flight.
+ *
+ * Cancel is the reason this exists: the Query console only renders the Cancel
+ * button while `execute_mdx` is outstanding, and the store keeps the tab in a
+ * `cancelled` state afterwards. With an instant response there is no window in
+ * which to press it, so the whole cancellation path - detach, discard the late
+ * result, offer "Run again" - was untestable.
+ *
+ * JSON-safe for the same reason `fails` is: `addInitScript` serialises its
+ * argument, so this has to be plain data rather than a Promise or an Error.
+ */
+export function slow(value: unknown, ms = 1500): unknown {
+  return { __delay: ms, __value: value }
+}
+
+/**
  * Installs the fake IPC layer. Must run before the app's first invoke.
  *
  * Unlike an ad-hoc mock, this records the commands, arguments, outcomes,
@@ -122,6 +139,16 @@ export async function installTauriMock(
           }
 
           ipc.calls.push({ command, args: safeArgs, outcome: 'resolved' })
+
+          // A slow response, so a journey can be mid-flight when it acts. Cancel
+          // is the case that needs this: the button is only rendered *while* the
+          // command is outstanding, so an instant response makes it untestable.
+          const delay = (response as { __delay?: unknown } | null)?.__delay
+          if (typeof delay === 'number') {
+            const payload = (response as { __value?: unknown }).__value
+            return new Promise((resolve) => setTimeout(() => resolve(payload), delay))
+          }
+
           return Promise.resolve(response)
         },
       }

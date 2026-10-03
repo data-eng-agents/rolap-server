@@ -163,7 +163,7 @@ const runFromHistory = (mdx: string) => {
 const executeQuery = async () => {
   const tab = activeTab.value
   if (!tab) {
-    toast.error('No active query tab — create one with +')
+    toast.error('No active query tab ï¿½ create one with +')
     return
   }
   if (!tab.mdx?.trim()) {
@@ -202,9 +202,9 @@ const executeQuery = async () => {
       executionTimeMs: result.executionTimeMs,
       success: true,
     })
-    toast.success(`Query executed — ${result.rowCount} rows in ${result.executionTimeMs}ms`)
+    toast.success(`Query executed ï¿½ ${result.rowCount} rows in ${result.executionTimeMs}ms`)
   } catch (e: any) {
-    // Tauri rejects with a plain string for Err(String) — preserve it verbatim
+    // Tauri rejects with a plain string for Err(String) ï¿½ preserve it verbatim
     const errorMsg = typeof e === 'string' && e ? e : (e?.message || 'Query failed')
     store.setTabResult(tab.id, null, errorMsg)
     store.addHistory({
@@ -224,7 +224,7 @@ const cancelQuery = () => {
   const tab = activeTab.value
   if (tab?.running) {
     store.cancelExecution(tab.id)
-    toast.info('Query cancelled — late results will be discarded')
+    toast.info('Query cancelled ï¿½ late results will be discarded')
   }
 }
 
@@ -269,7 +269,7 @@ const clearHistory = () => {
 const openSaveDialog = () => {
   const tab = activeTab.value
   if (!tab?.mdx.trim()) {
-    toast.error('Nothing to save — the query is empty')
+    toast.error('Nothing to save ï¿½ the query is empty')
     return
   }
   saveName.value = tab.title.startsWith('Query ') ? '' : tab.title
@@ -314,18 +314,28 @@ const onEditorChange = (content: string) => {
 }
 
 const onKeydown = (e: KeyboardEvent) => {
+  // Capture-phase listener, so these run *before* the editor sees the key.
+  //
+  // Monaco binds keydown on its own hidden textarea in the bubble phase and
+  // stops propagation for keys it handles, so a bubble-phase listener on window
+  // fires after the editor and never receives Ctrl+Enter or Ctrl+S at all. The
+  // stub binds nothing, which is why this tested green until the suite ran
+  // against the real editor.
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault()
+    // Stop here so the editor does not also act on a shortcut the console owns.
+    e.stopPropagation()
     executeQuery()
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
     e.preventDefault()
+    e.stopPropagation()
     openSaveDialog()
   }
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('keydown', onKeydown, true)
   if (store.tabs.length === 0) {
     store.createTab(examples[0].mdx)
   } else if (!store.activeTabId && store.tabs.length > 0) {
@@ -335,7 +345,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('keydown', onKeydown, true)
 })
 </script>
 
@@ -504,7 +514,7 @@ onUnmounted(() => {
             <span class="text-xs text-muted-foreground">Tip: make sure rolap-server and ClickHouse are running</span>
           </div>
           <div v-else-if="activeTab?.cancelled" class="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
-            <span>Query cancelled — late results were discarded</span>
+            <span>Query cancelled ï¿½ late results were discarded</span>
             <button
               @click="executeQuery"
               class="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs transition-colors hover:bg-accent"
@@ -546,7 +556,7 @@ onUnmounted(() => {
             </tbody>
           </table>
           <div v-if="truncatedRowCount > 0" class="px-3 py-2 text-xs text-muted-foreground">
-            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows — download CSV for the full result.
+            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows ï¿½ download CSV for the full result.
           </div>
         </div>
         <div v-if="activeTab?.result" class="flex h-7 items-center justify-between border-t px-3 text-xs text-muted-foreground">

@@ -79,14 +79,15 @@ Each journey below is marked with its state:
 | 35 | Run a shipped example and get rows back | ✅ J4.1–J4.3, plus `scripts/test-examples.ps1` against the live server |
 | 36 | Read a resolved result grid with correct columns and values | ✅ J4.5 |
 | 37 | See an MDX resolution failure explained, logged, and retryable | ✅ J4.6 |
-| 38 | Work with **several query tabs** at once and know which is active | ⚠️ trail shows it (J3.6); tab lifecycle untested |
-| 39 | Cancel a long-running query and be told late results are discarded | ❌ |
-| 40 | Save a query with a name; rename, pin, reopen, delete it | ❌ |
-| 41 | Search query history, page through it, clear it | ❌ |
-| 42 | Re-run a query from history | ❌ |
-| 43 | Copy or download results as CSV | ❌ |
-| 44 | Be told when a result set is **truncated at 500 rows** rather than silently showing less | ❌ |
-| 45 | Get a real row count and elapsed time | ⚠️ shown, untested |
+| 38 | Work with **several query tabs** at once and know which is active | ✅ J7.1, J7.2 |
+| 39 | Cancel a long-running query and be told late results are discarded | ✅ J7.3 |
+| 40 | Save a query with a name; rename, pin, reopen, delete it | ✅ J7.6, J7.7 |
+| 41 | Search query history, page through it, clear it | ✅ J7.8 |
+| 42 | Re-run a query from history | ✅ J7.8 |
+| 43 | Copy or download results as CSV | ✅ J7.5 (copy; download path still untested) |
+| 44 | Be told when a result is **truncated at 500 rows** rather than silently showing less | ✅ J7.4 |
+| 45 | Get a real row count and elapsed time | ✅ J7.4 |
+| 45a | Run with the keyboard (Ctrl+Enter) | ✅ J7.9 — **fixed a real bug to get here** |
 
 ## 6. Running queries — the generated SQL / ClickHouse side
 

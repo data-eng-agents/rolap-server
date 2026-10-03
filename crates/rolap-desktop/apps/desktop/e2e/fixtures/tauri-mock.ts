@@ -87,6 +87,106 @@ export const RESPONSES: Record<string, unknown> = {
     name: 'sales_cube.yaml',
     content: SALES_CUBE_YAML,
   },
+
+  /**
+   * L1 (shape) and L2 (YAML) only - `validate_local` never touches the network.
+   *
+   * The L2 check carries a real line/column so the journey that clicks a
+   * validation error and expects the editor to jump there has something to jump
+   * to. A fixture whose checks are all empty would let that feature rot
+   * silently, because "no errors" renders the same whether the jump works or not.
+   */
+  validate_local: {
+    ok: false,
+    degraded: false,
+    checks: [
+      {
+        level: 'L1',
+        origin: 'local',
+        name: 'model shape',
+        passed: true,
+        errors: [],
+      },
+      {
+        level: 'L2',
+        origin: 'local',
+        name: 'YAML parses',
+        passed: false,
+        errors: [
+          {
+            line: 7,
+            col: 3,
+            severity: 'error',
+            message: "cube 'Sales' is missing a grain",
+          },
+          {
+            line: 14,
+            col: 5,
+            severity: 'warning',
+            message: "dimension 'Region' is not referenced by any cube",
+          },
+        ],
+      },
+    ],
+  },
+
+  /** L3/L3b/L4 from the control plane. Clean, so the happy path stays readable. */
+  validate_schema_remote: {
+    ok: true,
+    degraded: false,
+    checks: [
+      { level: 'L3', origin: 'server', name: 'cubes and measures resolve', passed: true, errors: [] },
+      { level: 'L3b', origin: 'server', name: 'referenced schemas are loaded', passed: true, errors: [] },
+      { level: 'L4', origin: 'server', name: 'tables exist in ClickHouse', passed: true, errors: [] },
+    ],
+  },
+
+  /**
+   * The optimistic-concurrency save path. `expected_disk` is echoed back by the
+   * real command only when it still matches, so a fixture that always succeeded
+   * would hide the 409 guard entirely.
+   */
+  save_schema_file_archived: {
+    success: true,
+    noop: false,
+    archive_path: 'schemas/.archive/sales_cube.2026-10-01T120000.bak',
+    meta_path: 'schemas/.archive/sales_cube.2026-10-01T120000.meta.json',
+    physical_check: {
+      ok: true,
+      degraded: false,
+      checks: [
+        { level: 'L1', origin: 'local', name: 'model shape', passed: true, errors: [] },
+        { level: 'L2', origin: 'local', name: 'YAML parses', passed: true, errors: [] },
+        { level: 'L4', origin: 'server', name: 'tables exist in ClickHouse', passed: true, errors: [] },
+      ],
+    },
+  },
+
+  list_schema_archive: {
+    archives: [
+      {
+        timestamp: '2026-10-01T12:00:00Z',
+        bakPath: 'schemas/.archive/sales_cube.2026-10-01T120000.bak',
+        metaPath: 'schemas/.archive/sales_cube.2026-10-01T120000.meta.json',
+        author: 'schema-studio',
+        diffSummary: '+2 -1 lines',
+        validationPassed: true,
+      },
+      {
+        timestamp: '2026-09-30T09:14:00Z',
+        bakPath: 'schemas/.archive/sales_cube.2026-09-30T091400.bak',
+        metaPath: 'schemas/.archive/sales_cube.2026-09-30T091400.meta.json',
+        author: 'schema-studio',
+        diffSummary: '+8 -4 lines',
+        validationPassed: false,
+      },
+    ],
+  },
+
+  /** Restoring is non-destructive: the command re-archives the current content first. */
+  restore_schema_archive: { success: true, archivedCurrent: true },
+
+  reload_schema: { reloaded: true },
   get_cube_graph: {
     cubes: [
       {
@@ -101,8 +201,6 @@ export const RESPONSES: Record<string, unknown> = {
     edges: [{ source: 'sales', target: 'store' }],
     notes: [],
   },
-  validate_local: { ok: true, checks: [], degraded: false },
-  list_schema_archive: { archives: [] },
 
   // --- xmla -----------------------------------------------------------------
   xmla_discover: '<?xml version="1.0"?><root><DataSource name="foodmart"/></root>',

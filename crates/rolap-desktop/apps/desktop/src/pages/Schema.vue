@@ -154,14 +154,22 @@ const doSave = async () => {
 }
 
 const doValidate = async () => {
-  if (!activeFile.value) return
-  await store.validate()
-  if (store.validation?.ok) {
-    toast.success('Validation passed')
-  } else {
-    toast.error('Validation failed — see panel')
+    if (!activeFile.value) return
+    try {
+      await store.validate()
+    } catch (e: any) {
+      // `store.validate` has no catch of its own, so a failed command - an
+      // unreadable file, a rejected command - propagated out of here and the
+      // click did nothing at all. The log had the reason; the screen did not.
+      toast.error(`Validation could not run: ${String(e?.message ?? e)}`)
+      return
+    }
+    if (store.validation?.ok) {
+      toast.success('Validation passed')
+    } else {
+      toast.error('Validation failed - see panel')
+    }
   }
-}
 
 const doReload = async () => {
   if (!activeFile.value) return
@@ -181,7 +189,15 @@ const doDeploy = async () => {
     if (activeFile.value.dirty) {
       await doSave()
     }
-    await invoke('reload_schema')
+    const res = await invoke<{ reloaded?: boolean; error?: string }>('reload_schema')
+    // `reloaded: false` means the server could not parse the new model and kept
+    // the previous one. The request succeeded, so nothing was thrown - and this
+    // button used to report "Deployed to server" regardless, which is the one
+    // message a data engineer would most believe and most be wrong about.
+    if (res?.reloaded === false) {
+      toast.error(res.error || 'Reload rejected; the server kept the previous schema')
+      return
+    }
     toast.success('Deployed to server')
   } catch (e: any) {
     toast.error(String(e?.message ?? e))

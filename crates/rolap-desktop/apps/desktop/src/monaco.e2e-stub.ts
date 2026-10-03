@@ -61,6 +61,37 @@ const createStubModel = (value = '', uriText = 'inmemory://stub'): StubModel => 
   }
 }
 
+/**
+ * Records the last line an editor was asked to reveal, so tests can assert that
+ * clicking a validation error jumped the editor there.
+ *
+ * Stored on `window` rather than in a module variable because the page and the
+ * test are in different realms: Playwright's `page.evaluate` cannot see module
+ * scope of the bundle under test.
+ */
+const recordReveal = (line: number) => {
+  const w = window as unknown as { __E2E_REVEAL__?: number }
+  w.__E2E_REVEAL__ = line
+}
+
+/**
+ * Test hook for driving an edit the way a keystroke would.
+ *
+ * Schema Studio's dirty marker and save gating hang off the editor's
+ * `@update:content` event. There was no way to produce one from a test - the
+ * stub had no input - so "edit a file, see it marked unsaved" and the whole
+ * save path behind it were untestable.
+ *
+ * `__E2E_EDIT__.set(value)` writes through the model's `setValue`, which fires
+ * the same listeners a real Monaco edit does, so the page sees an ordinary
+ * content change rather than a synthetic one.
+ */
+const installEditHook = (editor: { setValue: (next: string) => void }) => {
+  ;(window as unknown as { __E2E_EDIT__?: { set: (value: string) => void } }).__E2E_EDIT__ = {
+    set: (value: string) => editor.setValue(value),
+  }
+}
+
 const createStubEditor = (initial?: StubModel) => {
   let attached = initial ?? createStubModel('', 'inmemory://stub')
   const listeners = new Set<Listener>()
@@ -94,8 +125,20 @@ const createStubEditor = (initial?: StubModel) => {
       queueMicrotask(fn)
       return { dispose: () => {} }
     },
-    revealLineInCenter: () => {},
-    setPosition: () => {},
+    /**
+     * These three are the surface behind `QueryEditor.revealLine`, which Schema
+     * Studio calls when a validation error is clicked. They recorded nothing, so
+     * "click the error, jump to the line" was untestable - a no-op is
+     * indistinguishable from the feature working. Recording the target mirrors
+     * what real Monaco does with the call and lets the journey assert the jump
+     * actually happened at the right line.
+     */
+    revealLineInCenter: (line: number) => {
+      recordReveal(line)
+    },
+    setPosition: (pos: { lineNumber: number; column: number }) => {
+      recordReveal(pos.lineNumber)
+    },
     focus: () => {},
     layout: () => {},
     dispose: () => {
@@ -116,10 +159,11 @@ export const monaco = {
   editor: {
     createModel: (value = '', _language?: string, uri?: { toString: () => string }) =>
       createStubModel(value, uri?.toString?.() ?? 'inmemory://stub'),
-    create: (
-      _el: unknown,
-      options: { value?: string; model?: StubModel } = {},
-    ) => createStubEditor(options.model ?? createStubModel(options.value ?? '')),
+    create: (_el: unknown, options: { value?: string; model?: StubModel } = {}) => {
+      const editor = createStubEditor(options.model ?? createStubModel(options.value ?? ''))
+      installEditHook(editor)
+      return editor
+    },
     setTheme: () => {},
   },
 }

@@ -75,6 +75,12 @@ export const RESPONSES: Record<string, unknown> = {
   },
   set_log_dir: { dir: 'C:/Users/test/OlapAssistant/logs' },
 
+  // --- server endpoint ------------------------------------------------------
+  // Persists the URL and, when supplied, the control-plane credentials. Note it
+  // echoes no password back: the command returns only `{ success }`, so nothing
+  // can leak into the DOM through a response.
+  set_server_settings: { success: true },
+
   // --- schema ---------------------------------------------------------------
   list_schema_files: {
     files: [
@@ -237,6 +243,9 @@ export const RESPONSES: Record<string, unknown> = {
   // guard for that.
   get_server_settings: {
     url: 'http://127.0.0.1:8081',
+    // Control-plane credentials are deliberately absent from this response. The
+    // command's own doc records that version/backend were never part of it, and
+    // the password must never be echoed back into the UI.
     databases: ['foodmart', 'sales'],
     active_db: 'foodmart',
   },

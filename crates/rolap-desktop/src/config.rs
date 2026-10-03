@@ -192,6 +192,17 @@ impl AssistConfig {
         self.server.url = url;
     }
 
+    /// Set the HTTP Basic credentials for the server's control plane.
+    ///
+    /// Separate from the per-database credentials, which authenticate to
+    /// ClickHouse. These authenticate the desktop app to `/server/info`,
+    /// `/schema/*` - and without them a secured control plane answers 401 and the
+    /// dashboard reports Offline against a perfectly healthy server.
+    pub fn set_server_credentials(&mut self, username: String, password: String) {
+        self.server.credentials.username = username;
+        self.server.credentials.password = password;
+    }
+
     /// Log directory implied by this configuration, before any env override.
     ///
     /// An explicit `logging.dir` wins; otherwise `<project.root>/logs` when a
@@ -335,5 +346,42 @@ databases:
         assert_eq!(cfg.server_url(), "http://10.0.0.5:8081");
         cfg.set_server_url("http://other:9090".to_string());
         assert_eq!(cfg.server_url(), "http://other:9090");
+    }
+
+    #[test]
+    fn control_plane_credentials_round_trip_and_default_to_empty() {
+        // The shipped OlapAssist.yaml had no `credentials` block at all, so the
+        // desktop app could not authenticate to a control plane that requires
+        // Basic Auth and the dashboard showed Offline against a running server.
+        // These are what make the field settable rather than hand-edited.
+        let yaml = r#"
+server:
+  url: http://localhost:8081
+  credentials:
+    username: studio
+    password: s3cret
+databases: []
+"#;
+        let mut cfg: AssistConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.server.credentials.username, "studio");
+        assert_eq!(cfg.server.credentials.password, "s3cret");
+
+        cfg.set_server_credentials("someone".to_string(), "else".to_string());
+        assert_eq!(cfg.server.credentials.username, "someone");
+        assert_eq!(cfg.server.credentials.password, "else");
+    }
+
+    #[test]
+    fn missing_credentials_block_is_not_an_error() {
+        // A config written before this field existed must still load, and must
+        // report empty credentials rather than failing to deserialize.
+        let yaml = r#"
+server:
+  url: http://localhost:8081
+databases: []
+"#;
+        let cfg: AssistConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.server.credentials.username, "");
+        assert_eq!(cfg.server.credentials.password, "");
     }
 }

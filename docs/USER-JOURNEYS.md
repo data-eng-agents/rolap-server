@@ -225,6 +225,40 @@ it hides the DOM your selectors were written against.**
 
 ---
 
+## What driving the real window found
+
+Everything above was derived by reading code. These came from actually clicking
+the shipped Tauri app with Orca (see § Driving the real app in AGENTS.md), which
+is the only way to ask "does the real backend serve this page".
+
+| Finding | Evidence |
+|---|---|
+| **The dashboard said Offline against a running server.** | `OlapAssist.yaml` had no `credentials` block, so every `/server/info` call 401'd. The log said `control plane rejected the credentials (invalid or missing credentials)`; curl showed 401 without credentials and 200 with them. There was also **no UI to set them** — only hand-editing the YAML. Fixed: `set_server_credentials` on the config, credentials added to `set_server_settings`, and fields on the Settings page (J9). |
+| **The Monaco `ref(editor)` fix holds in a real WebView.** | Clicking Ex2 created a 6th query tab with the renderer staying responsive — the exact path that used to kill it. Confirmed in Edge WebView2, not just Chrome. |
+| **A shipped example runs end-to-end.** | Ex2 returned 10 real rows from live ClickHouse in 530 ms, wrote a history entry, flipped the tab dot to green and updated the breadcrumb to `… > 10 rows`. |
+| **MDX executes with no credentials, and that is a documented gap, not a new one.** | `/xmla` returns 200 unauthenticated while `/server/info` returns 401. `control.rs` says so itself: *"`/xmla` is deliberately not in this router: the data plane's auth is the pre-existing SPEC.md A2.9 gap (backlog B11)."* Worth confirming rather than reporting as a fresh vulnerability — and worth fixing deliberately, since anyone who can reach the port can run arbitrary MDX. |
+| **The window is called "ROLAP Manager"; everything else says OlapAssist.** | `productName`/`title` in `tauri.conf.json` versus the UI and `OlapAssist.yaml`. Confusing when you are looking for the app among six windows. |
+| **Breadcrumbs and the schema picker work in the real app.** | Schema Studio shows `Schema Studio > 📄 sales_cube.yaml ⌄` as a dropdown listing registered schemas; Query Console shows `Query Console > <tab> > <state>`. |
+| **A debug build needs Vite running.** | Without `scripts/start-vite.ps1` the window shows *Network error — Web content*, because a debug binary loads `devUrl` (1420) rather than `frontendDist`. Easy to misread as a broken build. |
+
+What could not be verified this way, and why:
+
+- **No element indexes.** WebView2 does not expose its DOM to UIA, so
+  `set-value` cannot target a field; everything is coordinate-driven from
+  screenshots and therefore slower and more fragile than Playwright.
+- **Text entry is unverified.** `type-text` is reported unverified, so each field
+  needed a confirming screenshot.
+- The credential round-trip was entered and masked correctly but the final save
+  click was not landed — the window resized between captures and the coordinate
+  hit the sidebar. It is covered by J9 in Playwright instead.
+
+**The lesson, recorded because it has now bitten twice:** a stub does not merely
+hide bugs, it hides *the thing you are testing*. The Monaco stub could not
+represent a self-mutating object, so the reactive-proxy wedge passed. The real
+window was the only thing that could catch it.
+
+---
+
 ## Bugs the audit surfaced
 
 These came out of reading the pages against the commands they call. Each is a

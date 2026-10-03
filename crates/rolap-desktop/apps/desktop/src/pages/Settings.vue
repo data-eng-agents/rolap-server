@@ -16,6 +16,16 @@ const serverStore = useServerStore()
 const toast = useToast()
 
 const serverUrl = ref(serverStore.url)
+/**
+ * Control-plane credentials, distinct from the per-connection ClickHouse ones.
+ *
+ * Without these the app cannot authenticate to a secured server: it gets 401,
+ * every control-plane call fails, and the dashboard reports Offline against a
+ * server that is running. There was previously no way to set them from the UI at
+ * all - only by hand-editing OlapAssist.yaml.
+ */
+const serverUser = ref('')
+const serverPassword = ref('')
 const testing = ref(false)
 const dbLoading = ref(false)
 const databases = ref<string[]>([])
@@ -25,15 +35,25 @@ const version = ref('')
 const backend = ref('')
 
 const saveSettings = async () => {
-  try {
-    await invoke('set_server_settings', { url: serverUrl.value })
-    serverStore.setUrl(serverUrl.value)
-    toast.success('Saved')
-    await testConnection()
-  } catch {
-    toast.error('Error')
+    try {
+      // Credentials are sent only when the user has typed something, so opening
+      // Settings and changing nothing but the URL does not blank the stored pair.
+      const hasCredentials = serverUser.value.trim() !== '' || serverPassword.value !== ''
+      await invoke('set_server_settings', {
+        url: serverUrl.value,
+        ...(hasCredentials
+          ? { username: serverUser.value, password: serverPassword.value }
+          : {}),
+      })
+      serverStore.setUrl(serverUrl.value)
+      toast.success('Saved')
+      // Clear the password field so it is not left sitting in a DOM input.
+      serverPassword.value = ''
+      await testConnection()
+    } catch (e) {
+      toast.error(`Save failed: ${typeof e === 'string' ? e : String(e)}`)
+    }
   }
-}
 
 const testConnection = async () => {
   testing.value = true
@@ -145,6 +165,39 @@ watch([version, backend], syncBreadcrumbs)
           <Label for="serverUrl">Server URL</Label>
           <Input id="serverUrl" v-model="serverUrl" type="url" placeholder="http://localhost:8081" />
         </div>
+
+        <!--
+          Control-plane credentials. Distinct from the ClickHouse credentials
+          configured per connection: this pair is answered by the server itself,
+          not by the warehouse. Omit both for a server started without them.
+        -->
+        <div class="grid gap-4 md:grid-cols-2">
+          <div class="space-y-2">
+            <Label for="serverUser">Server username</Label>
+            <Input
+              id="serverUser"
+              v-model="serverUser"
+              type="text"
+              autocomplete="off"
+              placeholder="leave empty if the server has none"
+            />
+          </div>
+          <div class="space-y-2">
+            <Label for="serverPassword">Server password</Label>
+            <Input
+              id="serverPassword"
+              v-model="serverPassword"
+              type="password"
+              autocomplete="off"
+              placeholder="leave empty if the server has none"
+            />
+          </div>
+        </div>
+        <p class="text-xs text-muted-foreground">
+          Used only for this app's calls to the server (<code>/server/info</code>,
+          <code>/schema/*</code>). A secured server returns 401 without them and this page
+          stays Disconnected. Not the ClickHouse password.
+        </p>
         <div class="flex items-center gap-2">
           <Button @click="saveSettings" :disabled="testing">
             <Save class="mr-2 h-4 w-4" />

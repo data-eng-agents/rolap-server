@@ -527,11 +527,20 @@ pub fn get_server_settings(state: State<'_, AppState>) -> Result<serde_json::Val
     }))
 }
 
-/// Update the OlapAssistServer endpoint and persist to OlapAssist.yaml.
+/// Update the OlapAssistServer endpoint and control-plane credentials, and
+/// persist to OlapAssist.yaml.
+///
+/// The credentials are part of this command rather than a separate one because
+/// they are one thing to a user - "how do I point this app at my server" - and
+/// because the endpoint and its auth almost always change together. A config with
+/// a URL but no credentials produces exactly the confusing state this fixes: the
+/// app reports Offline against a server that is running and reachable.
 #[tauri::command]
 pub fn set_server_settings(
     state: State<'_, AppState>,
     url: String,
+    username: Option<String>,
+    password: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let url = url.trim().trim_end_matches('/').to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -542,6 +551,11 @@ pub fn set_server_settings(
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
     config.set_server_url(url);
+    // Left alone when not supplied, so a caller that only wants to change the URL
+    // does not silently wipe the credentials it already had.
+    if username.is_some() || password.is_some() {
+        config.set_server_credentials(username.unwrap_or_default(), password.unwrap_or_default());
+    }
     config.save().map_err(|e| cmd_err("config.save", e))?;
     Ok(serde_json::json!({ "success": true }))
 }

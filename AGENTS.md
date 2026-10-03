@@ -304,6 +304,82 @@ Raw commands still work; the prefix for Rust is
 `cargo test --workspace` needs `-j 2` here or rustc-LLVM runs out of memory on
 `rolap-test-harness`.
 
+### Driving the real app (Orca computer-use)
+
+Playwright proves the frontend against a **mocked** IPC layer. It therefore
+cannot answer "does the real backend actually serve this page" — the fake bridge
+answers every command from a fixture, so a broken command, a wrong endpoint or a
+bad response shape all pass. For that, drive the real window.
+
+**Use `resources\bin\orca.exe`, not the exe beside it.** The 239 MB
+`%LOCALAPPDATA%\Programs\orca\Orca.exe` is the Electron *app*. Run as a CLI it
+hits the single-instance lock, prints one warning, and exits with **no JSON at
+all** — so every command appears to do nothing:
+
+```powershell
+# orca is NOT on PATH, and the directory that contains it holds the GUI binary.
+$cli = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
+
+& $cli computer capabilities --json 2>$null
+& $cli computer list-apps --json 2>$null
+& $cli computer get-app-state --app <bundle-or-pid> --restore-window --json 2>$null
+```
+
+- **Always pass `2>$null` and read stdout only.** `orca status` and every
+  `computer` subcommand emit WSL/gh/pty/single-instance warnings on stderr. They
+  are noise; letting them mix into the JSON makes a working command look broken.
+- **Always pass `--restore-window` to `get-app-state`.** Without it the screenshot
+  captures whatever is in front of the target window — it will happily hand you a
+  picture of your own terminal while believing it photographed the app.
+- `runtime_unavailable` ("Could not connect to the running Orca app") means the
+  Orca app died. Relaunch `Orca.exe` and retry; it is not a permissions problem.
+
+**The WebView's DOM is not exposed to UIA.** The accessibility tree for
+`rolap-desktop` is generic `region` nodes with no buttons, labels or text, so
+element indexes are unavailable and `set-value` cannot target a field. Drive it
+with **window-local coordinates** taken from the latest screenshot:
+
+```powershell
+& $cli computer click --app pid:15276 --x 703 --y 210 --json 2>$null
+& $cli computer type-text --app pid:15276 --text "studio" --json 2>$null
+```
+
+Coordinates are pixels at `screenshot.scale`; the screenshots here are `scale=1`,
+so pixels are action coordinates unchanged.
+
+- **Re-read state before every action.** Indexes and coordinates go stale after
+  navigation, focus change or re-render — and the window can silently change size
+  between two captures (observed: 1216×839 → 1920×1040). A stale coordinate
+  clicked XMLA instead of "Save & Test", which looked like the app misbehaving.
+- `type-text` is reported as unverified; confirm the value in the next screenshot
+  rather than assuming it landed. Use `--value-stdin` for anything secret.
+- **A debug build loads `devUrl`, not `frontendDist`.** `cargo build -p
+  rolap-desktop` produces a binary that fetches `http://localhost:1420`, so with
+  no Vite running the window shows *"Network error — Web content"*. Start
+  `scripts/start-vite.ps1` first. A `tauri build` (bundled) has no such
+  dependency.
+- **Never drive two `rolap-desktop` instances at once.** Coordinates are scoped to
+  one window, and a second instance fights the first over `rolap.db` (libSQL) with
+  `database is locked` on every command — which looks like a metadata-layer bug.
+  Same reason `target\debug\rolap-server.exe` must be stopped before cargo can
+  relink it on Windows.
+- The window title is **"ROLAP Manager"** (from `tauri.conf.json`'s
+  `productName`), while the UI and the config file say "OlapAssist Studio".
+  Select the app by `pid:<id>` or the `rolap-desktop` name, not by that title.
+
+This is worth the effort: driving the real window is what found that the
+dashboard reports **Offline against a running server** (no `credentials` block in
+`OlapAssist.yaml`, and no UI to set one), and it is how the Monaco
+`ref(editor)` wedge was confirmed fixed in an actual WebView rather than only in
+Chrome. See `docs/USER-JOURNEYS.md`.
+
+**Do not copy the other project's `beforeDevCommand` advice.** The layout here is
+`crates/rolap-desktop/tauri.conf.json` with the frontend in
+`crates/rolap-desktop/apps/desktop` and `devUrl` on **1420**, and Tauri runs the
+hooks with the working directory already set to `apps/desktop`. So the hooks are
+bare `npm run dev` / `npm run build`; `npm --prefix apps\desktop ...`
+double-nests and fails with ENOENT. Verified here, not inherited.
+
 ### Desktop E2E
 
 `crates/rolap-desktop/apps/desktop/e2e/` holds regression tests for the bugs the

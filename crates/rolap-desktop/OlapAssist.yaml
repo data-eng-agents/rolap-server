@@ -8,8 +8,20 @@
 
 # Which OlapAssistServer to talk to (Settings page can change this).
 # Remote server support: point at any host running rolap-server.
+#
+# `credentials` are HTTP Basic credentials for the server's *control plane*
+# (/server/info, /schema/*) - not for ClickHouse, which is configured per database
+# below. They are separate because they are answered by a different server.
+#
+# Leave both empty for a server started without ROLAP_USERNAME/ROLAP_PASSWORD.
+# A secured server answers 401 without them, and the dashboard then reports
+# Offline against a server that is running perfectly well - so if you see
+# Offline, check this first. The Settings page can set them for you.
 server:
   url: http://localhost:8081
+  credentials:
+    username: ''
+    password: ''
 
 databases:
   - name: foodmart

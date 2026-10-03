@@ -102,6 +102,7 @@ export const useLogStore = defineStore('logs', () => {
   const page = ref<LogPage | null>(null)
   const level = ref<string>('problems')
   const search = ref('')
+  const loadError = ref<string | null>(null)
   const currentPage = ref(0)
   const pageSize = ref(50)
   const loading = ref(false)
@@ -126,6 +127,15 @@ export const useLogStore = defineStore('logs', () => {
       })
       page.value = toLogPage(res)
       currentPage.value = page.value.page
+      loadError.value = null
+    } catch (e: any) {
+      // Surfaced rather than swallowed. `load` had no catch at all, so a failed
+      // read - an unreadable log directory, say - rejected out of the async
+      // onMounted, landed in the global handler and reached the log, and the page
+      // rendered an empty table reading "No entries match the current filter".
+      // On the page whose entire job is diagnosis, that reads as "no problems"
+      // when the truth is "I could not look".
+      loadError.value = String(e?.message ?? e)
     } finally {
       loading.value = false
     }
@@ -169,6 +179,7 @@ export const useLogStore = defineStore('logs', () => {
 
   return {
     page,
+    loadError,
     level,
     search,
     currentPage,

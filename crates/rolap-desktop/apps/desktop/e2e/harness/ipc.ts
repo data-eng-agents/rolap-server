@@ -193,6 +193,25 @@ export async function invokeArgs(
   }, command)
 }
 
+/**
+ * The arguments of the *most recent* invocation of `command`.
+ *
+ * `invokeArgs` returns the first, which is right for a command issued once (a
+ * save, a restore) and wrong for one the page re-issues on every interaction. A
+ * logs journey asserts "what query did it just send", and reading the first call
+ * would always report the initial page load - a green test that proves nothing.
+ */
+export async function lastInvokeArgs(
+  page: Page,
+  command: string,
+): Promise<Record<string, unknown> | null> {
+  return page.evaluate((name: string) => {
+    const ipc = (window as unknown as { __E2E_IPC__?: E2EIPC }).__E2E_IPC__
+    const calls = (ipc?.calls ?? []).filter((call) => call.command === name)
+    return calls[calls.length - 1]?.args ?? null
+  }, command)
+}
+
 /** Entries the page forwarded to `log_frontend_event`. */
 export async function capturedLogs(page: Page): Promise<FrontendLogEntry[]> {
   return page.evaluate(() => {

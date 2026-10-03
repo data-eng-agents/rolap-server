@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import {
   Bug, RefreshCw, Copy, Check, ChevronLeft, ChevronRight, FolderOpen,
-  XCircle, AlertTriangle, Info, RotateCcw,
+  XCircle, AlertTriangle, Info, RotateCcw, AlertCircle,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -188,6 +188,19 @@ watch(
     </Card>
 
     <Card>
+      <!--
+        A failed read is stated plainly. Without this the table below renders
+        empty and the empty state reads "No entries match the current filter",
+        which on the page whose whole job is diagnosis says "no problems" when
+        the truth is "I could not look".
+      -->
+      <div
+        v-if="store.loadError"
+        class="flex items-start gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+      >
+        <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <span>Could not read the log: {{ store.loadError }}</span>
+      </div>
       <table class="w-full text-xs">
         <thead class="bg-muted/40">
           <tr class="text-left">

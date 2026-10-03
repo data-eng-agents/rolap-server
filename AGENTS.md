@@ -311,10 +311,16 @@ centralized log caught, organized as journeys rather than one flat spec per page
 
 The app is a Tauri shell, so the suite runs the real components in a browser
 against that fake bridge. It serves a **built** bundle rather than the dev
-server, on port 1421. Monaco is stubbed by default for determinism; run the
-same suite with `OLAP_E2E_MONACO=` (empty) to exercise the real editor — that
-is the check that found the Query example freeze, and it is the one to repeat
-when editor behaviour changes.
+server, on port 1421. The **real** Monaco is the default, because it is what
+ships and it is the most likely place for a freeze to live. Run
+`OLAP_E2E_MONACO=stub npx playwright test` for the cheap stub instead.
+
+Do **not** select the real editor by setting that variable to an empty string:
+Windows drops an empty environment variable at process creation, so the build saw
+it as unset and produced a stub bundle while the run reported success against "the
+real editor". Both modes must be checked by confirming the build, not by trusting
+the flag — `Select-String dist-e2e/assets/*.js '__E2E_EDIT__'` finds the stub hook
+when a stub bundle was produced.
 
 When a component throws during render, read the log first (§ Centralized
 logging), then add a test here: that is the failure mode these tests exist for.

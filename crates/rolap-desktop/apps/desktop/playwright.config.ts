@@ -57,9 +57,17 @@ export default defineConfig({
     reuseExistingServer: !process.env.CI,
     // Generous, because the build is the slow part and happens here.
     timeout: 300_000,
-    // The suite defaults to the Monaco stub for determinism. Set OLAP_E2E_MONACO
-    // to an empty value to run the same suite against the real editor, which is
-    // how the Query example freeze was reproduced and verified fixed.
-    env: { OLAP_E2E_MONACO: process.env.OLAP_E2E_MONACO ?? 'stub' },
+    // The suite runs the REAL editor by default, matching vite.config.ts and
+    // AGENTS.md: real Monaco is what ships, and the freeze that motivated the
+    // stub is gone now that a built bundle is served instead of the dev server.
+    //
+    // This previously defaulted to 'stub', which silently contradicted that
+    // intent - and asking for the real editor by setting the variable to an empty
+    // string did not work either, because Windows drops an empty environment
+    // variable when the process is created, so the child saw it as unset. Both
+    // modes looked like they were running the real editor while running the stub.
+    //
+    // Stubbing is therefore opt-in with an explicit value: OLAP_E2E_MONACO=stub.
+    env: { OLAP_E2E_MONACO: process.env.OLAP_E2E_MONACO ?? 'real' },
   },
 })

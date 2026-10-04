@@ -127,6 +127,8 @@ fn base64_encode(input: &[u8]) -> String {
 ///
 /// Returns `None` when no credentials are configured: the server then fails
 /// closed with 503, which the UI surfaces, rather than sending an empty header.
+///
+/// Also used for `/xmla`, which is gated the same way.
 pub(crate) fn basic_auth_header(
     creds: Option<&crate::config::ServerCredentials>,
 ) -> Option<String> {
@@ -248,13 +250,21 @@ pub async fn post_soap(
     base: &str,
     envelope: &str,
     soap_action: &str,
+    creds: Option<&crate::config::ServerCredentials>,
 ) -> Result<(String, reqwest::header::HeaderMap), String> {
     let url = format!("{}/xmla", base.trim_end_matches('/'));
     let client = client()?;
-    let resp = client
+    let mut builder = client
         .post(&url)
         .header("Content-Type", "text/xml")
-        .header("SOAPAction", format!("\"{soap_action}\""))
+        .header("SOAPAction", format!("\"{soap_action}\""));
+    // `/xmla` is gated exactly like the control plane (backlog B11), so MDX and
+    // Discover must authenticate. They never had to before it was gated, which is
+    // precisely why this was missed: the endpoint answered 200 to anyone.
+    if let Some(auth) = basic_auth_header(creds) {
+        builder = builder.header("Authorization", auth);
+    }
+    let resp = builder
         .body(envelope.to_string())
         .send()
         .await
@@ -286,12 +296,17 @@ pub async fn post_soap(
 /// is what lets the UI answer "why did this return that": the MDX does not say
 /// which SQL was generated, and the SQL does not say which measure or filter
 /// produced a number.
-pub async fn execute_mdx(base: &str, mdx: &str) -> Result<QueryResultJson, String> {
+pub async fn execute_mdx(
+    base: &str,
+    mdx: &str,
+    creds: Option<&crate::config::ServerCredentials>,
+) -> Result<QueryResultJson, String> {
     let started = std::time::Instant::now();
     let (body, headers) = post_soap(
         base,
         &execute_envelope(mdx),
         "urn:schemas-microsoft-com:xml-analysis:Execute",
+        creds,
     )
     .await?;
     let mut grid = parse_mddataset(&body)?;
@@ -314,12 +329,14 @@ pub async fn discover(
     request_type: &str,
     restrictions: &[(String, String)],
     properties: &[(String, String)],
+    creds: Option<&crate::config::ServerCredentials>,
 ) -> Result<String, String> {
     // Discover carries no SQL, so the headers are discarded.
     post_soap(
         base,
         &discover_envelope_with(request_type, restrictions, properties),
         "urn:schemas-microsoft-com:xml-analysis:Discover",
+        creds,
     )
     .await
     .map(|(body, _)| body)

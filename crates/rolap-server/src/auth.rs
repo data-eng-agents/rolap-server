@@ -5,8 +5,11 @@
 //! `ROLAP_PASSWORD`; when they are absent the control plane **fails closed**
 //! with 503 rather than serving unauthenticated.
 
+use axum::body::Body;
+use axum::extract::{Request, State};
 use axum::http::header::{HeaderValue, AUTHORIZATION};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Response, StatusCode};
+use axum::middleware::Next;
 
 /// Outcome of checking one request's credentials.
 #[derive(Debug, PartialEq)]
@@ -87,16 +90,71 @@ pub fn rejection(outcome: &AuthOutcome) -> (StatusCode, String, Option<HeaderVal
         AuthOutcome::Ok => unreachable!("rejection() called for an accepted request"),
         AuthOutcome::NotConfigured => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "control plane is disabled: set ROLAP_USERNAME and ROLAP_PASSWORD on the server"
-                .to_string(),
+            "server is disabled: set ROLAP_USERNAME and ROLAP_PASSWORD on the server".to_string(),
             None,
         ),
         AuthOutcome::Unauthorized => (
             StatusCode::UNAUTHORIZED,
-            "invalid or missing credentials".to_string(),
-            Some(HeaderValue::from_static("Basic realm=\"rolap-control\"")),
+            "authentication required".to_string(),
+            Some(HeaderValue::from_static("Basic realm=\"rolap\"")),
         ),
     }
+}
+
+/// Axum middleware enforcing [`check`], applied with
+/// `from_fn_with_state(creds, auth::verify)`.
+///
+/// Credentials are captured once at startup rather than read per request, which
+/// has two payoffs: the startup warning in `main` and the gate that enforces it
+/// cannot disagree, and the middleware is testable without mutating process-global
+/// environment variables (which is racy under `cargo test`'s threads).
+///
+/// Both planes use this, so both answer the same way: 503 when the server has no
+/// credentials configured, 401 with a `WWW-Authenticate` challenge when they are
+/// wrong or absent.
+pub async fn verify(
+    State(creds): State<Option<(String, String)>>,
+    request: Request,
+    next: Next,
+) -> Response<Body> {
+    let outcome = check(request.headers(), creds.as_ref());
+    if outcome == AuthOutcome::Ok {
+        return next.run(request).await;
+    }
+    let (status, body, challenge) = rejection(&outcome);
+    tracing::warn!(
+        target: "auth",
+        status = status.as_u16(),
+        path = %request.uri().path(),
+        "rejected unauthenticated request"
+    );
+    let mut resp = Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, "application/json");
+    if let Some(c) = challenge {
+        resp = resp.header("www-authenticate", c);
+    }
+    resp.body(Body::from(format!("{{\"error\":{}}}", json_string(&body))))
+        .expect("static response is well formed")
+}
+
+/// Minimal JSON string escaping for the one field we emit.
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Minimal standard-alphabet base64 decoder.

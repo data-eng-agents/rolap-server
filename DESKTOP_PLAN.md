@@ -160,7 +160,7 @@ The hot-path edit ships as its own commit so it can be reviewed alone:
 | B8 | **XML → cube graph** | `get_cube_graph` returns an empty cube list + a note for `.xml`. |
 | B9 | **Canvas SVG/PNG export** | — |
 | B10 | **ELK multi-cube layered layout** | `elkjs` not installed. The star layout rings facts when >1 cube, which is not a true layered graph. |
-| B11 | **Auth on `/xmla`** | Pre-existing `SPEC.md §2.9` gap. Needs harness + Excel credential plumbing. |
+| B11 | **Auth on `/xmla`** | **Done.** Both planes behind `auth::verify`. 401 + challenge on bad/missing creds, 503 when unconfigured, `/healthz` left open. Verified live and by `tests/auth_gate.rs`. |
 | B12 | **Pre-existing `vue-tsc` errors** | `dropdown-menu`, `select`, `tooltip`, `tabs-*` primitives fail typecheck independently of this work. |
 
 ---

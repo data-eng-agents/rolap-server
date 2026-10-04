@@ -17,6 +17,11 @@ param(
     [string]$ClickHouseUrl = "http://localhost:8123",
     [string]$User = "rolap",
     [string]$Password = "rolap",
+    # HTTP Basic Auth for /xmla, which is gated like the control plane (backlog
+    # B11). Must match the server process's ROLAP_USERNAME / ROLAP_PASSWORD.
+    # Passing '' for both sends no Authorization header at all.
+    [string]$RolapUser = "studio",
+    [string]$RolapPassword = "s3cret",
     [string]$OutFile = "excel/ROLAP_XMLA_Test.xlsx"
 )
 
@@ -73,9 +78,14 @@ try {
   </soap:Body>
 </soap:Envelope>
 "@
+    $authPair = "$RolapUser`:$RolapPassword"
+    $authArgs = @{}
+    if ($RolapUser -and $RolapPassword) {
+        $authArgs = @{ Authorization = "Basic $([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($authPair)))" }
+    }
     $resp = Invoke-RestMethod -Uri $RolapUrl -Method Post `
         -ContentType "text/xml" `
-        -Headers @{ SOAPAction = '"urn:schemas-microsoft-com:xml-analysis:Execute"' } `
+        -Headers (@{ SOAPAction = '"urn:schemas-microsoft-com:xml-analysis:Execute"' } + $authArgs) `
         -Body $soap
     Write-Host "XMLA Execute returned $($resp.Length) chars."
 

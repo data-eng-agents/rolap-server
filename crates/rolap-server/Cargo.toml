@@ -36,3 +36,8 @@ rolap-logging = { path = "../rolap-logging" }
 # Test fakes implement DatabaseConnector, which names arrow types; async_trait
 # generates the impl.
 async-trait = { workspace = true }
+# `tower::ServiceExt::oneshot` drives a Router without binding a port, so the
+# auth gate is tested against real HTTP semantics (status codes, headers, bodies)
+# and not against a hand-rolled approximation of them.
+tower = { workspace = true, features = ["util"] }
+http-body-util = "0.1"

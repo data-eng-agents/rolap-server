@@ -85,9 +85,13 @@ parses** (`SchemaPanel.vue` reads `{schemas: []}`; `ServerStatus.vue` reads
   must never be silently open.
 - Wrong or missing credentials → `401` with `WWW-Authenticate: Basic`.
 - Comparison is constant-time (small audited helper; no new `subtle` dependency).
-- `/xmla` remains unauthenticated — the pre-existing `SPEC.md §2.9` gap, tracked
-  as backlog B11. Gating it now would break the compat harness and the Excel
-  workbook.
+- `/xmla` is behind the same gate, not an exemption. This closed backlog B11:
+  it previously ran unauthenticated, so anyone who could reach the port could run
+  arbitrary MDX against the warehouse. Excel and Power BI both offer username and
+  password, so requiring them breaks neither the compat harness (which speaks to
+  eMondrian on `:8080`) nor the workbook (which reads ClickHouse on `:8123`).
+- `/healthz` is deliberately **not** gated: Compose and uptime probes hold no
+  credentials, so gating it would report a healthy server as unhealthy.
 
 ---
 

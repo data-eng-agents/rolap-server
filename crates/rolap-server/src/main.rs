@@ -52,10 +52,14 @@ async fn main() -> anyhow::Result<()> {
     // preferable to serving 500s on every request.
     let state = crate::pipeline::app_state()?;
 
-    // Warn loudly if the control plane will be disabled: it fails closed.
-    if rolap_server::auth::configured().is_none() {
+    // Read credentials once: the warning below and the gate further down must not be
+    // able to disagree about whether the server is enabled.
+    let creds = rolap_server::auth::configured();
+
+    // Warn loudly when nothing will be reachable: both planes fail closed.
+    if creds.is_none() {
         tracing::warn!(
-            "control plane disabled: set ROLAP_USERNAME and ROLAP_PASSWORD to enable \
+            "server disabled: set ROLAP_USERNAME and ROLAP_PASSWORD to enable /xmla, \
              /schema/validate, /schema/reload, /schema/list and /server/info"
         );
     }
@@ -66,10 +70,18 @@ async fn main() -> anyhow::Result<()> {
         catalog,
     };
 
+    // One gate on both planes. `/xmla` was deliberately left open while the
+    // control plane was gated, which meant anyone who could reach the port could
+    // run arbitrary MDX (backlog B11). Excel and Power BI both offer username and
+    // password, so requiring them costs those clients nothing.
+    let gate = |creds: Option<(String, String)>| {
+        axum::middleware::from_fn_with_state(creds, rolap_server::auth::verify)
+    };
+
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .merge(routes::router(state.clone()))
-        .merge(control::router(control_state));
+        .merge(routes::router(state.clone()).layer(gate(creds.clone())))
+        .merge(control::router(control_state).layer(gate(creds.clone())));
 
     let port: u16 = std::env::var("ROLAP_SERVER_PORT")
         .ok()

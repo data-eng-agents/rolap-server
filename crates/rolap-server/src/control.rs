@@ -1,8 +1,9 @@
 //! Control-plane HTTP routes (DESKTOP_SPEC.md §3).
 //!
 //! All four routes sit behind Basic Auth and fail closed when the server has no
-//! credentials configured. `/xmla` is deliberately *not* in this router: the
-//! data plane's auth is the pre-existing `SPEC.md §2.9` gap (backlog B11).
+//! credentials configured. `/xmla` lives in a different router but behind the
+//! same gate (`auth::verify`, applied in `main`): it used to be the one
+//! unauthenticated endpoint, which was backlog B11 / SPEC A2.9.
 
 use std::sync::Arc;
 

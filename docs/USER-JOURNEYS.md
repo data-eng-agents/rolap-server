@@ -236,7 +236,7 @@ is the only way to ask "does the real backend serve this page".
 | **The dashboard said Offline against a running server.** | `OlapAssist.yaml` had no `credentials` block, so every `/server/info` call 401'd. The log said `control plane rejected the credentials (invalid or missing credentials)`; curl showed 401 without credentials and 200 with them. There was also **no UI to set them** — only hand-editing the YAML. Fixed: `set_server_credentials` on the config, credentials added to `set_server_settings`, and fields on the Settings page (J9). |
 | **The Monaco `ref(editor)` fix holds in a real WebView.** | Clicking Ex2 created a 6th query tab with the renderer staying responsive — the exact path that used to kill it. Confirmed in Edge WebView2, not just Chrome. |
 | **A shipped example runs end-to-end.** | Ex2 returned 10 real rows from live ClickHouse in 530 ms, wrote a history entry, flipped the tab dot to green and updated the breadcrumb to `… > 10 rows`. |
-| **MDX executes with no credentials, and that is a documented gap, not a new one.** | `/xmla` returns 200 unauthenticated while `/server/info` returns 401. `control.rs` says so itself: *"`/xmla` is deliberately not in this router: the data plane's auth is the pre-existing SPEC.md A2.9 gap (backlog B11)."* Worth confirming rather than reporting as a fresh vulnerability — and worth fixing deliberately, since anyone who can reach the port can run arbitrary MDX. |
+| **MDX no longer executes without credentials (B11 closed).** | This used to return 200 unauthenticated while `/server/info` returned 401. It is now 401 with a `Basic realm="rolap"` challenge, 503 when the server has no credentials configured, and 200 only for correct credentials. `/healthz` stays open so Compose and uptime probes keep working. Excel and Power BI were never broken by this: both offer username and password. |
 | **The window is called "ROLAP Manager"; everything else says OlapAssist.** | `productName`/`title` in `tauri.conf.json` versus the UI and `OlapAssist.yaml`. Confusing when you are looking for the app among six windows. |
 | **Breadcrumbs and the schema picker work in the real app.** | Schema Studio shows `Schema Studio > 📄 sales_cube.yaml ⌄` as a dropdown listing registered schemas; Query Console shows `Query Console > <tab> > <state>`. |
 | **A debug build needs Vite running.** | Without `scripts/start-vite.ps1` the window shows *Network error — Web content*, because a debug binary loads `devUrl` (1420) rather than `frontendDist`. Easy to misread as a broken build. |
@@ -296,11 +296,6 @@ Both now go through the same per-connection `probe_connection` command.
   imported. Either wire them or delete them; shipping a full database manager that
   no page can reach is worse than not having one, because the command handlers are
   the part that looks finished.
-- **B11, the unauthenticated data plane.** `/xmla` executes MDX with no
-  credentials while `/server/info` returns 401. `control.rs` documents this as a
-  deliberate backlog item (SPEC A2.9), so it is a decision rather than an
-  oversight — but anyone who can reach the port can run arbitrary MDX against the
-  warehouse, and that is the product's delivery mechanism for Excel and Power BI.
 - **#46's durable half.** The generated SQL now reaches the UI in a response
   header. `rolap-server/src/main.rs` still has `let _ = query_log;`, so the
   `query_log` table with its `compiled_sql` column is still never written.

@@ -644,25 +644,31 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// Execute an MDX statement against the OlapAssistServer XMLA endpoint.
 ///
-/// Returns `{columns, rows, row_count, elapsed_ms}` for the DataGrid.
+/// Returns `{columns, rows, row_count, elapsed_ms, sql}` for the DataGrid.
 #[tauri::command]
 pub async fn execute_mdx(
     state: State<'_, AppState>,
     mdx: String,
     #[allow(unused_variables)] connection: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let base = {
+    // Both the URL and the credentials. `/xmla` is gated like the control plane,
+    // so a request without the Authorization header is answered 401 - which is
+    // what it should be, and what this call previously relied on not happening.
+    let (base, creds) = {
         let config = state
             .assist_config
             .lock()
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
-        config.server_url().to_string()
+        (
+            config.server_url().to_string(),
+            config.server.credentials.clone(),
+        )
     };
     // `?` here would hand the failure straight to the UI with no log entry at
     // all: Tauri serialises Err into a rejected promise that the page catches
     // and renders, so a bad MDX statement was visible on screen and absent
     // everywhere else. Map it through cmd_err so the toast and the log agree.
-    let result = crate::xmla::execute_mdx(&base, &mdx)
+    let result = crate::xmla::execute_mdx(&base, &mdx, Some(&creds))
         .await
         .map_err(|e| cmd_err("execute_mdx", e))?;
     serde_json::to_value(result).map_err(|e| cmd_err("execute_mdx", e))
@@ -681,18 +687,27 @@ pub async fn xmla_discover(
     restrictions: Option<Vec<(String, String)>>,
     properties: Option<Vec<(String, String)>>,
 ) -> Result<String, String> {
-    let base = {
+    let (base, creds) = {
         let config = state
             .assist_config
             .lock()
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
-        config.server_url().to_string()
+        (
+            config.server_url().to_string(),
+            config.server.credentials.clone(),
+        )
     };
     let restrictions = restrictions.unwrap_or_default();
     let properties = properties.unwrap_or_default();
-    crate::xmla::discover(&base, &request_type, &restrictions, &properties)
-        .await
-        .map_err(|e| cmd_err("xmla_discover", e))
+    crate::xmla::discover(
+        &base,
+        &request_type,
+        &restrictions,
+        &properties,
+        Some(&creds),
+    )
+    .await
+    .map_err(|e| cmd_err("xmla_discover", e))
 }
 
 #[cfg(test)]

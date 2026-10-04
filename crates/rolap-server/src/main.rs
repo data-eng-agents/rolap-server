@@ -5,10 +5,9 @@
 //! process. See `docs/ARCHITECTURE.md#2-system-topology` and
 //! `docs/OBSERVABILITY.md` for the full picture.
 //!
-//! Phase 3 Step 3.5: the `/xmla` route is now the real
-//! `rolap_xmla::routes::router` (Discover + Execute). The query-log sink
-//! is opened and wired into tracing; passing it into the request handler
-//! lands with the audit phase.
+//! Phase 3 Step 3.5: the `/xmla` route is the real `rolap_xmla::routes::router`
+//! (Discover + Execute), and the query-log sink is attached to `AppState` so every
+//! Execute lands in the `query_log` table.
 
 use axum::{routing::get, Router};
 use rolap_audit::{QueryLogSink, TursoSink};
@@ -46,11 +45,12 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(rolap_audit::NoopSink)
         }
     };
-    let _ = query_log; // TODO: pass into rolap-xmla's request handler once Execute is implemented
 
     // Build the XMLA app state (schema + connector). Failing fast here is
-    // preferable to serving 500s on every request.
-    let state = crate::pipeline::app_state()?;
+    // preferable to serving 500s on every request. The audit sink is attached
+    // here: it used to be built and then dropped on the floor, which left the
+    // `query_log` table — `compiled_sql` column included — permanently empty.
+    let state = crate::pipeline::app_state()?.with_query_log(query_log);
 
     // Read credentials once: the warning below and the gate further down must not be
     // able to disagree about whether the server is enabled.

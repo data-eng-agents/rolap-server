@@ -5189,7 +5189,9 @@ dependencies = [
  "arrow",
  "async-trait",
  "axum",
+ "chrono",
  "quick-xml 0.36.2",
+ "rolap-audit",
  "rolap-connector",
  "rolap-ir",
  "rolap-mdx",
@@ -5202,6 +5204,7 @@ dependencies = [
  "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

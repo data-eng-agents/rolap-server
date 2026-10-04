@@ -296,9 +296,18 @@ Both now go through the same per-connection `probe_connection` command.
   imported. Either wire them or delete them; shipping a full database manager that
   no page can reach is worse than not having one, because the command handlers are
   the part that looks finished.
-- **#46's durable half.** The generated SQL now reaches the UI in a response
-  header. `rolap-server/src/main.rs` still has `let _ = query_log;`, so the
-  `query_log` table with its `compiled_sql` column is still never written.
+- **#46's durable half is now closed.** `rolap-server` attaches the `TursoSink`
+  to `AppState`, and every `Execute` — success or failure — lands in
+  `query_log` with its `compiled_sql`. Verified end-to-end against a fresh
+  `rolap.db`: a good query stored the ClickHouse SQL and 5 rows; a broken one
+  stored `NULL` SQL plus the parse error. The `request_id` comes back in an
+  `x-rolap-request-id` response header, on the failure path too, so "it was
+  slow" can be tied to a row.
+
+  Two things this deliberately does *not* do: the audit write can never fail a
+  query (a full disk logs a warning and the client still gets its rows), and
+  `rolap-xmla` takes `rolap-audit` with `default-features = false` so the
+  C-compiled Turso driver is not dragged into `rolap-cli`.
 
 ---
 

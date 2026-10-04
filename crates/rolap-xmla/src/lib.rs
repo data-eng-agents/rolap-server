@@ -5,6 +5,7 @@
 //! system, and `docs/SPEC.md` for the v1 scope this crate is responsible
 //! for implementing.
 
+pub mod audit;
 pub mod cellset;
 pub mod discover;
 pub mod execute;

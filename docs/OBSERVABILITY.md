@@ -27,10 +27,12 @@ xmla_request (request_id, user_id, tenant_id)
 └── cellset_format
 ```
 
-`request_id` is generated once (ULID — sortable, no coordination needed) at
-the top span and threaded through every child span and every log line via
-`tracing`'s span fields, so a single ID lets you reconstruct one request's
-full path after the fact.
+`request_id` is generated once per `Execute` call and threaded through the
+log row and the response. It is a UUID v4, not a ULID: the schema and
+`QueryLogEntry` both use `Uuid`, and `started_at` is already an indexed column
+that gives the ordering a ULID would have provided. It comes back to the client
+as `x-rolap-request-id`, on the failure path as well as the success path, so a
+user reporting a slow or failed query can hand over an id that finds the row.
 
 **Bridge to OpenTelemetry (`tracing-opentelemetry`) rather than building a
 log viewer.** OTel is the point of this: it decouples *emitting* telemetry
@@ -119,9 +121,11 @@ CREATE INDEX query_log_tenant_started_idx ON query_log (tenant_id, started_at DE
 
 The default Turso sink stores the same columns with SQLite-compatible
 types (`UUID`/`TIMESTAMPTZ` become `TEXT`, stored as canonical UUID and
-RFC 3339 strings respectively — see `TursoSink::SCHEMA` in
-`crates/rolap-audit/src/lib.rs`), so a deployment can move from the default
-to the HA sink later without changing anything that reads `QueryLogEntry`.
+RFC 3339 strings respectively — see the private `SCHEMA` constant in
+`crates/rolap-audit/src/turso_sink.rs`, which is also narrower than the logical
+schema above: no `users` foreign key, and one index instead of two), so a
+deployment can move from the default to the HA sink later without changing
+anything that reads `QueryLogEntry`.
 
 This is what powers:
 - **Management UI → "My Query History"**: `WHERE user_id = :current_user`,
@@ -137,20 +141,25 @@ This is what powers:
 
 ### 2.2 Correlating rolap's log with the backend's own query log
 
-Every compiled SQL statement gets the `request_id` injected as a leading
+**Not implemented yet.** The plan is to inject the `request_id` as a leading
 SQL comment before execution:
 
 ```sql
-/* rolap_request_id=01J... */
+/* rolap_request_id=7d7587bd-129d-4c84-980c-e2460b7ac698 */
 SELECT ...
 ```
 
 ClickHouse (and most engines) preserve query comments in their own
-`system.query_log`. This means a `request_id` from rolap's `query_log`
-table joins straight through to ClickHouse's own query log for
-engine-level diagnostics (memory used, actual scan size) — without needing
-an OTel exporter wired up just to answer "what did ClickHouse actually do
-for this one query."
+`system.query_log`, which would let a `request_id` from rolap's `query_log`
+table join straight through for engine-level diagnostics (memory used, actual
+scan size).
+
+`rolap_audit::tag_sql_with_request_id` exists and is still uncalled. It is not
+wired up because the comment changes the SQL text, which would show up in the
+generated-SQL panel the desktop app displays and in the compatibility suite's
+golden files. That needs a deliberate decision about what the panel should show,
+so it is left as its own change rather than smuggled in here. Until then,
+correlate on `x-rolap-request-id` plus the statement shape in `mdx_text`.
 
 ## 3. What each crate owns
 
@@ -158,12 +167,17 @@ for this one query."
   trait. Sinks are pluggable — `TursoSink` (embedded, default) or
   `PostgresSink` (multi-node HA) ship in this crate; `NoopSink` covers local
   dev with neither configured. See §2 for which to use when.
-- **`rolap-xmla`**: creates the top-level `request_id`/span per `Execute`
-  call, and tags outgoing SQL with the comment from §2.2.
+- **`rolap-xmla`**: mints the `request_id` per `Execute` call, returns it as
+  `x-rolap-request-id`, and records the finished request through the
+  `QueryLogSink` held on `AppState` (`crate::audit`). Takes `rolap-audit` with
+  `default-features = false`: it needs the trait, not the embedded store.
+  §2.2's SQL-comment tagging is not done yet.
 - **`rolap-governor`**: already tracks execution time and cancellation
   (`docs/ARCHITECTURE.md §3.8`) — its outcome (`success` /
   `governor_rejected` / `cancelled`) feeds directly into the `status` field
-  on the `query_log` row, rather than being tracked separately.
+  on the `query_log` row, rather than being tracked separately. Only `success`
+  and `error` are produced today; the other two need the governor on the
+  Execute path.
 - **`rolap-server`**: wires the OTel exporter and the `QueryLogSink`
   together at startup, per `rolap.yaml` config (which OTLP endpoint, if
   any; embedded Turso file path by default, or a Postgres DSN once running

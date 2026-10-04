@@ -22,3 +22,11 @@ rolap-ir = { path = "../rolap-ir" }
 rolap-semantic = { path = "../rolap-semantic" }
 rolap-sql = { path = "../rolap-sql" }
 rolap-connector = { path = "../rolap-connector" }
+# Durable query log. `default-features = false` on purpose: this crate needs
+# the `QueryLogSink` trait and `QueryLogEntry`, not the embedded Turso store.
+# Leaving the default feature on would compile the C-backed driver into
+# `rolap-cli`, which depends on this crate for XMLA alone.
+rolap-audit = { path = "../rolap-audit", default-features = false }
+# To build `QueryLogEntry` (uuid + wall-clock timestamps).
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }

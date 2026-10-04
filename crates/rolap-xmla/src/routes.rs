@@ -17,8 +17,10 @@ use axum::{
     routing::post,
     Router,
 };
+use rolap_audit::{NoopSink, QueryLogSink};
 use rolap_connector::DatabaseConnector;
 use rolap_semantic::SemanticModel;
+use uuid::Uuid;
 
 use crate::{discover, execute};
 
@@ -41,6 +43,14 @@ pub struct AppState {
     connector: Arc<dyn DatabaseConnector + Send + Sync>,
     schema_path: PathBuf,
     started_at: Instant,
+    /// Durable audit of every `Execute` — `docs/OBSERVABILITY.md §2.1`.
+    /// Defaults to [`NoopSink`] so a library user that never wires a control
+    /// plane is not forced to have a database.
+    query_log: Arc<dyn QueryLogSink>,
+    /// Identity recorded for requests that carry none. See
+    /// [`crate::audit::SINGLE_TENANT_USER`].
+    audit_user: Uuid,
+    audit_tenant: Option<Uuid>,
 }
 
 impl AppState {
@@ -64,7 +74,29 @@ impl AppState {
             connector,
             schema_path,
             started_at,
+            query_log: Arc::new(NoopSink),
+            audit_user: crate::audit::SINGLE_TENANT_USER,
+            audit_tenant: None,
         }
+    }
+
+    /// Attach the durable query log. `rolap-server` builds a `TursoSink` and
+    /// hands it here; without this the sink is constructed and dropped.
+    pub fn with_query_log(mut self, sink: Arc<dyn QueryLogSink>) -> Self {
+        self.query_log = sink;
+        self
+    }
+
+    /// Record requests against a specific identity.
+    ///
+    /// Single-node deployments leave this alone and get
+    /// [`crate::audit::SINGLE_TENANT_USER`]. It exists so a multi-tenant
+    /// deployment can attribute queries without waiting for `/xmla` to grow
+    /// sessions.
+    pub fn with_audit_identity(mut self, user_id: Uuid, tenant_id: Option<Uuid>) -> Self {
+        self.audit_user = user_id;
+        self.audit_tenant = tenant_id;
+        self
     }
 
     /// Build state around an existing lock. Production goes through
@@ -79,6 +111,9 @@ impl AppState {
             connector,
             schema_path: default_schema_path(),
             started_at: Instant::now(),
+            query_log: Arc::new(NoopSink),
+            audit_user: crate::audit::SINGLE_TENANT_USER,
+            audit_tenant: None,
         }
     }
 
@@ -189,15 +224,38 @@ async fn discover_handler(state: AppState, body: String) -> Response<Body> {
 async fn execute_handler(state: AppState, body: String) -> Response<Body> {
     let statement = extract_tag(&body, "Statement").unwrap_or_default();
     let session = std::collections::BTreeMap::new();
+    // Minted before the query runs so it can be returned in a header on the
+    // error path too, and so the response and the log row agree.
+    let request_id = uuid::Uuid::new_v4();
+    let started_at = chrono::Utc::now();
+    let started = Instant::now();
     // Snapshot the model and drop the lock BEFORE the await below: run_mdx
     // awaits the connector, and a guard held across it is !Send.
     let model = state.model_snapshot();
-    match execute::run_mdx(&model, state.connector.as_ref(), &statement, None, &session).await {
+    let backend = Some(state.connector.name().to_string());
+    let outcome =
+        execute::run_mdx(&model, state.connector.as_ref(), &statement, None, &session).await;
+    // Recorded for successes and failures alike. A query that never compiled is
+    // precisely the one you want in the log, and it has no `compiled_sql`.
+    crate::audit::record(
+        &state.query_log,
+        state.audit_user,
+        state.audit_tenant,
+        backend.clone(),
+        request_id,
+        &statement,
+        started_at,
+        started,
+        outcome.as_ref(),
+    )
+    .await;
+    match outcome {
         Ok(result) => {
             let xml = soap::execute_response(&execute::encode_result(&result));
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/xml");
+                .header(header::CONTENT_TYPE, "text/xml")
+                .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string());
             // The generated SQL rides in a header, never the body: Excel and
             // Power BI parse `<ExecuteResponse><return><root>` against the XMLA
             // schema, and they ignore unknown response headers. Putting it in the
@@ -212,6 +270,10 @@ async fn execute_handler(state: AppState, body: String) -> Response<Body> {
             Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "text/xml")
+                // Carried on the failure path too: "it failed" is exactly when
+                // you go looking for the row, and without the id you have only
+                // a timestamp to search on.
+                .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string())
                 .body(Body::from(fault))
                 .unwrap()
         }

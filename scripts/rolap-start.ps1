@@ -188,7 +188,7 @@ if ($NoClient) {
 Write-Host ''
 Write-Host 'Everything is up.' -ForegroundColor Green
 Write-Host "  control plane : http://127.0.0.1:$ServerPort  (Basic auth $Username / <password>)"
-Write-Host "  xmla          : http://127.0.0.1:$ServerPort/xmla  (unauthenticated, see DESKTOP_PLAN)"
+Write-Host "  xmla          : http://127.0.0.1:$ServerPort/xmla  (same Basic auth as the control plane)"
 Write-Host "  vite          : http://localhost:$VitePort"
 Write-Host '  logs          : ~/OlapAssistant/logs/app.log.<YYYY-MM-DD>  (or the bug icon in-app)'
 Write-Host ''

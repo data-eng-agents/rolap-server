@@ -142,6 +142,66 @@ See [`HOW-To-Guides.md`](HOW-To-Guides.md) for the full guide.
 - Docker Desktop (for ClickHouse, Doris, eMondrian)
 - Visual Studio 2022 with C++ workload (Windows)
 - Node.js 18+ (for frontend)
+- Microsoft Excel, **including the MSOLAP Analysis Services OLE DB provider**
+  (required only to connect an Excel client — the server itself has no such
+  dependency; see [MSOLAP provider requirement](#msolap-provider-requirement))
+
+### MSOLAP provider requirement
+
+`/xmla` speaks the Analysis Services XMLA protocol, but the **client** needs
+an OLE DB provider to speak it. Excel ships one (`MSOLAP`); Power BI and most
+other third-party OLAP clients need a provider installed separately. Without
+it, the server works perfectly and every client fails, which is why the Excel
+panel in **Settings → Excel connection** shows the provider string and a
+credential status rather than assuming a working connection.
+
+Verify the provider is registered (Windows):
+
+```powershell
+# Must print a CLSID, e.g. {DBC724B0-...}. An empty result means the
+# provider is not installed and Excel cannot connect.
+reg query "HKCR\MSOLAP\CLSID"
+```
+
+A healthy registration has all three of these:
+
+```
+HKEY_CLASSES_ROOT\MSOLAP\CLSID      (Default) = {DBC724B0-DD86-4772-BB5A-FCC6CAB2FC1A}
+HKEY_CLASSES_ROOT\CLSID\{...}\InprocServer32   = ...\AS OLEDB\140\msolap.dll
+HKEY_CLASSES_ROOT\CLSID\{...}\InprocServer32   ThreadingModel = Both
+```
+
+**Click-to-Run Office installs frequently ship the provider unregistered.**
+Excel is installed, `msolap.dll` is on disk under
+`Office\root\vfs\ProgramFilesX64\Microsoft Analysis Services\AS OLEDB\140\`,
+but no `CLSID` points at it. Symptoms, all indistinguishable from a server
+bug if you do not check the registry first:
+
+- `System.Data.OleDb` reports `The 'MSOLAP' provider is not registered on the local machine.`
+- `Workbook.Connections.Add2` **succeeds** and `OLEDBConnection.Refresh()`
+  **succeeds** — Excel only stores the connection object, it does not load
+  the provider, so neither call proves anything.
+- `PivotCaches.Create` / `Refresh` / `CreatePivotTable` then fail with
+  `0x800A03EC`, and ADODB `Connection.Open` fails with `0xC1030001`.
+- **No request reaches `/xmla`.** A logging proxy in front of the endpoint
+  records zero entries. If you see zero requests, stop debugging the server.
+
+Fix it by registering the existing DLL (no download involved), from an
+**elevated** PowerShell — the 64-bit path matches a 64-bit Office:
+
+```powershell
+regsvr32 "C:\Program Files\Microsoft Office\root\vfs\ProgramFilesX64\Microsoft Analysis Services\AS OLEDB\140\msolap.dll"
+```
+
+If `msolap.dll` is absent entirely, add the Analysis Services client to the
+Office installation (Change → Online repair, or the Office Deployment Tool)
+rather than copying DLLs around by hand.
+
+Note that registering the provider is necessary but not sufficient: a
+registered MSOLAP that still fails with `0xC1030001` against *every* endpoint,
+including a known-good one such as eMondrian and even a closed port, is a
+broken provider install on that machine — compare against a second endpoint
+before suspecting this server.
 
 ### Test Environment
 

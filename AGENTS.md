@@ -284,6 +284,7 @@ MSVC environment for crates that compile C, cargo `-j 2` to avoid an OOM on
 | Full verification gate | `scripts/verify.ps1` — fmt, clippy, Rust tests, `vue-tsc`, frontend tests, build, Playwright |
 | Smoke-check the control plane | `scripts/test-control-plane.ps1` — the three auth outcomes plus a live L4 validation |
 | Run the member harness vs the live stack | `scripts/test-harness.ps1` — `-TestTarget <name>` for one target |
+| Check the **real Excel client** end to end | `scripts/test-excel-compat.ps1` — MSOLAP preflight, an eMondrian control, then a real MDX query through `/xmla`. Needs Excel + a registered MSOLAP + a GUI session, so it is deliberately *not* in `verify.ps1`. `-NoUi` skips the Excel UI drive |
 | Start just the Vite dev server | `crates/rolap-desktop/scripts/start-vite.ps1` |
 | Build + launch just the desktop client | `crates/rolap-desktop/scripts/run-desktop.ps1` (`-SkipBuild` to reuse the binary) |
 | Build everything | `cargo build` |

@@ -28,6 +28,13 @@
   coordinate-clicking to arrive at that answer. Running the control first turns
   an ambiguous failure into a one-line diagnosis.
 
+  Every user runs a different Excel and a different Office payload, so this
+  script deliberately avoids pinning any of them. It resolves the provider DLL
+  through the registry rather than hardcoding an `AS OLEDB\<nnn>` path, connects
+  via the unversioned `Provider=MSOLAP` ProgID, and prints the Office and MSOLAP
+  versions it actually exercised. Read those versions alongside the result: a
+  pass here is evidence for that combination, not for Excel in general.
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts/test-excel-compat.ps1
 
@@ -97,20 +104,57 @@ function Test-MsolapProvider {
     Write-Step 'Checking that the MSOLAP provider is registered'
 
     $clsid = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\MSOLAP\CLSID' -ErrorAction SilentlyContinue).'(default)'
+
+    # Discover the DLL rather than hardcoding a path. The `AS OLEDB\<nnn>`
+    # subfolder number tracks the provider version (140 here = SQL Server
+    # 2012-era MSOLAP 8), so a hardcoded 140 breaks on any machine whose
+    # Office shipped a different one - and every user's Excel differs.
+    # Resolving through the registry stays correct as the folder moves, and
+    # the glob is only the fallback for a broken/missing CLSID.
+    $inproc = if ($clsid) {
+        (Get-ItemProperty -LiteralPath "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
+    }
+
+    $dllPath = if ($inproc -and (Test-Path -LiteralPath $inproc)) {
+        $inproc
+    }
+    else {
+        Get-ChildItem -Path @(
+            'C:\Program Files\Microsoft Office\root\vfs'
+            'C:\Program Files (x86)\Microsoft Office\root\vfs'
+            'C:\Program Files\Microsoft Analysis Services'
+            'C:\Program Files (x86)\Microsoft Analysis Services'
+        ) -Recurse -Filter 'msolap.dll' -ErrorAction SilentlyContinue |
+            Sort-Object FullName |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+
+    # Report what we are actually testing against. A compatibility result is
+    # only meaningful alongside the versions that produced it, so this is
+    # printed unconditionally rather than only on failure.
+    $excelVersion = if ($dllPath) {
+        (Get-Item -LiteralPath $dllPath).VersionInfo.ProductVersion
+    }
+    else { $null }
+
+    $office = (Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction SilentlyContinue)
+    if ($office.VersionToReport) { Write-Host "    Office  $($office.VersionToReport) [$($office.ProductReleaseIds) $($office.Platform)]" }
+    if ($excelVersion) { Write-Host "    MSOLAP $excelVersion" }
+    if ($dllPath) { Write-Host "    DLL    $dllPath" }
+
     if (-not $clsid) {
-        throw @'
+        $suggestion = if ($dllPath) { "`n  regsvr32 `"$dllPath`"" } else { '' }
+        throw @"
 The MSOLAP OLE DB provider is not registered on this machine, so Excel cannot
 connect to any XMLA server - including rolap-server.
 
   reg query "HKCR\MSOLAP\CLSID"    <- prints nothing today
 
-Register the DLL that Office already shipped (run elevated):
+Register the DLL that Office already shipped (run elevated):$suggestion
 
-  regsvr32 "C:\Program Files\Microsoft Office\root\vfs\ProgramFilesX64\Microsoft Analysis Services\AS OLEDB\140\msolap.dll"
-
-If that path does not exist, add the Analysis Services client to the Office
+If no DLL was found at all, add the Analysis Services client to the Office
 install instead. See README.md "MSOLAP provider requirement".
-'@
+"@
     }
     Write-Pass "MSOLAP registered as $clsid"
 }
@@ -131,6 +175,11 @@ function Invoke-MsolapQuery {
     )
 
     $parts = [System.Collections.Generic.List[string]]::new()
+    # Plain `MSOLAP`, never `MSOLAP.8` / `MSOLAP.1`. The version-suffixed names
+    # map to specific provider generations and are absent on installs that only
+    # registered the current one, so pinning one here would break every user's
+    # Excel whose provider generation differs. The unversioned ProgID is the
+    # documented "whatever is installed" entry point.
     $parts.Add("Provider=MSOLAP")
     $parts.Add("Data Source=$DataSource")
     if ($Catalog) { $parts.Add("Catalog=$Catalog") }
@@ -175,9 +224,13 @@ function Test-MsolapControl {
 $($_.Exception.Message)
 
 MSOLAP fails against eMondrian too, so this is a broken provider on this
-machine, not a rolap-server defect - nothing reached the network at all. See
-README.md "MSOLAP provider requirement". Re-run with -NoUi after repairing the
-provider to confirm the repair before investigating the server.
+machine, not a rolap-server defect - nothing reached the network at all.
+
+This is a per-machine condition, not a project-wide one: the Office and MSOLAP
+versions printed above are whatever this machine happens to have, and a failure
+here says nothing about whether other users' Excel versions are compatible.
+Repair this machine's provider (README.md "MSOLAP provider requirement"),
+then re-run with -NoUi to confirm the repair before investigating the server.
 "@
     }
 }

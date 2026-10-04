@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
-import { installTauriMock, watchForErrors, SCHEMA_FILE } from './fixtures/tauri-mock'
+import { watchForErrors } from './fixtures/tauri-mock'
+import { assertJourneyInvariants, openPage, startJourney } from './harness/journey'
 
 /**
  * One test per bug the centralized log actually caught. Each of these was
@@ -9,7 +10,7 @@ import { installTauriMock, watchForErrors, SCHEMA_FILE } from './fixtures/tauri-
  */
 
 test.beforeEach(async ({ page }) => {
-  await installTauriMock(page)
+  await startJourney(page)
 })
 
 // The router is hash-based (links are "#/xmla"), so paths must be given as
@@ -18,7 +19,7 @@ test.beforeEach(async ({ page }) => {
 test('XMLA page renders its schema picker and does not wedge the scheduler', async ({ page }) => {
   const problems = watchForErrors(page)
 
-  await page.goto('/#/xmla')
+  await openPage(page, '/#/xmla')
 
   // The bug: components/ui/select.vue nested reka-ui's SelectTrigger inside
   // itself and called an undefined `h`, so the render threw, the vdom was left
@@ -39,12 +40,13 @@ test('XMLA page renders its schema picker and does not wedge the scheduler', asy
   await expect(page.getByRole('option', { name: 'sales_cube.yaml' })).toBeVisible()
 
   expect(problems, `console/page errors:\n${problems.join('\n')}`).toEqual([])
+  await assertJourneyInvariants(page)
 })
 
 test('Settings page renders server details without reading absent fields', async ({ page }) => {
   const problems = watchForErrors(page)
 
-  await page.goto('/#/settings')
+  await openPage(page, '/#/settings')
 
   // The bug: get_server_settings returned only { url }, the page assigned
   // `databases.value = res.databases` (undefined), and the template's
@@ -59,6 +61,7 @@ test('Settings page renders server details without reading absent fields', async
   await expect(page.locator('main').getByText('0.1.0')).toBeVisible()
 
   expect(problems, `console/page errors:\n${problems.join('\n')}`).toEqual([])
+  await assertJourneyInvariants(page)
 })
 
 test('Schema page preloads the current schema instead of opening empty', async ({ page }) => {
@@ -91,12 +94,13 @@ test('Schema page preloads the current schema instead of opening empty', async (
   await expect(page.getByRole('button', { name: 'sales_cube.yaml', exact: true })).toBeVisible()
 
   expect(problems, `console/page errors:\n${problems.join('\n')}`).toEqual([])
+  await assertJourneyInvariants(page)
 })
 
 test('bug icon opens the error log and paging/counts survive the wire format', async ({ page }) => {
   const problems = watchForErrors(page)
 
-  await page.goto('/#/logs')
+  await openPage(page, '/#/logs')
 
   // The header bug icon carries an error-count badge.
   await expect(page.getByRole('button', { name: 'Open logs' })).toBeVisible()
@@ -124,4 +128,5 @@ test('bug icon opens the error log and paging/counts survive the wire format', a
   await expect(page.getByText('Project folder:')).toBeVisible()
 
   expect(problems, `console/page errors:\n${problems.join('\n')}`).toEqual([])
+  await assertJourneyInvariants(page)
 })

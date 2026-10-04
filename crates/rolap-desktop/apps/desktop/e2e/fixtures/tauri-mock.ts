@@ -81,9 +81,10 @@ export const RESPONSES: Record<string, unknown> = {
   // can leak into the DOM through a response.
   set_server_settings: { success: true },
 
-  // Per-connection liveness probe. Reached through the Tauri shell so it
-  // cannot be intercepted by the host proxy, and logged on failure.
-  probe_connection: { ok: true },
+  // Per-database liveness probe. It is addressed by configured database name, so
+  // the production command can look the stored credential up in the shell instead
+  // of receiving it from the WebView.
+  probe_database: { ok: true },
 
   // --- schema ---------------------------------------------------------------
   list_schema_files: {
@@ -317,72 +318,11 @@ export const RESPONSES: Record<string, unknown> = {
   log_frontend_event: null,
 }
 
-/** Commands that succeed without a meaningful fixture payload. */
-const NULL_COMMANDS = ['load_config', 'set_server_settings', 'save_config']
-
-export async function installTauriMock(page: Page) {
-  await page.addInitScript(
-    ({ responses, passthrough }: { responses: Record<string, unknown>; passthrough: string[] }) => {
-      const ignore = new Set(passthrough)
-      const w = window as unknown as {
-        __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: unknown) => Promise<unknown> }
-        __MOCKED_CMDS__?: string[]
-      }
-      w.__MOCKED_CMDS__ = []
-      w.__TAURI_INTERNALS__ = {
-        async invoke(cmd: string) {
-          w.__MOCKED_CMDS__!.push(cmd)
-          if (ignore.has(cmd)) return null
-          if (!(cmd in responses)) {
-            // Mirror the real shell: an unknown command rejects, so a missing
-            // fixture surfaces as a test failure rather than an empty screen.
-            throw new Error(`unmocked Tauri command: ${cmd}`)
-          }
-          return responses[cmd]
-        },
-      }
-    },
-    { responses: RESPONSES, passthrough: NULL_COMMANDS },
-  )
-}
-
-/** Commands the page actually invoked, in order, for assertions and debugging. */
-export function mockedCommands(page: Page) {
-  return page.evaluate(
-    () => (window as unknown as { __MOCKED_CMDS__: string[] }).__MOCKED_CMDS__ ?? [],
-  )
-}
-
 /**
- * Make one command reject, mirroring how Tauri surfaces a command failure.
- *
- * `execute_mdx` is the case that matters: the Query page catches the rejection
- * and renders it, so nothing reaches the global handlers and no pageerror fires.
- * That is precisely why a failing query left no trace in the log and the page
- * could wedge with nothing to read - so the test has to drive the failure
- * explicitly instead of relying on an uncaught error.
+ * The IPC bridge lives exclusively in `../harness/ipc.ts`. An older bridge used
+ * to live here too, and implementing database behavior in the wrong copy is how
+ * its fixtures drifted. Keep fixture data here; keep bridge behavior there.
  */
-export async function installFailingCommand(page: Page, cmd: string, message: string) {
-  await page.addInitScript(
-    ({ cmd: name, msg }: { cmd: string; msg: string }) => {
-      const w = window as unknown as {
-        __TAURI_INTERNALS__?: { invoke: (c: string, a?: unknown) => Promise<unknown> }
-        __FAILING__?: Record<string, string>
-      }
-      w.__FAILING__ = { ...(w.__FAILING__ ?? {}), [name]: msg }
-      const inner = w.__TAURI_INTERNALS__?.invoke
-      if (!inner) return
-      w.__TAURI_INTERNALS__ = {
-        invoke: async (c: string, a?: unknown) => {
-          const failure = w.__FAILING__?.[c]
-          if (failure) throw new Error(failure)
-          return inner(c, a)
-        },
-      }
-    },
-    { cmd, msg: message },
-  )
-}
 
 /**
  * Wait until Monaco is genuinely interactive, then prove the page still answers.

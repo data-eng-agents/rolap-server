@@ -32,3 +32,8 @@ crates/rolap-desktop/apps/desktop/.playwright/
 # Local history only; the semantic model in schemas/ is the source of truth
 # and IS tracked. Keeps identical .bak copies of tracked files out of git.
 /archive/
+
+# --- local runtime databases ---
+# The embedded control-plane/query-log database is created at runtime and must
+# not be versioned. Keep the working files on disk; only stop tracking them.
+/rolap.db*

@@ -37,10 +37,10 @@ Each journey below is marked with its state:
 | 8 | Be told what is missing instead of saving a half-built connection | ✅ J5.2 |
 | 9 | Probe a connection and get a trustworthy reachable/unreachable verdict | ✅ J5.4 |
 | 10 | See a failed probe explained **and logged**, with no password in either | ✅ J5.5 |
-| 11 | **Edit** an existing connection and have it persist | ❌ untested |
-| 12 | Switch which connection is active, from the page **and** from the header dropdown | ⚠️ J5.3 covers the page only |
-| 13 | Delete a connection, with a confirmation | ⚠️ no confirm dialog exists — deletion is immediate |
-| 14 | Manage the databases in `OlapAssist.yaml` (add / remove / set active) | ❌ **no UI** — `add_database`, `remove_database`, `set_active_database`, `list_schemas` have zero callers |
+| 11 | **Edit** an existing connection and have it persist | ✅ J13.5 |
+| 12 | Switch which connection is active, from the page **and** from the header dropdown | ⚠️ J5.3 and J13.6 cover the page path; header-dropdown switching still needs its own journey |
+| 13 | Delete a connection, with a confirmation | ✅ J5.3 and J13.8 |
+| 14 | Manage the databases in `OlapAssist.yaml` (add / remove / set active) | ✅ J13; server-loaded schemas are shown by `SchemaPanel.vue` |
 | 15 | Never have a credential leak into the UI, the log, or a copied connection string | ✅ J5.1, J5.5, `assertNoSecretLeaked` |
 
 ## 3. Schema authoring — the core CDE job
@@ -236,7 +236,7 @@ is the only way to ask "does the real backend serve this page".
 | **The dashboard said Offline against a running server.** | `OlapAssist.yaml` had no `credentials` block, so every `/server/info` call 401'd. The log said `control plane rejected the credentials (invalid or missing credentials)`; curl showed 401 without credentials and 200 with them. There was also **no UI to set them** — only hand-editing the YAML. Fixed: `set_server_credentials` on the config, credentials added to `set_server_settings`, and fields on the Settings page (J9). |
 | **The Monaco `ref(editor)` fix holds in a real WebView.** | Clicking Ex2 created a 6th query tab with the renderer staying responsive — the exact path that used to kill it. Confirmed in Edge WebView2, not just Chrome. |
 | **A shipped example runs end-to-end.** | Ex2 returned 10 real rows from live ClickHouse in 530 ms, wrote a history entry, flipped the tab dot to green and updated the breadcrumb to `… > 10 rows`. |
-| **MDX no longer executes without credentials (B11 closed).** | This used to return 200 unauthenticated while `/server/info` returned 401. It is now 401 with a `Basic realm="rolap"` challenge, 503 when the server has no credentials configured, and 200 only for correct credentials. `/healthz` stays open so Compose and uptime probes keep working. Excel and Power BI were never broken by this: both offer username and password. |
+| **MDX no longer executes without credentials (B11 closed).** | This used to return 200 unauthenticated while `/server/info` returned 401. It is now 401 with a `Basic realm="rolap"` challenge, 503 when the server has no credentials configured, and 200 only for correct credentials. `/healthz` stays open so Compose and uptime probes keep working. The gate is compatible in principle with clients that support Basic authentication; neither Excel nor Power BI has yet completed a live-client validation pass. |
 | **The window is called "ROLAP Manager"; everything else says OlapAssist.** | `productName`/`title` in `tauri.conf.json` versus the UI and `OlapAssist.yaml`. Confusing when you are looking for the app among six windows. |
 | **Breadcrumbs and the schema picker work in the real app.** | Schema Studio shows `Schema Studio > 📄 sales_cube.yaml ⌄` as a dropdown listing registered schemas; Query Console shows `Query Console > <tab> > <state>`. |
 | **A debug build needs Vite running.** | Without `scripts/start-vite.ps1` the window shows *Network error — Web content*, because a debug binary loads `devUrl` (1420) rather than `frontendDist`. Easy to misread as a broken build. |
@@ -262,19 +262,19 @@ window was the only thing that could catch it.
 ## Bugs the audit surfaced
 
 These came out of reading the pages against the commands they call. Each is a
-real defect, not a missing test. **Seven of the nine are now fixed**; the status
+real defect, not a missing test. **All nine are now fixed**; the status
 column says how, and J12 in `e2e/journeys/audit-fixes.spec.ts` pins each one so
 it cannot come back.
 
 | # | Defect | Status |
 |---|---|---|
 | 1 | Connections page subtitle hardcoded to "No connections configured." above a populated list, on every render | ✅ fixed — reports the count and the active connection |
-| 2 | Two models of one `localStorage` array: the store seeded two demo connections while the page read the key directly and showed none, so the sidebar named an active connection the page said did not exist | ✅ fixed — the store owns the list, including `user`/`password`/`schema_file`, which the store's type had been missing |
+| 2 | Two models of one connection list: the UI kept one copy while `OlapAssist.yaml` kept another | ✅ fixed — the YAML is the single source of truth, and stored passwords stay in the shell |
 | 3 | Settings' "Saved queries" read `olapassist_query_history`, a key nothing writes; the Query console uses `olapassist_query_workspace`. The count was permanently 0 and "Clear History" cleared nothing | ✅ fixed — reads the store, and reports how much it removed |
 | 4 | The Discover panel's restriction and property controls were inert: the command took only `request_type` and the envelope hardcoded `<RestrictionList/>` and a `Catalog` the server never needed | ✅ fixed — `discover_envelope_with` carries both, XML-escaped, dropping half-filled rows the server would reject |
 | 5 | Dialogs had no accessible name: `dialog.vue` took its title from a `title` **slot**, but three callers passed a `title` **prop**, which fell through to `DialogRoot` and rendered nothing | ✅ fixed — `title` is now the slot's default, so both spellings work |
-| 6 | The sidebar probed `http://{host}:8123/` with raw `fetch` from the WebView | ✅ fixed — a `probe_connection` Tauri command |
-| 7 | Four commands and three components unreachable | ⏳ open |
+| 6 | The sidebar probed `http://{host}:8123/` with raw `fetch` from the WebView | ✅ fixed — the shell-backed `probe_database` command |
+| 7 | Four commands and three components unreachable | ✅ fixed — database commands are YAML-backed, `list_schemas` is mounted, and superseded orphans were deleted |
 | 8 | No 404 route: an unknown hash rendered the shell around an empty `RouterView` | ✅ fixed — catch-all route with a page that echoes the attempted path |
 | 9 | Deleting a connection had no confirmation, unlike every other destructive action | ✅ fixed — confirms, and says the stored password goes with it |
 
@@ -286,11 +286,12 @@ credentials, so it failed against any secured server, and it never reached the
 log. The Connections page had the mirror-image problem: its "Test" called
 `xmla_discover`, which reports whether the *server* is reachable and ignores the
 row entirely, so pressing Test on a broken connection said "Server reachable".
-Both now go through the same per-connection `probe_connection` command.
+Both now go through the shell-backed `probe_database` command, which looks up the
+named YAML entry instead of receiving credentials from the WebView.
 
-### Still open
+### Completed recently
 
-- **#7, the unreachable surface - closed, and the finding was described wrongly.**
+- **#7, the unreachable surface** — see the closure note below.
   The four commands were never uncalled: each had exactly one caller, inside a
   component nothing imported. And the dashboard is `pages/Index.vue`, not
   `Dashboard.vue`.

@@ -1,9 +1,11 @@
-# Smoke-checks the rolap-server control plane's authentication and L4 validation.
+# Smoke-checks authentication for rolap-server's control plane and XMLA data plane,
+# plus L4 validation.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/test-control-plane.ps1
 #
 # Assumes rolap-server is already running (scripts/rolap-start.ps1 starts it).
-# Verifies the three auth outcomes the spec promises, plus one real L4 validation
+# Verifies the three auth outcomes the spec promises, checks that anonymous XMLA
+# traffic is rejected by the same gate, and performs one real L4 validation
 # against the live ClickHouse.
 #
 # Note on the JSON body: it is written to a file and passed with --data-binary
@@ -48,13 +50,8 @@ Check 'wrong password is rejected' 401 (Http @('-u', "$Username`:wrong") "$BaseU
 Check 'correct credentials are accepted' 200 (Http @('-u', "$Username`:$Password") "$BaseUrl/server/info")
 
 Write-Host ''
-Write-Host '=== xmla stays unauthenticated (tracked separately) ==='
-$xmla = Http @() "$BaseUrl/xmla"
-if ($xmla -ne 404 -and $xmla -ne 405) {
-    Write-Host "  info  /xmla answered $xmla - reachable without credentials, as documented" -ForegroundColor Yellow
-} else {
-    Write-Host "  info  /xmla -> $xmla"
-}
+Write-Host '=== xmla uses the same authentication gate ==='
+Check 'anonymous xmla request is rejected' 401 (Http @() "$BaseUrl/xmla")
 
 Write-Host ''
 Write-Host "=== L4 validation of $SchemaPath against live ClickHouse ==="

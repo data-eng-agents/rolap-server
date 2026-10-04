@@ -71,9 +71,9 @@ Mounted on the existing axum listener, merged with `rolap_xmla::routes::router`.
 | `GET /schema/list` | Basic | — | `{ schemas: [{ path, cubes: [String], cube_count }] }` |
 | `GET /server/info` | Basic | — | `{ version, backend, uptime }` |
 
-The `list` and `info` shapes are **wire-compatible with what the frontend already
-parses** (`SchemaPanel.vue` reads `{schemas: []}`; `ServerStatus.vue` reads
-`{version, backend, uptime}`), so porting them requires no frontend edit.
+The `list` and `info` shapes are the shapes consumed by the Schema Studio
+server-schema panel and the Settings server-status panel, so porting them
+requires no additional frontend shape changes.
 
 ### 3.1 Basic Auth
 

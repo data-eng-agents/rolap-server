@@ -206,8 +206,9 @@ watch([version, backend], syncBreadcrumbs)
           </div>
         </div>
         <p class="text-xs text-muted-foreground">
-          Used only for this app's calls to the server (<code>/server/info</code>,
-          <code>/schema/*</code>). A secured server returns 401 without them and this page
+          Used for this app's authenticated server calls, including XMLA
+          (<code>/xmla</code>), <code>/server/info</code>, and
+          <code>/schema/*</code>. A secured server returns 401 without them and this page
           stays Disconnected. Not the ClickHouse password.
         </p>
         <div class="flex items-center gap-2">

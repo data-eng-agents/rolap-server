@@ -1,8 +1,8 @@
-//! HTTP Basic Auth for the control plane (DESKTOP_SPEC.md §3.1).
+//! HTTP Basic Auth for the server's XMLA and control planes (DESKTOP_SPEC.md §3.1).
 //!
-//! The control plane can reload the loaded schema, so it must never be
+//! Both the XMLA data plane and the schema control plane must never be
 //! accidentally open. Credentials come from `ROLAP_USERNAME` /
-//! `ROLAP_PASSWORD`; when they are absent the control plane **fails closed**
+//! `ROLAP_PASSWORD`; when they are absent both planes **fail closed**
 //! with 503 rather than serving unauthenticated.
 
 use axum::body::Body;

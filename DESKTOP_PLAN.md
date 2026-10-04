@@ -106,9 +106,9 @@ The control plane is authenticated with HTTP Basic.
 - Comparison is constant-time. No `subtle` dependency is added; the comparison is
   a small audited function.
 
-`/xmla` itself stays unauthenticated for now — that is the pre-existing
-`SPEC.md §2.9` gap and gating it would break the compat harness and the Excel
-workbook. It is tracked as its own item, not folded in silently.
+`/xmla` uses the same authenticated gate as the control plane. The earlier
+unauthenticated-data-plane gap was backlog B11; see ADR-0012 for the reversal
+and its compatibility consequences.
 
 ### 3.4 Critical path: the model behind a lock
 

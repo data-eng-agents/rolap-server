@@ -1,6 +1,6 @@
 # ADR-0011: Schema control plane over authenticated HTTP
 
-**Status:** Accepted
+**Status:** Accepted, except the unauthenticated-`/xmla` consequence superseded by ADR-0012
 **Date:** 2026-10-01
 **Relates to:** ADR-0006 (Tauri desktop app), ADR-0007 (desktop queries over public XMLA)
 
@@ -68,13 +68,15 @@ Two supporting decisions:
   gap. Gating it now would break the compatibility harness and the Excel
   workbook, which send no credentials. It is tracked as backlog item B11 in
   `DESKTOP_PLAN.md`, not folded in silently.
+  *(Superseded by ADR-0012: `/xmla` now uses the same authenticated gate.)*
 - **A second transport is avoided.** Implementing the ADR-0006 mgmt socket
   properly in the server would have meant a second wire protocol, a new port,
   and "server not running" handling — for endpoints that are not latency
   sensitive and are naturally HTTP-shaped.
-- **Cost: a state-mutating endpoint on the same listener as an unauthenticated
-  data plane.** Accepted for v1 given the fail-closed default and the local
-  desktop deployment model. Any non-local bind must gate this first.
+- **Cost: authentication is required on the same listener for management and
+  query traffic.** Accepted for v1 given the fail-closed default and the local
+  desktop deployment model. Any non-local bind must still ensure credentials are
+  configured first.
 - **ADR-0006's management-IPC premise is retired.** It described a socket that
   was never implemented as specified. This ADR supersedes that part of it; the
   Tauri app decision itself is unaffected.

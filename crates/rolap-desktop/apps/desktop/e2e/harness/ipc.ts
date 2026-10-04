@@ -103,6 +103,107 @@ export async function installTauriMock(
 
       const fixture: Record<string, unknown> = seed
 
+      // The database commands are answered from real state rather than a frozen
+      // fixture. The Connections page is backed by `OlapAssist.yaml`, so every
+      // create, edit, delete and activation goes to the shell and is followed by a
+      // re-read of the list; with a static answer the row you just created would
+      // never appear, and a journey could only assert that a command was *called*.
+      //
+      // These mirror the real commands' rules, so a journey exercises the same
+      // constraints the shell enforces:
+      //   - the name is the key, so a duplicate add is rejected
+      //   - a blank password on update keeps the stored one
+      //   - renaming the active entry moves `active` with it
+      //   - the last database cannot be removed, because `AssistConfig::validate`
+      //     rejects an empty list
+      const dbState: {
+        rows: Record<string, unknown>[]
+        active: string | null
+      } = {
+        rows: [],
+        active: null,
+      }
+
+      const seedFromFixture = (next: Record<string, unknown>) => {
+        const listed = next.list_databases as { databases?: Record<string, unknown>[] } | undefined
+        dbState.rows = (listed?.databases ?? []).map((d) => ({ ...d }))
+        const act = next.get_active_database as { name?: string } | undefined
+        dbState.active = act?.name ?? null
+      }
+      seedFromFixture(fixture)
+
+      function handleDatabase(
+        command: string,
+        args: Record<string, unknown>,
+      ): unknown | undefined {
+        const rows = dbState.rows
+        switch (command) {
+          case 'list_databases':
+            return { databases: rows.map((r) => ({ ...r })) }
+          case 'get_active_database': {
+            const wanted = dbState.active ?? (rows[0]?.name as string | undefined)
+            const found = rows.find((r) => r.name === wanted)
+            return found ? { ...found } : undefined
+          }
+          case 'add_database': {
+            const db = args.database as Record<string, unknown> | undefined
+            if (!db) throw new Error('add_database: missing `database`')
+            if (rows.some((r) => r.name === db.name)) {
+              throw new Error(`Database with name '${db.name}' already exists`)
+            }
+            rows.push({ ...db })
+            return { success: true }
+          }
+          case 'update_database': {
+            const db = args.database as Record<string, unknown> | undefined
+            const prev = args.previousName as string | undefined
+            const idx = rows.findIndex((r) => r.name === prev)
+            if (!db || idx === -1) throw new Error(`Database '${prev}' not found`)
+            if (db.name !== prev && rows.some((r) => r.name === db.name)) {
+              throw new Error(
+                `Cannot rename '${prev}' to '${db.name}': that name is already in use`,
+              )
+            }
+            const password = db.password ? db.password : rows[idx].password
+            rows[idx] = { ...db, password }
+            if (dbState.active === prev) dbState.active = db.name as string
+            return { success: true }
+          }
+          case 'remove_database': {
+            const name = args.name as string | undefined
+            const kept = rows.filter((r) => r.name !== name)
+            if (kept.length === rows.length) throw new Error(`Database '${name}' not found`)
+            if (kept.length === 0) {
+              throw new Error(
+                `Cannot remove '${name}': OlapAssist.yaml must keep at least one database`,
+              )
+            }
+            dbState.rows = kept
+            if (dbState.active === name) dbState.active = null
+            return { success: true }
+          }
+          case 'set_active_database': {
+            const name = args.name as string | undefined
+            if (!rows.some((r) => r.name === name)) {
+              throw new Error(`Database '${name}' not found`)
+            }
+            dbState.active = name
+            return { success: true }
+          }
+          default:
+            return undefined
+        }
+      }
+
+      const DATABASE_COMMANDS = new Set([
+        'list_databases',
+        'get_active_database',
+        'add_database',
+        'update_database',
+        'remove_database',
+        'set_active_database',
+      ])
+
       w.__TAURI_INTERNALS__ = {
         invoke: async (command: string, args: unknown = {}) => {
           const safeArgs = (args ?? {}) as Record<string, unknown>
@@ -129,6 +230,20 @@ export async function installTauriMock(
           if (isFailure) {
             ipc.calls.push({ command, args: safeArgs, outcome: 'rejected' })
             return Promise.reject(new Error((response as { __error: string }).__error))
+          }
+
+          // Answered from state, but only after the fixture check: a journey is
+          // allowed to break one of these deliberately (an unreadable
+          // OlapAssist.yaml), and that has to win.
+          if (DATABASE_COMMANDS.has(command)) {
+            try {
+              const value = handleDatabase(command, safeArgs)
+              ipc.calls.push({ command, args: safeArgs, outcome: 'resolved' })
+              return Promise.resolve(value)
+            } catch (e) {
+              ipc.calls.push({ command, args: safeArgs, outcome: 'rejected' })
+              return Promise.reject(e as Error)
+            }
           }
 
           // Mirror the real shell: an unknown command rejects, so a missing
@@ -158,6 +273,9 @@ export async function installTauriMock(
           delete fixture[key]
         })
         Object.assign(fixture, next)
+        // Re-seed the database state too, or switching fixtures mid-journey
+        // would leave rows from the previous one behind.
+        seedFromFixture(fixture)
       }
     },
     { seed: responses },

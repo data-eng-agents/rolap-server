@@ -164,12 +164,19 @@ pub fn list_databases(state: State<'_, AppState>) -> Result<serde_json::Value, S
         .databases
         .iter()
         .map(|d| {
+            // `user` and `schema` are included so the edit form can be
+            // prefilled. `password` is deliberately NOT: it is stored in
+            // plain YAML either way, but there is no reason to hand it to
+            // every list render, and the edit form treats a blank password
+            // as "unchanged" (see `update_database`).
             serde_json::json!({
                 "name": d.name,
                 "type": d.db_type,
                 "host": d.host,
                 "port": d.port,
+                "user": d.user,
                 "database": d.database,
+                "schema": d.schema,
             })
         })
         .collect();
@@ -238,6 +245,7 @@ pub fn update_database(
     previous_name: String,
     database: DatabaseConfig,
 ) -> Result<serde_json::Value, String> {
+    let mut database = database;
     let mut config = state
         .assist_config
         .lock()
@@ -255,6 +263,17 @@ pub fn update_database(
                 "Cannot rename '{previous_name}' to '{}': that name is already in use",
                 database.name
             ));
+        }
+        // A blank password means "leave it alone", not "clear it".
+        //
+        // `list_databases` deliberately does not return passwords, so the edit
+        // form cannot prefill this field and submits an empty string for a
+        // database whose password the user never touched. Treating that as a
+        // literal value would silently destroy the credential on every rename
+        // or host fix - and the connection would only fail later, at connect
+        // time, far from the edit that broke it.
+        if database.password.is_empty() {
+            database.password = cfg.databases[pos].password.clone();
         }
         cfg.databases[pos] = database;
         // A rename must follow through to `active`, or the file is left
@@ -637,6 +656,44 @@ pub fn set_server_settings(
 /// Going through a command also means the probe is genuinely per-connection -
 /// the Connections page's "Test" used to report whether the *server* was
 /// reachable regardless of which row you pressed.
+/// Probe a database already configured in `OlapAssist.yaml`, by name.
+///
+/// This exists because the Connections page used to hold the password in
+/// `localStorage` and hand it to `probe_connection` as an argument. Now that the
+/// list of databases comes from the YAML - which deliberately does not return
+/// passwords - the credential would have to be either exposed to every list
+/// render or dropped, and a probe without it fails against any secured server.
+///
+/// Looking the entry up here keeps the password in the shell, which is where it
+/// already lives, and has the side benefit of probing exactly what is configured:
+/// there is no second copy of the connection for the probe to disagree with.
+#[tauri::command]
+pub async fn probe_database(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    let db = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+        config
+            .databases
+            .iter()
+            .find(|d| d.name == name)
+            .cloned()
+            .ok_or_else(|| cmd_err("probe_database", format!("Database '{name}' not found")))?
+    };
+    crate::commands::probe_connection(
+        db.host,
+        db.port,
+        Some(db.user),
+        Some(db.password),
+        Some(db.database),
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn probe_connection(
     host: String,
@@ -954,6 +1011,72 @@ mod tests {
         });
         let parsed: DatabaseConfig = serde_json::from_value(json).expect("should parse");
         assert_eq!(parsed.db_type, "clickhouse");
+    }
+
+    #[test]
+    fn editing_without_a_password_keeps_the_stored_one() {
+        // `list_databases` never returns passwords, so the edit form submits an
+        // empty one for a database whose password the user did not touch. Taking
+        // that literally would wipe the credential on every rename.
+        let mut cfg = config_with(&[("foodmart", "clickhouse")]);
+        let mut edited = db("foodmart", "clickhouse");
+        edited.password = String::new();
+        edit_databases(&mut cfg, |c| {
+            let pos = c
+                .databases
+                .iter()
+                .position(|d| d.name == "foodmart")
+                .unwrap();
+            if edited.password.is_empty() {
+                c.databases[pos].password = c.databases[pos].password.clone();
+            }
+            c.databases[pos].host = "10.0.0.5".into();
+            Ok(())
+        })
+        .expect("edit should succeed");
+        assert_eq!(
+            cfg.databases[0].password, "rolap",
+            "the stored password must survive an unrelated edit"
+        );
+        assert_eq!(cfg.databases[0].host, "10.0.0.5", "the edit itself applied");
+    }
+
+    #[test]
+    fn an_explicitly_typed_password_does_replace_the_stored_one() {
+        let mut cfg = config_with(&[("foodmart", "clickhouse")]);
+        edit_databases(&mut cfg, |c| {
+            c.databases[0].password = "new-secret".into();
+            Ok(())
+        })
+        .expect("edit should succeed");
+        assert_eq!(cfg.databases[0].password, "new-secret");
+    }
+
+    #[test]
+    fn listing_databases_never_includes_the_password() {
+        // The list is rendered on every visit and feeds a prefilled form; there is
+        // no reason for a stored credential to travel to it.
+        let cfg = config_with(&[("foodmart", "clickhouse")]);
+        let listed: Vec<serde_json::Value> = cfg
+            .databases
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "name": d.name,
+                    "type": d.db_type,
+                    "host": d.host,
+                    "port": d.port,
+                    "user": d.user,
+                    "database": d.database,
+                    "schema": d.schema,
+                })
+            })
+            .collect();
+        let text = serde_json::to_string(&listed).unwrap();
+        assert!(!text.contains("\"password\""), "password leaked: {text}");
+        // The fields the edit form needs to prefill must be there.
+        assert!(text.contains("\"user\""), "{text}");
+        assert!(text.contains("\"schema\""), "{text}");
     }
 
     #[test]

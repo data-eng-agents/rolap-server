@@ -34,19 +34,19 @@ const CONNECTION = {
 }
 
 /**
- * Starts from a genuinely empty connection list.
+ * Starts with no configured databases.
  *
- * The store seeds two demo connections on a first run, because the header and
- * sidebar have always shown them and the Connections page used to show none -
- * that disagreement was one of the bugs this journey helped fix. So "no
- * connections" is now a state the user has to reach by deleting them, and a test
- * that wants it has to say so.
+ * This used to poke `localStorage.setItem('olapassist_connections', '[]')`,
+ * which was only possible while the store kept a private copy of the list. The
+ * YAML is the source of truth now, so "no databases" is a backend state supplied
+ * by a fixture like any other.
+ *
+ * It is only reachable in practice by hand-editing `OlapAssist.yaml`:
+ * `remove_database` refuses to delete the last entry and `AssistConfig::validate`
+ * rejects an empty list on load. The page still has to render it.
  */
 async function startWithNoConnections(page: Page) {
-  await page.addInitScript(() => {
-    localStorage.setItem('olapassist_connections', '[]')
-  })
-  await startJourney(page)
+  await startJourney(page, 'no-databases')
   await openPage(page, '/#/connections', 'read_logs')
 }
 
@@ -78,10 +78,12 @@ async function createConnection(page: Page) {
 
 await expect(page.getByRole('heading', { name: CONNECTION.name })).toBeVisible()
 
-    // The store seeded two demo rows, so creating a third is the observable
-    // proof that the page and the store share one list - the bug was the page
-    // reading localStorage directly while the header read the store.
-    await expect(page.getByRole('button', { name: 'Delete connection' })).toHaveCount(3)
+    // The fixture ships three databases, so creating a fourth is the observable
+    // proof that the write reached the shell *and* that the list was re-read
+    // afterwards. Before the page was YAML-backed the store re-seeded two rows
+    // locally and this assertion proved nothing about the server config.
+    await expect(page.getByRole('button', { name: 'Delete connection' })).toHaveCount(4)
+    expect(await invokedCommands(page)).toContain('add_database')
 }
 
 test.describe('J5 connections and credentials', () => {
@@ -127,7 +129,7 @@ test.describe('J5 connections and credentials', () => {
     await page.getByRole('button', { name: 'Delete connection' }).last().click()
     const confirm = page.getByRole('dialog')
     await expect(confirm).toBeVisible()
-    await expect(confirm.getByText(/stored password/)).toBeVisible()
+    await expect(confirm.getByText(/stored credentials/)).toBeVisible()
 
     // Cancelling must change nothing.
     await confirm.getByRole('button', { name: 'Cancel' }).click()
@@ -149,7 +151,7 @@ test.describe('J5 connections and credentials', () => {
     await expect(page.getByText('Server reachable').first()).toBeVisible()
 
     // The page must probe live state, not render a canned verdict.
-    expect(await invokedCommands(page)).toContain('probe_connection')
+    expect(await invokedCommands(page)).toContain('probe_database')
     await assertJourneyInvariants(page)
   })
 
@@ -157,7 +159,7 @@ test.describe('J5 connections and credentials', () => {
     await startJourney(
       page,
       withFixture('populated', {
-        probe_connection: fails('127.0.0.1 did not answer: connection refused'),
+        probe_database: fails('127.0.0.1 did not answer: connection refused'),
       }),
     )
     await openPage(page, '/#/connections', 'read_logs')
@@ -171,7 +173,7 @@ test.describe('J5 connections and credentials', () => {
     await expect(page.getByText(/did not answer/).first()).toBeVisible()
 
     await assertErrorWasLogged(page, {
-      command: 'probe_connection',
+      command: 'probe_database',
       messageFragment: 'did not answer',
     })
     await assertNoSecretLeaked(page, [CONNECTION.password])

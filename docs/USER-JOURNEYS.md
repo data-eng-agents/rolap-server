@@ -290,12 +290,46 @@ Both now go through the same per-connection `probe_connection` command.
 
 ### Still open
 
-- **#7, the unreachable surface.** `list_schemas`, `add_database`,
-  `remove_database` and `set_active_database` have no caller, and
-  `ServerConfigDialog.vue`, `SchemaPanel.vue` and `ServerStatus.vue` are never
-  imported. Either wire them or delete them; shipping a full database manager that
-  no page can reach is worse than not having one, because the command handlers are
-  the part that looks finished.
+- **#7, the unreachable surface - closed, and the finding was described wrongly.**
+  The four commands were never uncalled: each had exactly one caller, inside a
+  component nothing imported. And the dashboard is `pages/Index.vue`, not
+  `Dashboard.vue`.
+
+  The real cause was a split brain rather than dead code. `Connections.vue` kept
+  the database list in `localStorage` under `olapassist_connections`, keyed by a
+  generated `id`; the server config kept its own list in `OlapAssist.yaml`, keyed by
+  `name`. Nothing synchronised them, so a database added on that page never reached
+  the server, and `Index.vue` - which reads `list_databases` /
+  `get_active_database` - could name a different active database than the badge on
+  the page. `OlapAssist.yaml` is now the single source of truth.
+
+  Consequences worth knowing:
+
+  - **No `id` any more.** `name` is the key the Rust commands address an entry by.
+    Inventing a second identity is what produced two lists in the first place.
+  - **No password in the WebView, ever.** `list_databases` returns `user` and
+    `schema` so the edit form can be prefilled, but not `password`. A new
+    `probe_database` command looks the credential up in the shell, so Test probes
+    what is actually configured and the stored secret never crosses the boundary.
+    The edit form sends a blank password, which the shell reads as "unchanged" -
+    otherwise every rename would silently wipe the credential.
+  - **`doris` is gone from the type list.** The page offered it;
+    `AssistConfig::validate` rejects it outright. It survived only because the list
+    went to `localStorage` and nothing ever checked it.
+  - `SchemaPanel.vue` is mounted on the Schema page and renders the server's loaded
+    schema. It previously rendered `{{ s }}` against an object, so it would have
+    printed `[object Object]`; being unmounted is the only reason that survived.
+  - `ServerConfigDialog.vue` and `ServerStatus.vue` are deleted. The first would
+    have been a second database manager over the same YAML; the second duplicated
+    the dashboard's server tile and never used its `connected` prop.
+  - A failed config read renders an error with a Retry, not "No connections
+    configured." - a broken `OlapAssist.yaml` used to look like a deliberate
+    configuration, inviting the user to add databases to a file that would not
+    parse.
+
+  J13 (12 tests) covers the surface, and the e2e IPC bridge now keeps the database
+  list as real state rather than a frozen fixture, so a journey can assert that an
+  edit *worked* instead of only that a command was called.
 - **#46's durable half is now closed.** `rolap-server` attaches the `TursoSink`
   to `AppState`, and every `Execute` — success or failure — lands in
   `query_log` with its `compiled_sql`. Verified end-to-end against a fresh

@@ -12,57 +12,59 @@ import { assertJourneyInvariants, openPage } from '../harness/journey'
  * most trust, because nothing looks broken.
  */
 
-async function seededConnections(page: import('@playwright/test').Page) {
-  // Two demo rows on a first run, written through to storage so the header,
-  // sidebar and page cannot disagree.
-  await page.addInitScript(() => {
-    localStorage.removeItem('olapassist_connections')
-  })
-}
+/**
+ * J12.1 used to seed `localStorage` here and assert the page and header agreed.
+ * Both halves of that are now true by construction - the page and the header read
+ * the same Pinia store, which is backed by `OlapAssist.yaml` rather than a second
+ * copy in `localStorage` - so there is nothing left to poke and nothing left to
+ * disagree about. J13 covers the YAML-backed surface itself.
+ */
 
 test.describe('J12 audit fixes', () => {
   test('J12.1 the connections page and the header show the same connections', async ({ page }) => {
-    await seededConnections(page)
     await startJourney(page)
     await openPage(page, '/#/connections', 'read_logs')
 
     // The bug: the page read localStorage directly and showed nothing, while the
-    // store seeded two rows and the header named one as active.
+    // store seeded two rows and the header named one as active. Both now come from
+    // the `list_databases` fixture via one owner.
     await expect(page.getByRole('heading', { name: 'ClickHouse Local' })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'ClickHouse Dev' })).toBeVisible()
 
-    // And the header agrees, because there is now one owner for the list.
+    // And the header agrees, because there is now one owner for the list. It names
+    // the *same* entry the page marks Active, which is read from
+    // `get_active_database` - the YAML, not a per-row flag.
     await expect(page.getByRole('button', { name: /ClickHouse Dev/ }).first()).toBeVisible()
 
     await assertJourneyInvariants(page)
   })
 
   test('J12.2 the subtitle reports the real state', async ({ page }) => {
-    await seededConnections(page)
     await startJourney(page)
     await openPage(page, '/#/connections', 'read_logs')
 
     // It used to be hardcoded to "No connections configured." above a populated
-    // list, on every render.
+    // list, on every render. The numbers come from the command, so they track the
+    // fixture: three databases, and whichever one `get_active_database` names.
     const subtitle = page.locator('h1', { hasText: 'Connections' }).locator('..')
-    await expect(subtitle).toContainText('2 configured')
-    await expect(subtitle).toContainText('ClickHouse Local active')
+    await expect(subtitle).toContainText('3 configured')
+    await expect(subtitle).toContainText('ClickHouse Dev active')
     await expect(subtitle).not.toContainText('No connections configured')
 
     await assertJourneyInvariants(page)
   })
 
-  test('J12.3 an explicitly emptied list stays empty', async ({ page }) => {
-    // The store used to treat an empty array as "no data" and re-seed, so a user
-    // who deleted every connection got the demo rows back on the next load.
-    await page.addInitScript(() => {
-      localStorage.setItem('olapassist_connections', '[]')
-    })
-    await startJourney(page)
+  test('J12.3 an unreadable config is not reported as an empty one', async ({ page }) => {
+    // The store used to treat an empty array as "no data" and re-seed, and a
+    // *failed* read rendered as "No connections configured." Either way a broken
+    // OlapAssist.yaml looked like a deliberate configuration, and the page
+    // invited the user to start adding databases to a file that would not parse.
+    await startJourney(page, 'database-list-unreadable')
     await openPage(page, '/#/connections', 'read_logs')
 
-    await expect(page.getByText('No connections configured.')).toBeVisible()
-    await expect(page.getByRole('heading', { name: 'ClickHouse Local' })).toHaveCount(0)
+    await expect(page.getByText('Could not read OlapAssist.yaml')).toBeVisible()
+    await expect(page.getByText('No connections configured.')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible()
 
     await assertJourneyInvariants(page)
   })

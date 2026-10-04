@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { Check, ChevronDown, Database, Settings2 } from '@lucide/vue'
+import { onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useConnectionsStore } from '@/stores/connections'
 import {
@@ -14,6 +15,10 @@ import {
 
 const router = useRouter()
 const connStore = useConnectionsStore()
+
+// The list comes from `OlapAssist.yaml` over an async command, so it is empty
+// until it is asked for. This picker is in the header and renders on every page.
+onMounted(() => connStore.ensureLoaded())
 
 const manage = () => {
   router.push('/connections')
@@ -39,8 +44,8 @@ const manage = () => {
         <DropdownMenuSeparator class="-mx-1 my-1 h-px bg-border" />
         <DropdownMenuItem
           v-for="conn in connStore.connections"
-          :key="conn.id"
-          @click="connStore.setActive(conn.id)"
+          :key="conn.name"
+          @click="connStore.setActive(conn.name)"
           class="relative flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none transition-colors hover:bg-accent hover:text-accent-foreground"
         >
           <span class="h-1.5 w-1.5 flex-shrink-0 rounded-full" :class="conn.active ? 'bg-green-500' : 'bg-gray-400'" />

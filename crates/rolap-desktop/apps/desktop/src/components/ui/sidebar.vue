@@ -13,30 +13,28 @@ const connectionsOpen = ref(true)
 const connStore = useConnectionsStore()
 
 const connections = computed(() => connStore.connections)
-const testingId = computed(() => connStore.testingId)
+const testingName = computed(() => connStore.testingName)
 
-const setActive = (id: string) => {
-  connStore.setActive(id)
+const setActive = (name: string) => {
+  connStore.setActive(name)
 }
 
 const testConnection = async (conn: Connection) => {
-    connStore.testingId = conn.id
+    connStore.testingName = conn.name
     try {
       // Through the shell, not `fetch()` from the WebView. The old version
       // bypassed the proxy config, hardcoded 8123 instead of using the
       // connection's own port, sent no credentials, and never reached the log.
-      await invoke('probe_connection', {
-        host: conn.host,
-        port: conn.port,
-        user: conn.user,
-        password: conn.password,
-        database: conn.database,
-      })
+      //
+      // By name, not by argument: the shell looks the entry up in
+      // OlapAssist.yaml, so the stored password stays in Rust and the probe
+      // cannot drift from what is actually configured.
+      await invoke('probe_database', { name: conn.name })
       toast.success('Connection OK', { description: conn.name })
     } catch (err: any) {
       toast.error('Connection failed', { description: String(err?.message ?? err) })
     } finally {
-      connStore.testingId = null
+      connStore.testingName = null
     }
   }
 
@@ -122,9 +120,9 @@ const isActive = (path: string) => route.path.startsWith(path) && path !== '/'
               </div>
             </div>
 
-            <div v-for="conn in connections" :key="conn.id" class="group flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent">
+            <div v-for="conn in connections" :key="conn.name" class="group flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent">
                 <button
-                  @click="setActive(conn.id)"
+                  @click="setActive(conn.name)"
                   class="flex flex-1 items-center gap-2 text-left"
                 >
                   <div class="h-1.5 w-1.5 rounded-full" :class="conn.active ? 'bg-green-500' : 'bg-gray-400'" />
@@ -136,7 +134,7 @@ const isActive = (path: string) => route.path.startsWith(path) && path !== '/'
                   class="rounded p-1 opacity-0 group-hover:opacity-100 hover:bg-accent"
                   :title="'Test connection'"
                 >
-                  <RefreshCw v-if="testingId === conn.id" class="h-3 w-3 animate-spin" />
+                  <RefreshCw v-if="testingName === conn.name" class="h-3 w-3 animate-spin" />
                   <span v-else class="text-xs">T</span>
                 </button>
             </div>
@@ -145,8 +143,8 @@ const isActive = (path: string) => route.path.startsWith(path) && path !== '/'
           <div v-if="connectionsOpen && collapsed" class="mt-1 space-y-0.5">
             <button
               v-for="conn in connections"
-              :key="conn.id"
-              @click="setActive(conn.id)"
+              :key="conn.name"
+              @click="setActive(conn.name)"
               class="flex w-full items-center justify-center rounded px-2 py-1.5 transition-colors hover:bg-accent"
               :title="conn.name"
             >

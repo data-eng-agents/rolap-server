@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
-import { Plus, Trash2, Wifi, Edit, TestTube, Save } from '@lucide/vue'
+import { ref, computed, watch, onMounted } from 'vue'
+import { Plus, Trash2, Wifi, Edit, TestTube, Save, Database } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
@@ -8,44 +8,60 @@ import Label from '@/components/ui/label.vue'
 import Badge from '@/components/ui/badge.vue'
 import Dialog from '@/components/ui/dialog.vue'
 import { useToast } from '@/composables/useToast'
-import { invoke } from '@/lib/tauri'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
-import { useConnectionsStore, type Connection } from '@/stores/connections'
-import type {} from 'vue'
+import {
+  useConnectionsStore,
+  DB_TYPES,
+  type Connection,
+  type ConnectionDraft,
+} from '@/stores/connections'
 
 const connStore = useConnectionsStore()
 
 const connections = computed(() => connStore.connections)
 const dialogOpen = ref(false)
 const editing = ref<Connection | null>(null)
-const form = ref({
-  name: '',
-  type: 'clickhouse',
-  host: '127.0.0.1',
-  port: 9000,
-  user: 'rolap',
-  password: 'rolap',
-  database: 'foodmart',
-  schema_file: 'foodmart.yaml',
-})
+const saving = ref(false)
+const form = ref<ConnectionDraft>(blankDraft())
+
+function blankDraft(): ConnectionDraft {
+  return {
+    name: '',
+    type: DB_TYPES[0].value,
+    host: '127.0.0.1',
+    port: 9000,
+    user: 'rolap',
+    password: '',
+    database: 'foodmart',
+    schema_file: 'foodmart_cube.yaml',
+  }
+}
+
 const toast = useToast()
 
+onMounted(() => connStore.reload())
+
+/**
+ * Open the form for a new or existing database.
+ *
+ * The password is deliberately blank when editing. `list_databases` does not
+ * return it, and a blank password is sent as "unchanged" rather than as a value
+ * - so an edit that never touched the credential cannot destroy it.
+ */
 const openDialog = (conn?: Connection) => {
   editing.value = conn || null
-  if (conn) {
-    form.value = { ...conn }
-  } else {
-    form.value = {
-      name: '',
-      type: 'clickhouse',
-      host: '127.0.0.1',
-      port: 9000,
-      user: 'rolap',
-      password: 'rolap',
-      database: 'foodmart',
-      schema_file: 'foodmart.yaml',
-    }
-  }
+  form.value = conn
+    ? {
+        name: conn.name,
+        type: conn.type,
+        host: conn.host,
+        port: conn.port,
+        user: conn.user,
+        password: '',
+        database: conn.database,
+        schema_file: conn.schema_file,
+      }
+    : blankDraft()
   dialogOpen.value = true
 }
 
@@ -54,56 +70,70 @@ const submitForm = async () => {
     toast.error('Name, host, and database are required')
     return
   }
-  connStore.upsert({ ...form.value, id: editing.value?.id })
-  dialogOpen.value = false
-  toast.success('Saved')
+  saving.value = true
+  try {
+    await connStore.save(form.value, editing.value?.name)
+    dialogOpen.value = false
+    toast.success(editing.value ? 'Saved' : 'Added')
+  } catch (e: any) {
+    // The command rejected the edit, so nothing changed. Say why rather than
+    // closing the dialog over a config that was not applied.
+    toast.error(String(e?.message ?? e))
+  } finally {
+    saving.value = false
+  }
 }
 
 /**
  * Delete, but only after saying so.
  *
- * This removed a stored connection - including its password - immediately, with
- * no confirmation, while every other destructive action in the app asks first.
+ * This removed a configured database - including its credentials - immediately,
+ * with no confirmation, while every other destructive action in the app asks
+ * first.
  */
 const confirmDelete = ref<Connection | null>(null)
 
-const deleteConnection = () => {
+const deleteConnection = async () => {
   if (!confirmDelete.value) return
   const name = confirmDelete.value.name
-  const removed = connStore.remove(confirmDelete.value.id)
-  confirmDelete.value = null
-  toast.success(removed ? `Deleted ${name}` : 'Connection not found')
+  try {
+    await connStore.remove(name)
+    confirmDelete.value = null
+    toast.success(`Deleted ${name}`)
+  } catch (e: any) {
+    confirmDelete.value = null
+    toast.error(String(e?.message ?? e))
+  }
 }
 
-const setActive = (id: string) => {
-  connStore.setActive(id)
-  toast.success('Set as active')
+const setActive = async (name: string) => {
+  try {
+    await connStore.setActive(name)
+    toast.success('Set as active')
+  } catch (e: any) {
+    toast.error(String(e?.message ?? e))
+  }
 }
 
 /**
  * Probe the connection on the row that was pressed.
  *
  * This used to call `xmla_discover`, which reports whether the *server* is
- * reachable and ignores the row entirely — so pressing Test on a broken
- * connection said "Server reachable". It now probes that host, port and
- * credential through the shell, which is both truthful and logged.
+ * reachable and ignores the row entirely - so pressing Test on a broken
+ * connection said "Server reachable". It then went through the shell with the
+ * credentials passed in as arguments. Now the row is named and the shell looks
+ * the connection up in `OlapAssist.yaml`, so the password never reaches the
+ * WebView and the probe cannot drift from what is configured.
  */
 const testConnection = async (conn: Connection) => {
   toast.info(`Testing ${conn.name}...`)
   try {
-    await invoke('probe_connection', {
-      host: conn.host,
-      port: conn.port,
-      user: conn.user,
-      password: conn.password,
-      database: conn.database,
-    })
+    await connStore.test(conn.name)
     toast.success('Server reachable')
   } catch (e: any) {
     toast.error(String(e?.message ?? e))
   }
 }
-
 
 /**
  * `Connections > Add connection` / `Connections > Edit connection`.
@@ -150,14 +180,29 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
       </Button>
     </div>
 
-    <Card v-if="connections.length === 0">
+    <!--
+      A failed read is not an empty configuration. Without this the page rendered
+      "No connections configured." for a YAML it could not parse, which invites
+      the user to start adding databases to a file that is already broken.
+    -->
+    <Card v-if="connStore.loadError">
+      <div class="space-y-2 p-4">
+        <p class="font-medium text-destructive">Could not read OlapAssist.yaml</p>
+        <p class="text-sm text-muted-foreground">{{ connStore.loadError }}</p>
+        <Button variant="outline" size="sm" @click="connStore.reload()">
+          Retry
+        </Button>
+      </div>
+    </Card>
+
+    <Card v-else-if="connections.length === 0">
       <div class="py-12 text-center text-muted-foreground">
         No connections configured.
       </div>
     </Card>
 
     <div v-else class="space-y-4">
-      <Card v-for="conn in connections" :key="conn.id" class="flex items-center justify-between p-4">
+      <Card v-for="conn in connections" :key="conn.name" class="flex items-center justify-between p-4">
         <div class="flex items-center gap-4 flex-1 min-w-0">
           <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10">
             <Database class="h-5 w-5 text-primary" />
@@ -174,7 +219,7 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
           <Button @click="testConnection(conn)" variant="outline" size="sm" title="Test connection" aria-label="Test connection">
             <TestTube class="mr-1 h-3 w-3" /> Test
           </Button>
-          <Button @click="setActive(conn.id)" :disabled="conn.active" variant="outline" size="sm" title="Use connection" aria-label="Use connection">
+          <Button @click="setActive(conn.name)" :disabled="conn.active" variant="outline" size="sm" title="Use connection" aria-label="Use connection">
             <Wifi class="mr-1 h-3 w-3" /> Use
           </Button>
           <Button @click="openDialog(conn)" variant="ghost" size="icon" title="Edit connection" aria-label="Edit connection">
@@ -196,8 +241,9 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
         <div class="space-y-2">
           <Label for="type">Type</Label>
           <select id="type" v-model="form.type" class="input">
-            <option value="clickhouse">ClickHouse</option>
-            <option value="doris">Doris</option>
+            <option v-for="t in DB_TYPES" :key="t.value" :value="t.value">
+              {{ t.label }}
+            </option>
           </select>
         </div>
         <div class="grid grid-cols-2 gap-4">
@@ -217,7 +263,16 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
           </div>
           <div class="space-y-2">
             <Label for="password">Password</Label>
-            <Input id="password" type="password" v-model="form.password" placeholder="Password" />
+            <Input
+              id="password"
+              type="password"
+              v-model="form.password"
+              :placeholder="editing ? 'Unchanged' : 'Password'"
+              autocomplete="new-password"
+            />
+            <p v-if="editing" class="text-xs text-muted-foreground">
+              Leave blank to keep the stored password.
+            </p>
           </div>
         </div>
         <div class="space-y-2">
@@ -230,7 +285,7 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
         </div>
         <div class="flex justify-end gap-2 pt-4">
           <Button type="button" @click="dialogOpen = false" variant="outline">Cancel</Button>
-          <Button type="submit">
+          <Button type="submit" :disabled="saving">
             <Save class="mr-2 h-4 w-4" />
             Save
           </Button>
@@ -240,14 +295,14 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
 
     <!--
       Confirmation for a destructive action. Removing a connection also discards
-      its stored password, and this used to happen on the first click with no
+      its stored credentials, and this used to happen on the first click with no
       prompt at all.
     -->
     <Dialog :open="confirmDelete !== null" :title="`Delete ${confirmDelete?.name ?? 'connection'}?`">
       <div class="space-y-4 p-4">
         <p class="text-sm text-muted-foreground">
-          This removes the connection and its stored password from this machine. The server
-          itself is not changed.
+          This removes the connection and its stored credentials from
+          OlapAssist.yaml. The warehouse itself is not changed.
         </p>
         <div class="flex justify-end gap-2">
           <Button variant="outline" @click="confirmDelete = null">Cancel</Button>

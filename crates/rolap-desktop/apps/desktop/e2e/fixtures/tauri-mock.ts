@@ -270,11 +270,15 @@ export const RESPONSES: Record<string, unknown> = {
   // Shape of the `list_databases` Tauri command: { databases: [...] } with the
   // per-connection fields it projects out of OlapAssist.yaml. Three entries, so
   // a hardcoded count of 1 fails J1.1.
+  //
+  // `user` and `schema` are present because the command returns them: the edit
+  // form is prefilled from this list. `password` is deliberately absent - a
+  // fixture that grows one is asserting a shape the command cannot produce.
   list_databases: {
     databases: [
-      { name: 'ClickHouse Local', type: 'clickhouse', host: '127.0.0.1', port: 9000, database: 'default' },
-      { name: 'ClickHouse Dev', type: 'clickhouse', host: '127.0.0.1', port: 9000, database: 'foodmart' },
-      { name: 'ClickHouse Prod', type: 'clickhouse', host: 'ch.internal', port: 9000, database: 'foodmart' },
+      { name: 'ClickHouse Local', type: 'clickhouse', host: '127.0.0.1', port: 9000, user: 'rolap', database: 'default', schema: 'foodmart_cube.yaml' },
+      { name: 'ClickHouse Dev', type: 'clickhouse', host: '127.0.0.1', port: 9000, user: 'rolap', database: 'foodmart', schema: 'schemas/examples/foodmart_cube.yaml' },
+      { name: 'ClickHouse Prod', type: 'clickhouse', host: 'ch.internal', port: 9000, user: 'rolap', database: 'foodmart', schema: null },
     ],
   },
 
@@ -288,6 +292,23 @@ export const RESPONSES: Record<string, unknown> = {
     user: 'rolap',
     database: 'foodmart',
     schema: 'schemas/examples/foodmart_cube.yaml',
+  },
+
+  // Probes a configured database by name. The password stays in the shell, so
+  // this takes a name and nothing else - a fixture asserting on host/port here
+  // would be asserting a call shape the UI no longer makes.
+  probe_database: { ok: true },
+
+  // GET /schema/list: what the *server* has loaded, which is not the same as the
+  // schema files on disk. SchemaPanel renders this.
+  list_schemas: {
+    schemas: [
+      {
+        path: 'schemas/examples/foodmart_cube.yaml',
+        cubes: ['FoodMartSales'],
+        cube_count: 1,
+      },
+    ],
   },
 
   // Recorded even though no test asserts on its value: the logging wrapper

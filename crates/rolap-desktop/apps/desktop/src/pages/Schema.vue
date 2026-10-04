@@ -12,6 +12,7 @@ import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import Editor from '@/components/QueryEditor.vue'
 import SchemaPicker from '@/components/SchemaPicker.vue'
+import SchemaPanel from '@/components/SchemaPanel.vue'
 import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
@@ -316,6 +317,12 @@ onUnmounted(() => {
 
 <template>
   <div class="space-y-4">
+    <!--
+      What the running server actually loaded, next to the controls for the file on
+      disk. Editing a schema does not reload it, so without this the page can show
+      a cube the server has never heard of and you find out from a query instead.
+    -->
+    <SchemaPanel />
     <div class="flex items-center justify-between">
       <div>
         <h1 class="text-2xl font-bold tracking-tight">Schema Studio</h1>

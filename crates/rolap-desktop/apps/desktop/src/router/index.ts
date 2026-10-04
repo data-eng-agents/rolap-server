@@ -20,6 +20,15 @@ const routes = [
       { path: 'xmla', name: 'xmla', component: Xmla, meta: { title: 'xmla' } },
       { path: 'logs', name: 'logs', component: Logs, meta: { title: 'logs' } },
       { path: 'settings', name: 'settings', component: Settings, meta: { title: 'settings' } },
+      // Without this, an unknown hash renders the shell around an empty
+      // RouterView - a blank page with working navigation, which reads as a
+      // broken app rather than a wrong link.
+      {
+        path: ':pathMatch(.*)*',
+        name: 'not-found',
+        component: () => import('@/pages/NotFound.vue'),
+        meta: { title: 'not found' },
+      },
     ],
   },
 ]

@@ -9,6 +9,7 @@ import Badge from '@/components/ui/badge.vue'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import { useServerStore } from '@/stores/server'
+import { useQueryTabsStore } from '@/stores/queryTabs'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import type {} from 'vue'
 
@@ -114,17 +115,28 @@ const reloadSchema = async () => {
   }
 }
 
-const clearHistory = () => {
-  localStorage.removeItem('olapassist_query_history')
-  toast.success('History cleared')
+/**
+ * Clear the query console's history.
+ *
+ * This used to `localStorage.removeItem('olapassist_query_history')` - a key
+ * nothing in the app has ever written. The Query console persists to
+ * `olapassist_query_workspace`, so the count always read 0 and this button
+ * reported success while clearing nothing.
+ */
+const clearHistory = async () => {
+  const store = useQueryTabsStore()
+  const had = store.history.length
+  store.clearHistory()
+  queriesExecuted.value = 0
+  toast.success(had > 0 ? `Cleared ${had} history ${had === 1 ? 'entry' : 'entries'}` : 'No history to clear')
 }
 
 onMounted(() => {
   testConnection()
-  const saved = localStorage.getItem('olapassist_query_history')
-  if (saved) {
-    queriesExecuted.value = JSON.parse(saved).length
-  }
+  // Read the store's own state rather than guessing at a storage key, so the
+  // figure cannot drift from what the Query console actually holds.
+  const store = useQueryTabsStore()
+  queriesExecuted.value = store.history.length
   syncBreadcrumbs()
 })
 

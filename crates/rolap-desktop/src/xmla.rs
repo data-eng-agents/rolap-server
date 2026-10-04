@@ -163,7 +163,53 @@ pub fn execute_envelope(mdx: &str) -> String {
 }
 
 /// SOAP Discover envelope for an XMLA `RequestType`.
+/// A Discover envelope with no restrictions or properties.
+///
+/// Kept for the tests that only care about the request type; the command path
+/// uses [`discover_envelope_with`] so the panel's controls reach the wire.
+#[cfg(test)]
 pub fn discover_envelope(request_type: &str) -> String {
+    discover_envelope_with(request_type, &[], &[])
+}
+
+/// Build a Discover envelope, carrying restrictions and properties.
+///
+/// This used to hardcode an empty `<RestrictionList/>` and `<Catalog>FoodMart</Catalog>`,
+/// so the Discover panel's restriction and property controls - which the user can
+/// operate - had no effect on the request at all. The server accepts exactly one
+/// restriction name, `CUBE_NAME`, and rejects anything else with
+/// `UnsupportedRestriction`; the UI now offers only that.
+pub fn discover_envelope_with(
+    request_type: &str,
+    restrictions: &[(String, String)],
+    properties: &[(String, String)],
+) -> String {
+    let mut list = String::new();
+    for (name, value) in restrictions {
+        if name.is_empty() || value.is_empty() {
+            // An empty pair would be sent as an unnamed restriction, which the
+            // server rejects - and which the user cannot have meant.
+            continue;
+        }
+        list.push_str(&format!(
+            "<Restriction><Name>{}</Name><Value>{}</Value></Restriction>",
+            escape_xml(name),
+            escape_xml(value)
+        ));
+    }
+    let mut props = String::new();
+    for (name, value) in properties {
+        if name.is_empty() {
+            continue;
+        }
+        props.push_str(&format!("<{name}>{}</{name}>", escape_xml(value)));
+    }
+    if props.is_empty() {
+        // The server used to receive a hardcoded catalog it never needed. Keep a
+        // Catalog present only when the caller asks for one.
+        props.push_str("<Catalog>FoodMart</Catalog>");
+    }
+
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -171,17 +217,25 @@ pub fn discover_envelope(request_type: &str) -> String {
 <Discover xmlns="urn:schemas-microsoft-com:xml-analysis">
 <RequestType>{request_type}</RequestType>
 <Restrictions>
-<RestrictionList/>
+<RestrictionList>{list}</RestrictionList>
 </Restrictions>
 <Properties>
 <PropertyList>
-<Catalog>FoodMart</Catalog>
+{props}
 </PropertyList>
 </Properties>
 </Discover>
 </SOAP-ENV:Body>
 </SOAP-ENV:Envelope>"#
     )
+}
+
+/// Escape a value for inclusion in XML text.
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// POST an envelope to `{base}/xmla` with the given SOAPAction.
@@ -252,11 +306,19 @@ pub async fn execute_mdx(base: &str, mdx: &str) -> Result<QueryResultJson, Strin
 }
 
 /// Discover against the server; returns the raw SOAP response XML.
-pub async fn discover(base: &str, request_type: &str) -> Result<String, String> {
+///
+/// `restrictions` and `properties` are what the Discover panel collects; passing
+/// them is what makes those controls do anything.
+pub async fn discover(
+    base: &str,
+    request_type: &str,
+    restrictions: &[(String, String)],
+    properties: &[(String, String)],
+) -> Result<String, String> {
     // Discover carries no SQL, so the headers are discarded.
     post_soap(
         base,
-        &discover_envelope(request_type),
+        &discover_envelope_with(request_type, restrictions, properties),
         "urn:schemas-microsoft-com:xml-analysis:Discover",
     )
     .await
@@ -609,6 +671,61 @@ mod tests {
     fn discover_envelope_contains_request_type() {
         let env = discover_envelope("MDSCHEMA_CUBES");
         assert!(env.contains("<RequestType>MDSCHEMA_CUBES</RequestType>"));
+    }
+
+    #[test]
+    fn discover_envelope_carries_the_restriction_the_panel_collected() {
+        // The panel could add a restriction and the request never changed:
+        // the envelope hardcoded `<RestrictionList/>`. This is what makes
+        // CUBE_NAME - the difference between "all cubes" and one cube's measures
+        // - actually do something.
+        let env = discover_envelope_with(
+            "MDSCHEMA_MEASURES",
+            &[("CUBE_NAME".to_string(), "FoodMartSales".to_string())],
+            &[],
+        );
+        assert!(env.contains("<Name>CUBE_NAME</Name>"), "{env}");
+        assert!(env.contains("<Value>FoodMartSales</Value>"), "{env}");
+    }
+
+    #[test]
+    fn discover_envelope_drops_incomplete_restrictions() {
+        // A half-filled row would otherwise be sent as an unnamed restriction,
+        // which the server rejects with UnsupportedRestriction.
+        let env = discover_envelope_with(
+            "MDSCHEMA_CUBES",
+            &[
+                ("CUBE_NAME".to_string(), String::new()),
+                (String::new(), "Sales".to_string()),
+            ],
+            &[],
+        );
+        assert!(!env.contains("<Restriction>"), "{env}");
+    }
+
+    #[test]
+    fn discover_envelope_escapes_values() {
+        let env = discover_envelope_with(
+            "MDSCHEMA_CUBES",
+            &[("CUBE_NAME".to_string(), "A&B<C>".to_string())],
+            &[],
+        );
+        assert!(env.contains("A&amp;B&lt;C&gt;"), "{env}");
+        assert!(!env.contains("A&B<C>"), "{env}");
+    }
+
+    #[test]
+    fn discover_envelope_keeps_a_catalog_only_when_no_properties_were_asked_for() {
+        let bare = discover_envelope_with("MDSCHEMA_CUBES", &[], &[]);
+        assert!(bare.contains("<Catalog>FoodMart</Catalog>"), "{bare}");
+
+        let explicit = discover_envelope_with(
+            "MDSCHEMA_CUBES",
+            &[],
+            &[("Catalog".to_string(), "Other".to_string())],
+        );
+        assert!(explicit.contains("<Catalog>Other</Catalog>"), "{explicit}");
+        assert!(!explicit.contains("FoodMart"), "{explicit}");
     }
 
     #[test]

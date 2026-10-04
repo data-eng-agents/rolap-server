@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { Plus, Trash2, Wifi, Edit, TestTube, Save } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -10,23 +10,12 @@ import Dialog from '@/components/ui/dialog.vue'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
+import { useConnectionsStore, type Connection } from '@/stores/connections'
 import type {} from 'vue'
 
-interface Connection {
-  id: string
-  name: string
-  type: string
-  host: string
-  port: number
-  user: string
-  password: string
-  database: string
-  schema_file: string
-  active: boolean
-}
+const connStore = useConnectionsStore()
 
-const connections = ref<Connection[]>([])
-const loading = ref(false)
+const connections = computed(() => connStore.connections)
 const dialogOpen = ref(false)
 const editing = ref<Connection | null>(null)
 const form = ref({
@@ -40,24 +29,6 @@ const form = ref({
   schema_file: 'foodmart.yaml',
 })
 const toast = useToast()
-
-const fetchConnections = async () => {
-  loading.value = true
-  try {
-    const saved = localStorage.getItem('olapassist_connections')
-    if (saved) {
-      connections.value = JSON.parse(saved)
-    }
-  } catch {
-    connections.value = []
-  } finally {
-    loading.value = false
-  }
-}
-
-const saveConnections = () => {
-  localStorage.setItem('olapassist_connections', JSON.stringify(connections.value))
-}
 
 const openDialog = (conn?: Connection) => {
   editing.value = conn || null
@@ -83,52 +54,56 @@ const submitForm = async () => {
     toast.error('Name, host, and database are required')
     return
   }
-  if (editing.value) {
-    const idx = connections.value.findIndex(c => c.id === editing.value!.id)
-    if (idx >= 0) connections.value[idx] = { ...form.value, id: editing.value.id, active: editing.value.active }
-  } else {
-    connections.value.push({ ...form.value, id: crypto.randomUUID(), active: false })
-  }
-  saveConnections()
+  connStore.upsert({ ...form.value, id: editing.value?.id })
   dialogOpen.value = false
   toast.success('Saved')
 }
 
-const deleteConnection = (id: string) => {
-  connections.value = connections.value.filter(c => c.id !== id)
-  saveConnections()
-  toast.success('Deleted')
+/**
+ * Delete, but only after saying so.
+ *
+ * This removed a stored connection - including its password - immediately, with
+ * no confirmation, while every other destructive action in the app asks first.
+ */
+const confirmDelete = ref<Connection | null>(null)
+
+const deleteConnection = () => {
+  if (!confirmDelete.value) return
+  const name = confirmDelete.value.name
+  const removed = connStore.remove(confirmDelete.value.id)
+  confirmDelete.value = null
+  toast.success(removed ? `Deleted ${name}` : 'Connection not found')
 }
 
 const setActive = (id: string) => {
-  connections.value.forEach(c => { c.active = c.id === id })
-  saveConnections()
+  connStore.setActive(id)
   toast.success('Set as active')
 }
 
-// `conn` is accepted because the row button passes it, but the XMLA probe goes
-// to the configured server endpoint rather than to that row's host - so this
-// reports server reachability, not per-connection health. Named `_conn` to say
-// so at the call site; a per-connection probe needs a dedicated command.
-const testConnection = async (_conn: Connection) => {
-  toast.info('Testing server connection...')
+/**
+ * Probe the connection on the row that was pressed.
+ *
+ * This used to call `xmla_discover`, which reports whether the *server* is
+ * reachable and ignores the row entirely — so pressing Test on a broken
+ * connection said "Server reachable". It now probes that host, port and
+ * credential through the shell, which is both truthful and logged.
+ */
+const testConnection = async (conn: Connection) => {
+  toast.info(`Testing ${conn.name}...`)
   try {
-    // A reachability probe asks for the cube list. It used to ask for
-    // DISCOVER_DATASOURCES, which is a DSO enumeration request the server does
-    // not implement, so every probe - success or failure - was really testing
-    // whether Discover rejected an unknown request type.
-    await invoke('xmla_discover', {
-      requestType: 'MDSCHEMA_CUBES',
-      restrictions: {},
-      properties: {},
+    await invoke('probe_connection', {
+      host: conn.host,
+      port: conn.port,
+      user: conn.user,
+      password: conn.password,
+      database: conn.database,
     })
     toast.success('Server reachable')
-  } catch {
-    toast.error('Connection failed')
+  } catch (e: any) {
+    toast.error(String(e?.message ?? e))
   }
 }
 
-onMounted(fetchConnections)
 
 /**
  * `Connections > Add connection` / `Connections > Edit connection`.
@@ -158,7 +133,16 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
     <div class="flex items-center justify-between">
       <div>
         <h1 class="text-3xl font-bold tracking-tight">Connections</h1>
-        <p class="text-muted-foreground">No connections configured.</p>
+        <!--
+          Was hardcoded to "No connections configured." on every render, so it sat
+          above a populated list telling you nothing was configured. The count is
+          the one thing worth putting here.
+        -->
+        <p class="text-muted-foreground">
+          {{ connections.length }} configured<span v-if="connStore.activeConnection">
+            · {{ connStore.activeConnection.name }} active</span
+          >
+        </p>
       </div>
       <Button @click="openDialog()">
         <Plus class="mr-2 h-4 w-4" />
@@ -187,16 +171,16 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
           </div>
         </div>
         <div class="flex items-center gap-2 ml-4">
-          <Button @click="testConnection(conn)" :disabled="loading" variant="outline" size="sm" title="Test connection" aria-label="Test connection">
+          <Button @click="testConnection(conn)" variant="outline" size="sm" title="Test connection" aria-label="Test connection">
             <TestTube class="mr-1 h-3 w-3" /> Test
           </Button>
-          <Button @click="setActive(conn.id)" :disabled="conn.active || loading" variant="outline" size="sm" title="Use connection" aria-label="Use connection">
+          <Button @click="setActive(conn.id)" :disabled="conn.active" variant="outline" size="sm" title="Use connection" aria-label="Use connection">
             <Wifi class="mr-1 h-3 w-3" /> Use
           </Button>
           <Button @click="openDialog(conn)" variant="ghost" size="icon" title="Edit connection" aria-label="Edit connection">
             <Edit class="h-4 w-4" />
           </Button>
-          <Button @click="deleteConnection(conn.id)" variant="ghost" size="icon" class="text-destructive" title="Delete connection" aria-label="Delete connection">
+          <Button @click="confirmDelete = conn" variant="ghost" size="icon" class="text-destructive" title="Delete connection" aria-label="Delete connection">
             <Trash2 class="h-4 w-4" />
           </Button>
         </div>
@@ -246,12 +230,30 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
         </div>
         <div class="flex justify-end gap-2 pt-4">
           <Button type="button" @click="dialogOpen = false" variant="outline">Cancel</Button>
-          <Button type="submit" :disabled="loading">
+          <Button type="submit">
             <Save class="mr-2 h-4 w-4" />
             Save
           </Button>
         </div>
       </form>
+    </Dialog>
+
+    <!--
+      Confirmation for a destructive action. Removing a connection also discards
+      its stored password, and this used to happen on the first click with no
+      prompt at all.
+    -->
+    <Dialog :open="confirmDelete !== null" :title="`Delete ${confirmDelete?.name ?? 'connection'}?`">
+      <div class="space-y-4 p-4">
+        <p class="text-sm text-muted-foreground">
+          This removes the connection and its stored password from this machine. The server
+          itself is not changed.
+        </p>
+        <div class="flex justify-end gap-2">
+          <Button variant="outline" @click="confirmDelete = null">Cancel</Button>
+          <Button variant="destructive" @click="deleteConnection">Delete</Button>
+        </div>
+      </div>
     </Dialog>
   </div>
 </template>

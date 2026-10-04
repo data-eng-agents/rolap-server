@@ -3,6 +3,7 @@ import { ref, computed } from 'vue'
 import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, LayoutDashboard, Database, FileText, Terminal, Server, Settings, RefreshCw, Plus, Bug } from '@lucide/vue'
 import { useRoute } from 'vue-router'
 import { useConnectionsStore, type Connection } from '@/stores/connections'
+import { invoke } from '@/lib/tauri'
 import { toast } from 'vue-sonner'
 import SidebarFooter from '@/components/sidebar-footer.vue'
 
@@ -19,24 +20,25 @@ const setActive = (id: string) => {
 }
 
 const testConnection = async (conn: Connection) => {
-  connStore.testingId = conn.id
-  try {
-    const response = await fetch(`http://${conn.host}:8123/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
-      body: 'SELECT 1',
-    })
-    if (response.ok) {
+    connStore.testingId = conn.id
+    try {
+      // Through the shell, not `fetch()` from the WebView. The old version
+      // bypassed the proxy config, hardcoded 8123 instead of using the
+      // connection's own port, sent no credentials, and never reached the log.
+      await invoke('probe_connection', {
+        host: conn.host,
+        port: conn.port,
+        user: conn.user,
+        password: conn.password,
+        database: conn.database,
+      })
       toast.success('Connection OK', { description: conn.name })
-    } else {
-      toast.error('Connection failed', { description: await response.text() })
+    } catch (err: any) {
+      toast.error('Connection failed', { description: String(err?.message ?? err) })
+    } finally {
+      connStore.testingId = null
     }
-  } catch (err: any) {
-    toast.error('Connection failed', { description: err.message })
-  } finally {
-    connStore.testingId = null
   }
-}
 
 const refreshConnections = () => {
   connStore.reload()

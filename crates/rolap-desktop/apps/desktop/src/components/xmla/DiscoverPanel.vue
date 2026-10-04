@@ -84,7 +84,19 @@ const executeDiscover = async () => {
   loading.value = true
   result.value = ''
   try {
-    const res = await invoke<string>('xmla_discover', { requestType: selectedType.value })
+    const res = await invoke<string>('xmla_discover', {
+        requestType: selectedType.value,
+        // These were collected by the form and silently dropped: the command took
+        // only `requestType` and the envelope hardcoded an empty RestrictionList.
+        // A `CUBE_NAME` restriction is the difference between "all cubes" and the
+        // measures of one.
+        restrictions: restrictions.value
+          .filter((r) => r.key && r.value)
+          .map((r) => [r.key, r.value]),
+        properties: properties.value
+          .filter((p) => p.key)
+          .map((p) => [p.key, p.value]),
+      })
     result.value = res
     toast.success('Success')
   } catch (e: any) {

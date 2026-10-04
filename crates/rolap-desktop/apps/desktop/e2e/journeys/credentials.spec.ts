@@ -33,6 +33,23 @@ const CONNECTION = {
   schemaFile: 'foodmart.yaml',
 }
 
+/**
+ * Starts from a genuinely empty connection list.
+ *
+ * The store seeds two demo connections on a first run, because the header and
+ * sidebar have always shown them and the Connections page used to show none -
+ * that disagreement was one of the bugs this journey helped fix. So "no
+ * connections" is now a state the user has to reach by deleting them, and a test
+ * that wants it has to say so.
+ */
+async function startWithNoConnections(page: Page) {
+  await page.addInitScript(() => {
+    localStorage.setItem('olapassist_connections', '[]')
+  })
+  await startJourney(page)
+  await openPage(page, '/#/connections', 'read_logs')
+}
+
 async function openConnections(page: Page) {
   await startJourney(page)
   await openPage(page, '/#/connections', 'read_logs')
@@ -59,8 +76,12 @@ async function createConnection(page: Page) {
   await fillConnectionForm(page)
   await dialog.getByRole('button', { name: 'Save' }).click()
 
-  await expect(page.getByRole('heading', { name: CONNECTION.name })).toBeVisible()
-  await expect(page.getByText(`${CONNECTION.host}:${CONNECTION.port} / ${CONNECTION.database}`)).toBeVisible()
+await expect(page.getByRole('heading', { name: CONNECTION.name })).toBeVisible()
+
+    // The store seeded two demo rows, so creating a third is the observable
+    // proof that the page and the store share one list - the bug was the page
+    // reading localStorage directly while the header read the store.
+    await expect(page.getByRole('button', { name: 'Delete connection' })).toHaveCount(3)
 }
 
 test.describe('J5 connections and credentials', () => {
@@ -79,7 +100,7 @@ test.describe('J5 connections and credentials', () => {
   })
 
   test('J5.2 saving is blocked until the required fields are entered', async ({ page }) => {
-    await openConnections(page)
+    await startWithNoConnections(page)
     await page.getByRole('main').getByRole('button', { name: 'Add Connection' }).click()
 
     const dialog = page.getByRole('dialog')
@@ -96,24 +117,39 @@ test.describe('J5 connections and credentials', () => {
   test('J5.3 a connection can be activated and deleted', async ({ page }) => {
     await createConnection(page)
 
-    await page.getByRole('button', { name: 'Use connection' }).click()
+    await page.getByRole('button', { name: 'Use connection' }).last().click()
     await expect(page.getByText('Active').first()).toBeVisible()
     await expect(page.getByText('Set as active').first()).toBeVisible()
 
-    await page.getByRole('button', { name: 'Delete connection' }).click()
+    // Deleting asks first. It used to remove the connection - and its stored
+    // password - on the first click with no prompt, while every other destructive
+    // action in the app confirmed.
+    await page.getByRole('button', { name: 'Delete connection' }).last().click()
+    const confirm = page.getByRole('dialog')
+    await expect(confirm).toBeVisible()
+    await expect(confirm.getByText(/stored password/)).toBeVisible()
+
+    // Cancelling must change nothing.
+    await confirm.getByRole('button', { name: 'Cancel' }).click()
+    await expect(confirm).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: CONNECTION.name })).toHaveCount(1)
+
+    await page.getByRole('button', { name: 'Delete connection' }).last().click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click()
     await expect(page.getByRole('heading', { name: CONNECTION.name })).toHaveCount(0)
-    await expect(page.getByText('No connections configured.').first()).toBeVisible()
+    await expect(page.getByText('Deleted E2E ClickHouse')).toBeVisible()
+
     await assertJourneyInvariants(page)
   })
 
   test('J5.4 a working probe reports reachability', async ({ page }) => {
     await createConnection(page)
 
-    await page.getByRole('button', { name: 'Test connection' }).click()
+    await page.getByRole('button', { name: 'Test connection' }).last().click()
     await expect(page.getByText('Server reachable').first()).toBeVisible()
 
     // The page must probe live state, not render a canned verdict.
-    expect(await invokedCommands(page)).toContain('xmla_discover')
+    expect(await invokedCommands(page)).toContain('probe_connection')
     await assertJourneyInvariants(page)
   })
 
@@ -121,7 +157,7 @@ test.describe('J5 connections and credentials', () => {
     await startJourney(
       page,
       withFixture('populated', {
-        xmla_discover: fails('xmla: request to http://127.0.0.1:8081/xmla failed: connection refused'),
+        probe_connection: fails('127.0.0.1 did not answer: connection refused'),
       }),
     )
     await openPage(page, '/#/connections', 'read_logs')
@@ -129,12 +165,14 @@ test.describe('J5 connections and credentials', () => {
     await fillConnectionForm(page)
     await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click()
 
-    await page.getByRole('button', { name: 'Test connection' }).click()
-    await expect(page.getByText('Connection failed').first()).toBeVisible()
+    await page.getByRole('button', { name: 'Test connection' }).last().click()
+    // The probe's reason is surfaced rather than a generic "Connection failed", so
+    // the user learns whether it was refused, refused on auth, or slow.
+    await expect(page.getByText(/did not answer/).first()).toBeVisible()
 
     await assertErrorWasLogged(page, {
-      command: 'xmla_discover',
-      messageFragment: 'connection refused',
+      command: 'probe_connection',
+      messageFragment: 'did not answer',
     })
     await assertNoSecretLeaked(page, [CONNECTION.password])
     await assertJourneyInvariants(page)

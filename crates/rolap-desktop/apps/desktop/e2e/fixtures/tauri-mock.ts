@@ -81,6 +81,10 @@ export const RESPONSES: Record<string, unknown> = {
   // can leak into the DOM through a response.
   set_server_settings: { success: true },
 
+  // Per-connection liveness probe. Reached through the Tauri shell so it
+  // cannot be intercepted by the host proxy, and logged on failure.
+  probe_connection: { ok: true },
+
   // --- schema ---------------------------------------------------------------
   list_schema_files: {
     files: [

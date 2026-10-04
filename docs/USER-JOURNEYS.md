@@ -262,34 +262,48 @@ window was the only thing that could catch it.
 ## Bugs the audit surfaced
 
 These came out of reading the pages against the commands they call. Each is a
-real defect, not a missing test.
+real defect, not a missing test. **Seven of the nine are now fixed**; the status
+column says how, and J12 in `e2e/journeys/audit-fixes.spec.ts` pins each one so
+it cannot come back.
 
-1. **Connections page subtitle is hardcoded.** It renders "No connections
-   configured." unconditionally, above a populated list.
-2. **Two models of the same data disagree.** `stores/connections.ts` seeds two
-   demo connections when `localStorage` is empty; `Connections.vue` shows none.
-   On a fresh install the sidebar says "ClickHouse Local" is active while the
-   Connections page says nothing is configured.
-3. **Settings "Saved queries" is always 0.** It reads
-   `localStorage['olapassist_query_history']`, which nothing in the app writes —
-   the Query page writes `olapassist_query_workspace`.
-4. **The Discover restriction/property UI is dead.** The panel collects
-   restrictions and properties, but the Rust `xmla_discover` command only accepts
-   `request_type` and always sends an empty `RestrictionList` plus a hardcoded
-   `Catalog` property. The controls cannot affect the request.
-5. **Dialogs have no accessible name.** `dialog.vue` takes its title from a
-   `title` slot, but `Connections.vue` and `Query.vue` pass a `title` **prop**,
-   which lands on `DialogRoot` and is never rendered.
-6. **The sidebar's connection probe bypasses the shell.** It calls
-   `fetch('http://{host}:8123/')` straight from the WebView instead of a Tauri
-   command, so it ignores `OlapAssist.yaml` credentials and is not logged.
-7. **Four commands and three components are unreachable.** `list_schemas`,
-   `add_database`, `remove_database`, `set_active_database` have no caller;
-   `ServerConfigDialog.vue`, `SchemaPanel.vue` and `ServerStatus.vue` are never
-   imported.
-8. **No 404 route.** An unknown hash renders the shell with an empty `RouterView`.
-9. **Deleting a connection has no confirmation**, unlike other destructive
-   actions in the app.
+| # | Defect | Status |
+|---|---|---|
+| 1 | Connections page subtitle hardcoded to "No connections configured." above a populated list, on every render | ✅ fixed — reports the count and the active connection |
+| 2 | Two models of one `localStorage` array: the store seeded two demo connections while the page read the key directly and showed none, so the sidebar named an active connection the page said did not exist | ✅ fixed — the store owns the list, including `user`/`password`/`schema_file`, which the store's type had been missing |
+| 3 | Settings' "Saved queries" read `olapassist_query_history`, a key nothing writes; the Query console uses `olapassist_query_workspace`. The count was permanently 0 and "Clear History" cleared nothing | ✅ fixed — reads the store, and reports how much it removed |
+| 4 | The Discover panel's restriction and property controls were inert: the command took only `request_type` and the envelope hardcoded `<RestrictionList/>` and a `Catalog` the server never needed | ✅ fixed — `discover_envelope_with` carries both, XML-escaped, dropping half-filled rows the server would reject |
+| 5 | Dialogs had no accessible name: `dialog.vue` took its title from a `title` **slot**, but three callers passed a `title` **prop**, which fell through to `DialogRoot` and rendered nothing | ✅ fixed — `title` is now the slot's default, so both spellings work |
+| 6 | The sidebar probed `http://{host}:8123/` with raw `fetch` from the WebView | ✅ fixed — a `probe_connection` Tauri command |
+| 7 | Four commands and three components unreachable | ⏳ open |
+| 8 | No 404 route: an unknown hash rendered the shell around an empty `RouterView` | ✅ fixed — catch-all route with a page that echoes the attempted path |
+| 9 | Deleting a connection had no confirmation, unlike every other destructive action | ✅ fixed — confirms, and says the stored password goes with it |
+
+On #6, the sidebar probe was wrong in four ways at once, which is why it is worth
+spelling out: it bypassed the shell (so the host's intercepting proxy could get
+involved), it hardcoded **8123** while a connection stores its **native** port
+**9000** — probing a different port than the one configured — it sent no
+credentials, so it failed against any secured server, and it never reached the
+log. The Connections page had the mirror-image problem: its "Test" called
+`xmla_discover`, which reports whether the *server* is reachable and ignores the
+row entirely, so pressing Test on a broken connection said "Server reachable".
+Both now go through the same per-connection `probe_connection` command.
+
+### Still open
+
+- **#7, the unreachable surface.** `list_schemas`, `add_database`,
+  `remove_database` and `set_active_database` have no caller, and
+  `ServerConfigDialog.vue`, `SchemaPanel.vue` and `ServerStatus.vue` are never
+  imported. Either wire them or delete them; shipping a full database manager that
+  no page can reach is worse than not having one, because the command handlers are
+  the part that looks finished.
+- **B11, the unauthenticated data plane.** `/xmla` executes MDX with no
+  credentials while `/server/info` returns 401. `control.rs` documents this as a
+  deliberate backlog item (SPEC A2.9), so it is a decision rather than an
+  oversight — but anyone who can reach the port can run arbitrary MDX against the
+  warehouse, and that is the product's delivery mechanism for Excel and Power BI.
+- **#46's durable half.** The generated SQL now reaches the UI in a response
+  header. `rolap-server/src/main.rs` still has `let _ = query_log;`, so the
+  `query_log` table with its `compiled_sql` column is still never written.
 
 ---
 

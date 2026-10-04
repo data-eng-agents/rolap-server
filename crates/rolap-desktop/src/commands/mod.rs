@@ -560,6 +560,88 @@ pub fn set_server_settings(
     Ok(serde_json::json!({ "success": true }))
 }
 
+/// Probe one configured ClickHouse connection and report whether it answers.
+///
+/// This exists because the sidebar used to `fetch("http://{host}:8123/")`
+/// straight from the WebView. That was wrong in four ways at once: it bypassed the
+/// shell, so the host's HTTP proxy could intercept it; it hardcoded 8123 while a
+/// connection stores its **native** port (9000), so it probed a different port
+/// than the one configured; it sent no credentials, so it failed against any
+/// secured server; and it never reached the log, leaving a failure visible only as
+/// a toast.
+///
+/// Going through a command also means the probe is genuinely per-connection -
+/// the Connections page's "Test" used to report whether the *server* was
+/// reachable regardless of which row you pressed.
+#[tauri::command]
+pub async fn probe_connection(
+    host: String,
+    port: u16,
+    user: Option<String>,
+    password: Option<String>,
+    database: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("host is required".to_string());
+    }
+    // ClickHouse's HTTP interface, not the native protocol: this is a liveness
+    // check, and it must not require the arrow driver to be constructible.
+    let hp = http_port(port);
+    let url = format!("http://{host}:{hp}/?query=SELECT%201");
+    let client = reqwest::Client::builder()
+        // The host runs an intercepting proxy for some clients (AGENTS.md §0).
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| cmd_err("probe_connection", e))?;
+
+    let mut req = client.get(&url);
+    // Only authenticate when a username was given; sending Basic with an empty
+    // username is how you get a confusing 401 from a server that expects none.
+    if let Some(u) = user.as_deref().filter(|u| !u.is_empty()) {
+        let pw = password.unwrap_or_default();
+        req = req.basic_auth(u, Some(pw.as_str()));
+    }
+    if let Some(db) = database.as_deref().filter(|d| !d.is_empty()) {
+        req = req.query(&[("database", db)]);
+    }
+
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => Ok(serde_json::json!({ "ok": true })),
+        Ok(resp) => {
+            let status = resp.status();
+            let detail: String = resp.text().await.unwrap_or_default();
+            Err(cmd_err(
+                "probe_connection",
+                format!("{host} answered HTTP {status}: {}", truncate(&detail, 200)),
+            ))
+        }
+        Err(e) => Err(cmd_err(
+            "probe_connection",
+            format!("{host} did not answer: {e}"),
+        )),
+    }
+}
+
+/// ClickHouse clients store the native port; the HTTP interface is offset by one
+/// in the standard deployment (`9000` / `8123`). Anything else is probed as-is.
+fn http_port(native_port: u16) -> u16 {
+    if native_port == 9000 {
+        8123
+    } else {
+        native_port
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max).collect();
+    format!("{head}...")
+}
+
 /// Execute an MDX statement against the OlapAssistServer XMLA endpoint.
 ///
 /// Returns `{columns, rows, row_count, elapsed_ms}` for the DataGrid.
@@ -587,10 +669,17 @@ pub async fn execute_mdx(
 }
 
 /// XMLA Discover request; returns the raw SOAP response XML.
+///
+/// `restrictions` and `properties` used to be accepted by the frontend and then
+/// dropped: the command took only `request_type`, and the envelope hardcoded an
+/// empty `RestrictionList` plus a `Catalog` the server never needed. The Discover
+/// panel's restriction and property controls were therefore inert.
 #[tauri::command]
 pub async fn xmla_discover(
     state: State<'_, AppState>,
     request_type: String,
+    restrictions: Option<Vec<(String, String)>>,
+    properties: Option<Vec<(String, String)>>,
 ) -> Result<String, String> {
     let base = {
         let config = state
@@ -599,7 +688,9 @@ pub async fn xmla_discover(
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         config.server_url().to_string()
     };
-    crate::xmla::discover(&base, &request_type)
+    let restrictions = restrictions.unwrap_or_default();
+    let properties = properties.unwrap_or_default();
+    crate::xmla::discover(&base, &request_type, &restrictions, &properties)
         .await
         .map_err(|e| cmd_err("xmla_discover", e))
 }

@@ -73,6 +73,7 @@ pub fn run() {
             commands::set_server_settings,
             commands::execute_mdx,
             commands::xmla_discover,
+            commands::probe_connection,
             commands::log_frontend_event,
             commands::logs::read_logs,
             commands::logs::get_logging_settings,

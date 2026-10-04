@@ -1,6 +1,10 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
 import { expect, test, type Page } from '@playwright/test'
 
 import {
+  assertAppShell,
   assertJourneyInvariants,
   openPage,
   startJourney,
@@ -26,9 +30,14 @@ import {
  * page stops publishing, its trail goes stale rather than erroring.
  */
 
-async function openPageAt(page: Page, path: string, settle = 'read_logs') {
+async function openPageAt(
+  page: Page,
+  path: string,
+  settle = 'read_logs',
+  settleOptional = false,
+) {
   await startJourney(page)
-  await openPage(page, path, settle)
+  await openPage(page, path, settle, { settleOptional })
 }
 
 /**
@@ -46,7 +55,58 @@ async function trail(page: Page): Promise<string[]> {
   )
 }
 
+/**
+ * Every route path in `src/router/index.ts`, read from the source rather than
+ * copied into this spec.
+ *
+ * Two things this deliberately does:
+ *
+ *   - It reads *all* `path:` records in the array, not just the ones inside
+ *     `children`. Reading only `children` would silently skip a route that had
+ *     been moved out of the layout - which is precisely the bug this test
+ *     exists to catch, and it made the first version of this test pass against
+ *     a deliberately broken route table.
+ *   - It therefore does not decay when a page is added. A hard-coded list here
+ *     still passed when a page was added and nothing visited it, so the new
+ *     page could render without the shell and no test would have noticed.
+ *
+ * Read as text rather than imported because the route table imports `.vue`
+ * components and `@/` aliases, which the Playwright/Node runner cannot
+ * resolve - the same reason `vue-tsc` covers those and this does not.
+ */
+function routedPaths(): string[] {
+  const source = readFileSync(
+    fileURLToPath(new URL('../../src/router/index.ts', import.meta.url)),
+    'utf8',
+  )
+  const table = source.slice(source.indexOf('export const routes = ['))
+  const paths = [...table.matchAll(/\bpath:\s*'([^']*)'/g)].map((match) => match[1])
+  return paths.map((path) => {
+    const child = path.replace(':pathMatch(.*)*', 'no-such-page')
+    return child === '' ? '/#/' : `/#/${child.replace(/^\//, '')}`
+  })
+}
+
 test.describe('J3 navigation', () => {
+  test('J3.0 every routed page renders inside the app shell', async ({ page }) => {
+    const paths = routedPaths()
+    expect(paths.length, 'no routes were parsed from src/router/index.ts').toBeGreaterThan(5)
+
+    for (const path of paths) {
+      // The settle wait is optional here: this test judges the chrome, not the
+      // data, and a page that issues no command must still be shell-checked
+      // rather than reported as a settle timeout.
+      await openPageAt(page, path, path === '/#/' ? 'get_server_info' : undefined, true)
+
+      // The shell is the whole point of this test: a route declared as a sibling
+      // of the layout instead of a child renders with no sidebar, no header and
+      // main at full width, while logging nothing and freezing nothing.
+      await assertAppShell(page)
+    }
+
+    await assertJourneyInvariants(page)
+  })
+
   test('J3.1 every page publishes a trail that starts with the page name', async ({ page }) => {
     const cases: Array<[string, string]> = [
       ['/#/', 'Dashboard'],
@@ -64,6 +124,8 @@ test.describe('J3 navigation', () => {
       expect(crumbs.length, `${path} published no breadcrumb trail`).toBeGreaterThan(0)
       expect(crumbs[0], `${path} trail should start with "${first}"`).toContain(first)
     }
+
+    await assertJourneyInvariants(page)
   })
 
   test('J3.2 an ancestor crumb is a real link, and the last crumb is not', async ({ page }) => {

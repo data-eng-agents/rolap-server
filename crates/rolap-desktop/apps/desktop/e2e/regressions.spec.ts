@@ -51,9 +51,22 @@ test('Settings page renders server details without reading absent fields', async
   // The bug: get_server_settings returned only { url }, the page assigned
   // `databases.value = res.databases` (undefined), and the template's
   // `databases.length` threw mid-render - taking out every card around it.
-  await expect(page.getByText('Databases')).toBeVisible()
-  await expect(page.getByText('foodmart')).toBeVisible()
-  await expect(page.getByText('sales')).toBeVisible()
+  // `exact: true` is load-bearing, not decoration, and the locators are scoped
+  // to `main`. `getByText` with a bare string does a case-insensitive
+  // *substring* match, so the word "databases" anywhere in the page prose
+  // matches too - and the Excel connection panel's explanatory copy contains
+  // "...ClickHouse databases, while Excel needs this server URL."
+  //
+  // `.first()` is deliberate for the two database names: the active connection
+  // "foodmart" is rendered both as a badge in this card and as the Excel
+  // panel's active database, so an unscoped-to-one-card locator resolves to
+  // two elements. What this regression is about is that the names render at
+  // all rather than the card throwing mid-render, which `.first()` still
+  // proves.
+  const main = page.locator('main')
+  await expect(main.getByText('Databases', { exact: true })).toBeVisible()
+  await expect(main.getByText('foodmart', { exact: true }).first()).toBeVisible()
+  await expect(main.getByText('sales', { exact: true }).first()).toBeVisible()
 
   // version/backend come from get_server_info; a dead server must degrade to
   // "unknown" rather than crash the panel. Scoped to main, because the sidebar

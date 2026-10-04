@@ -25,6 +25,7 @@ Each journey below is marked with its state:
 | 1 | Land on the dashboard and see the *real* server state, database count, cube count and active connection | ✅ J1.1 |
 | 2 | See the server is **Offline** and find out why, in the log, not just a grey tile | ✅ J1.3 |
 | 3 | Navigate between all seven areas and always know where you are | ✅ J3.1 |
+| 3a | Every page keeps its sidebar, header and breadcrumb row — no page renders bare | ✅ J3.0 (`assertAppShell`, run by every journey) |
 | 4 | Jump back up the trail from a sub-view (e.g. XMLA → Cube Graph → back) | ✅ J3.2 |
 | 5 | Reach the Logs page from anywhere via the header bug icon and the badge count | ⚠️ flat spec only |
 | 6 | Reach **every** page from the Ctrl+K command palette | ❌ `/#/logs` is missing from the palette |
@@ -130,8 +131,8 @@ is not the delivery mechanism for these clients; the XMLA endpoint is.
 
 | # | Journey | State |
 |---|---|---|
-| 62 | Connect Excel to the endpoint and browse the cube tree via Discover | ⚠️ `test-workspace/` has XMLA compat goldens, but nothing asserts the **shape Excel actually consumes** |
-| 63 | Get the connection string / endpoint details to paste into Excel's Data-from-Analysis-Services wizard | ⚠️ J14 implements the Excel-only Settings panel and credential-free copies, but live Excel validation is still pending |
+| 62 | Connect Excel to the endpoint and browse the cube tree via Discover | ⚠️ authenticated `MDSCHEMA_CUBES` returns catalog `FoodMart` and cube `FoodMartSales`; the **Excel-side** connection is unverifiable on a machine whose MSOLAP provider is broken |
+| 63 | Get the connection string / endpoint details to paste into Excel's Data-from-Analysis-Services wizard | ⚠️ J14 implements the Excel-only Settings panel and credential-free copies. `scripts/test-excel-compat.ps1` drives a real MDX query through MSOLAP, but **no live Excel PivotTable has been produced on this machine** — the provider fails against eMondrian and a closed port alike (see README "MSOLAP provider requirement") |
 | 64 | Have Power BI import a model and see measures/dimensions with correct data types | ❌ **untested** |
 | 65 | Run a Power BI DAX query that is rewritten to the backend | ❌ |
 | 66 | Diagnose a Power BI/Excel failure — the client usually reports only a generic XMLA error, so the server log is the only evidence | ❌ no path from "Excel said no" to the relevant log entry |
@@ -352,9 +353,11 @@ Ordered by what blocks the most work, not by effort.
 
 1. **Schema Studio journeys (J6)** — #19–#29. This is the core job and it is the
    largest untested surface, including the click-an-error-to-jump feature.
-2. **Excel / Power BI surface (#63, #66)** — a connection-details panel and a
-   "copy connection string", without which a CDE cannot hand the endpoint to
-   anyone. Currently the app cannot even tell you its own URL in a copyable form.
+2. **Excel / Power BI surface (#66, and #63's live-client gap)** — the panel and
+   "copy connection string" now exist (J14), and
+   `scripts/test-excel-compat.ps1` runs a real MDX query through MSOLAP. What is
+   missing is a **live Excel PivotTable**: #63 is not closed until one is
+   produced, which needs a machine whose MSOLAP provider actually works.
 3. **Generated-SQL visibility (#46)** — surface the ClickHouse SQL for an MDX
    query. Without it, journeys #35–#45 are half-blind.
 4. **Fix bugs 1–9** — several are one-liners and they undermine trust in every

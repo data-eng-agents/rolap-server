@@ -8,7 +8,25 @@ import Xmla from '@/pages/Xmla.vue'
 import Logs from '@/pages/Logs.vue'
 import Settings from '@/pages/Settings.vue'
 
-const routes = [
+/**
+ * The whole route table, as a single top-level entry that *is* the layout.
+ *
+ * Every navigable path must be a child of it. A route added as a second
+ * element of this array would render with no sidebar, no header and no
+ * breadcrumb row, because `App.vue` renders whatever the matched record is and
+ * nothing else wraps it. That failure is silent: it logs no console error, it
+ * does not freeze the renderer, and no E2E spec hard-codes the new path, so
+ * nothing would fail.
+ *
+ * What keeps the shape honest is a test, not a convention:
+ * `e2e/journeys/navigation.spec.ts` (J3.0) reads every `path:` in this array -
+ * including any that has escaped `children` - visits it, and asserts the app
+ * shell rendered. A new route is therefore covered the moment it is added, and
+ * one that loses the layout fails loudly instead of quietly.
+ *
+ * Exported for that test; the app only needs the default router instance.
+ */
+export const routes = [
   {
     path: '/',
     component: DefaultLayout,

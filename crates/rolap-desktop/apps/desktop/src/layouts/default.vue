@@ -15,7 +15,17 @@ useTheme()
 </script>
 
 <template>
-  <div class="flex h-screen bg-background">
+  <!--
+    `data-testid="app-shell"` marks the three chrome regions as a unit: the
+    sidebar, the header and the breadcrumb row. It exists because the route
+    table is a hand-maintained array literal, so a route added as a *sibling*
+    of this layout instead of a child renders with no sidebar, no header and
+    main at full width - and every other invariant still passes, because a
+    successful render of the wrong tree logs nothing and never freezes.
+    Asserting the shell exists is what makes that failure loud. See
+    `assertAppShell` in e2e/harness/journey.ts.
+  -->
+  <div class="flex h-screen bg-background" data-testid="app-shell">
     <Sidebar />
     <!--
       The header and the breadcrumb row are siblings of <main>, not children of

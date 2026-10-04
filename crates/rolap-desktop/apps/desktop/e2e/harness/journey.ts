@@ -34,9 +34,14 @@ export { withFixture }
  * Routes in this app are hash-based (`/#/connections`), so callers pass the
  * full hash path.
  */
-export async function openPage(page: Page, path: string, settleCommand?: string): Promise<void> {
+export async function openPage(
+  page: Page,
+  path: string,
+  settleCommand?: string,
+  options: { settleOptional?: boolean } = {},
+): Promise<void> {
   await page.goto(path)
-  await page.waitForFunction(
+  const wait = page.waitForFunction(
     ({ command }: { command: string | null }) => {
       const ipc = (window as unknown as { __E2E_IPC__?: { calls: Array<{ command: string }> } })
         .__E2E_IPC__
@@ -47,6 +52,15 @@ export async function openPage(page: Page, path: string, settleCommand?: string)
     { command: settleCommand ?? null },
     { timeout: 15_000 },
   )
+
+  if (options.settleOptional) {
+    // Some pages legitimately issue no command, and a caller that is checking
+    // the *chrome* rather than the data does not want a settle timeout to
+    // stand in for its own assertion.
+    await wait.catch(() => undefined)
+    return
+  }
+  await wait
 }
 
 /**
@@ -57,6 +71,13 @@ export async function openPage(page: Page, path: string, settleCommand?: string)
  * invariants spec that runs last.
  */
 export async function assertJourneyInvariants(page: Page): Promise<void> {
+  // The chrome has to be on screen. This is a separate failure mode from the
+  // console-error check below: a route declared as a sibling of the layout
+  // renders cleanly, logs nothing and never freezes, so every other invariant
+  // passes while the user is left with a full-width page and no way to
+  // navigate. See `assertAppShell`.
+  await assertAppShell(page)
+
   // An unexpected console error or unhandled rejection is a defect, even when
   // the UI happened to recover from it.
   expect(await consoleErrors(page), 'unexpected console errors or unhandled rejections').toEqual([])
@@ -64,6 +85,53 @@ export async function assertJourneyInvariants(page: Page): Promise<void> {
   // A freeze looks like an idle process, not a busy one, so the only reliable
   // signal is whether the page can still run a task.
   await expectResponsive(page)
+}
+
+/**
+ * Asserts the app shell rendered: sidebar, header and breadcrumb row.
+ *
+ * The root `data-testid="app-shell"` is on the layout wrapper in
+ * `src/layouts/default.vue`. The three regions are checked individually
+ * because they are siblings in the DOM, so losing the sidebar alone - or the
+ * header alone - still leaves the wrapper element present and would pass a
+ * single wrapper check.
+ */
+export async function assertAppShell(page: Page): Promise<void> {
+  const shell = page.getByTestId('app-shell')
+  await expect(shell, 'the app shell did not render - the page has no sidebar, header or trail').toBeVisible()
+
+  // The three regions are located by CSS inside the shell, not by ARIA role,
+  // and asserted with `toBeAttached` rather than `toBeVisible`. Both choices
+  // are forced by real behaviour:
+  //
+  //   - Opening any menu or dialog (the schema picker, a delete confirmation)
+  //     sets `aria-hidden` on the rest of the document, which is correct: a
+  //     screen-reader user should not wander into the page behind an open
+  //     menu. Playwright's role selectors do not match `aria-hidden`
+  //     elements, so `getByRole('complementary')` cannot see a sidebar that is
+  //     present and on screen. A role-based assertion here would fail on
+  //     correct behaviour.
+  //   - The sidebar is collapsible and the breadcrumb row is conditional
+  //     (`Breadcrumbs.vue` renders `v-if="crumbs.length > 0"`), so neither is
+  //     reliably *visible* on every journey. What must hold on every journey
+  //     is that they are still mounted.
+  //
+  // Visibility of the whole shell is asserted separately above, because that
+  // is the part a layout-less route actually loses.
+  await expect(
+    shell.locator('aside'),
+    'the sidebar is missing from the app shell',
+  ).toBeAttached()
+
+  await expect(
+    shell.locator('header'),
+    'the header is missing from the app shell',
+  ).toBeAttached()
+
+  await expect(
+    shell.locator('[data-slot="breadcrumb"]'),
+    'the breadcrumb row is missing from the app shell',
+  ).toBeAttached()
 }
 
 async function expectResponsive(page: Page): Promise<void> {

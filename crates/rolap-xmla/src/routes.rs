@@ -281,6 +281,13 @@ async fn execute_handler(state: AppState, body: String) -> Response<Body> {
 }
 
 /// Extract `<TAG>value</TAG>` from an XML string (first occurrence).
+///
+/// A CDATA section is unwrapped, because that is what XMLA clients actually
+/// send: Excel (and the XMLA spec) wrap `<Statement>` in `<![CDATA[...]]>` so
+/// MDX can contain `<`, `>` and `&` unescaped. Returning the literal
+/// `![CDATA[` prefix made the MDX parser fail at offset 0 with a useless
+/// `found "Lt"` diagnostic instead of a real error — see
+/// `extract_tag_unwraps_cdata_statement`.
 fn extract_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -290,7 +297,26 @@ fn extract_tag(xml: &str, tag: &str) -> Option<String> {
     let gt_offset = after_open.find('>')?;
     let value_start = tag_start + open.len() + gt_offset + 1;
     let end = xml[value_start..].find(&close)? + value_start;
-    Some(xml[value_start..end].to_string())
+    let value = &xml[value_start..end];
+    Some(strip_cdata(value).to_string())
+}
+
+/// Remove one wrapping `<![CDATA[` … `]]>` pair, if present.
+///
+/// Only an *exact* wrapper is removed. If the closing `]]>` is missing the
+/// value is returned untouched — stripping the opening marker alone would
+/// silently delete real characters and turn a malformed request into a
+/// plausible-looking MDX that then fails somewhere else.
+fn strip_cdata(value: &str) -> &str {
+    const OPEN: &str = "<![CDATA[";
+    const CLOSE: &str = "]]>";
+    match value
+        .strip_prefix(OPEN)
+        .and_then(|rest| rest.strip_suffix(CLOSE))
+    {
+        Some(inner) => inner,
+        None => value,
+    }
 }
 
 /// Extract `<RestrictionList><KEY>value</KEY></RestrictionList>` pairs.
@@ -441,6 +467,78 @@ mod tests {
     fn extract_tag_finds_statement() {
         let xml = r#"<Execute><Command><Statement>SELECT 1</Statement></Command></Execute>"#;
         assert_eq!(extract_tag(xml, "Statement"), Some("SELECT 1".to_string()));
+    }
+
+    /// Excel and every other conformant XMLA client wraps the MDX in a
+    /// CDATA section, so the text between `<Statement>` and `</Statement>`
+    /// routinely *starts* with `![CDATA[`. Without unwrapping, the parser is
+    /// handed the literal `![CDATA[` prefix and reports a nonsense error
+    /// (`found "Lt"` at position 0) instead of a real MDX diagnostic.
+    /// Captured 2026-10-04 from a live `POST /xmla` shaped exactly like
+    /// Excel's, which returned `400 Failed to parse MDX: found "Lt"`.
+    ///
+    /// The MDX ends with a cube name whose own `]` sits immediately before
+    /// the `]]>` terminator, so the raw text ends in three `]`. Stripping the
+    /// last three characters must leave the cube's bracket intact — a naive
+    /// "strip up to the first `]`" reading would eat it and corrupt the MDX.
+    #[test]
+    fn extract_tag_unwraps_cdata_statement() {
+        // `[FoodMartSales]` + `]]>`
+        let xml = "<Execute><Command><Statement><![CDATA[SELECT {[Measures].[Unit Sales]} \
+                   ON COLUMNS FROM [FoodMartSales]]]></Statement></Command></Execute>";
+        assert_eq!(
+            extract_tag(xml, "Statement").as_deref(),
+            Some("SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [FoodMartSales]")
+        );
+    }
+
+    /// A CDATA section may legitimately contain `]]>`-free MDX including
+    /// `<`, `>` and `&`, which is the whole reason clients use it. The
+    /// extracted text must come back verbatim, not entity-decoded twice or
+    /// truncated at the first `>`.
+    #[test]
+    fn extract_tag_cdata_preserves_angle_brackets() {
+        let xml = "<Statement><![CDATA[WITH MEMBER [Measures].[X] AS \
+                   [Measures].[A] / NULLIF([Measures].[B], 0) SELECT 1]]></Statement>";
+        let extracted = extract_tag(xml, "Statement").expect("statement must be found");
+        assert_eq!(
+            extracted,
+            "WITH MEMBER [Measures].[X] AS [Measures].[A] / NULLIF([Measures].[B], 0) SELECT 1"
+        );
+    }
+
+    /// Plain (non-CDATA) statements must keep working unchanged - the
+    /// desktop app and the harness both send escaped text.
+    #[test]
+    fn extract_tag_plain_statement_still_works() {
+        let xml = "<Statement>SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]</Statement>";
+        assert_eq!(
+            extract_tag(xml, "Statement").as_deref(),
+            Some("SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]")
+        );
+    }
+
+    /// An empty `<Statement>` and a missing one are both handled, and neither
+    /// panics. The empty case is a real client behaviour: a query cleared in the
+    /// UI can be submitted with nothing in it, and the error should come from
+    /// the MDX parser rather than from this extraction.
+    #[test]
+    fn extract_tag_handles_empty_and_absent_statement() {
+        assert_eq!(
+            extract_tag("<Statement></Statement>", "Statement"),
+            Some(String::new())
+        );
+        assert_eq!(extract_tag("<Execute/>", "Statement"), None);
+    }
+
+    /// An *unclosed* CDATA marker is passed through untouched rather than
+    /// truncated: silently dropping the tail would replace one confusing
+    /// error with a wrong-but-plausible result.
+    #[test]
+    fn strip_cdata_leaves_unclosed_marker_alone() {
+        assert_eq!(strip_cdata("<![CDATA[SELECT 1"), "<![CDATA[SELECT 1");
+        assert_eq!(strip_cdata("plain"), "plain");
+        assert_eq!(strip_cdata("<![CDATA[]]>"), "");
     }
 
     #[test]

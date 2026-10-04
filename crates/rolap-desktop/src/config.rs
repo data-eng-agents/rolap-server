@@ -149,7 +149,12 @@ impl AssistConfig {
         }
     }
 
-    fn validate(&self) -> Result<(), String> {
+    /// Check the config is internally consistent, without writing anything.
+    ///
+    /// `pub(crate)` because `commands::edit_databases` has to reject a rejected
+    /// edit *before* saving: `save()` calls this, and a mutation that only fails
+    /// at save time has already been applied to `AppState`.
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.databases.is_empty() {
             return Err("OlapAssist.yaml must define at least one database".to_string());
         }

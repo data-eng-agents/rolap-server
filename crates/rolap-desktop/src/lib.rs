@@ -58,6 +58,7 @@ pub fn run() {
             commands::add_database,
             commands::remove_database,
             commands::set_active_database,
+            commands::update_database,
             commands::schema::list_schema_files,
             commands::schema::read_schema_file,
             commands::schema::validate_local,

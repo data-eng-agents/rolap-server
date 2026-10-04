@@ -8,7 +8,7 @@
 
 use tauri::State;
 
-use crate::config::DatabaseConfig;
+use crate::config::{AssistConfig, DatabaseConfig};
 use crate::xmla;
 use crate::AppState;
 
@@ -208,19 +208,63 @@ pub fn add_database(
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
 
-    // Check if database with same name already exists
-    if config.databases.iter().any(|d| d.name == database.name) {
-        return Err(format!(
-            "Database with name '{}' already exists",
-            database.name
-        ));
-    }
+    edit_databases(&mut config, |cfg| {
+        // A duplicate name is rejected rather than merged: the name is the key
+        // that both `active` and `remove_database` address an entry by, so two
+        // entries sharing one would make those operations ambiguous.
+        if cfg.databases.iter().any(|d| d.name == database.name) {
+            return Err(format!(
+                "Database with name '{}' already exists",
+                database.name
+            ));
+        }
+        cfg.databases.push(database);
+        Ok(())
+    })?;
 
-    // Add to config
-    config.databases.push(database.clone());
+    Ok(serde_json::json!({ "success": true }))
+}
 
-    // Save to file
-    config.save().map_err(|e| cmd_err("config.save", e))?;
+/// Update an existing database configuration in OlapAssist.yaml.
+///
+/// Separate from [`add_database`] because `add` must keep rejecting a duplicate
+/// name — silently overwriting a database because someone typed a name that
+/// already existed would destroy a working connection with no undo. An edit flow
+/// needs a way to say "replace this one", and `previous_name` is what allows
+/// the name itself to change.
+#[tauri::command]
+pub fn update_database(
+    state: State<'_, AppState>,
+    previous_name: String,
+    database: DatabaseConfig,
+) -> Result<serde_json::Value, String> {
+    let mut config = state
+        .assist_config
+        .lock()
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+
+    edit_databases(&mut config, |cfg| {
+        let Some(pos) = cfg.databases.iter().position(|d| d.name == previous_name) else {
+            return Err(format!("Database '{previous_name}' not found"));
+        };
+        // Renaming onto another entry's name would produce two databases the
+        // config can no longer distinguish, for the same reason `add` rejects
+        // duplicates.
+        if database.name != previous_name && cfg.databases.iter().any(|d| d.name == database.name) {
+            return Err(format!(
+                "Cannot rename '{previous_name}' to '{}': that name is already in use",
+                database.name
+            ));
+        }
+        cfg.databases[pos] = database;
+        // A rename must follow through to `active`, or the file is left
+        // pointing at a database that no longer exists and every later read of
+        // `active_database()` fails.
+        if cfg.active.as_deref() == Some(previous_name.as_str()) {
+            cfg.active = Some(cfg.databases[pos].name.clone());
+        }
+        Ok(())
+    })?;
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -236,21 +280,18 @@ pub fn remove_database(
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
 
-    // Find and remove the database
-    let initial_len = config.databases.len();
-    config.databases.retain(|d| d.name != name);
-
-    if config.databases.len() == initial_len {
-        return Err(format!("Database '{}' not found", name));
-    }
-
-    // If removing active database, clear active
-    if config.active.as_ref() == Some(&name) {
-        config.active = None;
-    }
-
-    // Save to file
-    config.save().map_err(|e| cmd_err("config.save", e))?;
+    edit_databases(&mut config, |cfg| {
+        let before = cfg.databases.len();
+        cfg.databases.retain(|d| d.name != name);
+        if cfg.databases.len() == before {
+            return Err(format!("Database '{name}' not found"));
+        }
+        // Removing the active database leaves `active` dangling otherwise.
+        if cfg.active.as_deref() == Some(name.as_str()) {
+            cfg.active = None;
+        }
+        Ok(())
+    })?;
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -266,19 +307,42 @@ pub fn set_active_database(
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
 
-    // Check if database exists
-    if !config.databases.iter().any(|d| d.name == name) {
-        return Err(format!("Database '{}' not found", name));
-    }
-
-    config.active = Some(name);
-
-    // Save to file
-    config.save().map_err(|e| cmd_err("config.save", e))?;
+    edit_databases(&mut config, |cfg| {
+        if !cfg.databases.iter().any(|d| d.name == name) {
+            return Err(format!("Database '{name}' not found"));
+        }
+        cfg.active = Some(name);
+        Ok(())
+    })?;
 
     Ok(serde_json::json!({ "success": true }))
 }
 
+/// Apply an edit to the database list, persisting it only if the result is valid.
+///
+/// The ordering is the entire point. `save()` validates, and validation rejects
+/// an empty database list and unknown backend types — so editing in memory and
+/// saving afterwards meant a *rejected* edit had already changed `AppState`. The
+/// user saw an error while the running server had silently adopted the change,
+/// and the next unrelated successful save wrote the rejected value to disk.
+///
+/// Here the config is snapshotted, the edit applied, the result validated, and
+/// anything that fails leaves memory and disk exactly as they were.
+fn edit_databases<F>(config: &mut AssistConfig, edit: F) -> Result<(), String>
+where
+    F: FnOnce(&mut AssistConfig) -> Result<(), String>,
+{
+    let snapshot = config.clone();
+    if let Err(e) = edit(config) {
+        *config = snapshot;
+        return Err(e);
+    }
+    if let Err(e) = config.validate() {
+        *config = snapshot;
+        return Err(e);
+    }
+    config.save().map_err(|e| cmd_err("config.save", e))
+}
 /// Re-export the local schema-file service (SCHEMA_SPEC.md §5.1).
 ///
 /// The Tauri commands themselves live in [`schema`] and are registered as
@@ -713,6 +777,7 @@ pub async fn xmla_discover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AssistConfig;
 
     fn ok_local() -> serde_json::Value {
         serde_json::json!({ "ok": true, "degraded": false, "checks": [] })
@@ -736,6 +801,159 @@ mod tests {
     }
     fn degraded_remote() -> serde_json::Value {
         serde_json::json!({ "ok": true, "degraded": true, "reason": "unknown method", "checks": [] })
+    }
+
+    fn db(name: &str, db_type: &str) -> DatabaseConfig {
+        DatabaseConfig {
+            name: name.into(),
+            db_type: db_type.into(),
+            host: "127.0.0.1".into(),
+            port: 9000,
+            user: "rolap".into(),
+            password: "rolap".into(),
+            database: "foodmart".into(),
+            schema: None,
+        }
+    }
+
+    fn config_with(entries: &[(&str, &str)]) -> AssistConfig {
+        AssistConfig {
+            server: crate::config::ServerSettings::default(),
+            project: crate::config::ProjectSettings::default(),
+            logging: crate::config::LoggingSettings::default(),
+            databases: entries.iter().map(|(n, t)| db(n, t)).collect(),
+            active: None,
+        }
+    }
+
+    #[test]
+    fn removing_the_last_database_is_refused_and_changes_nothing() {
+        // The bug this pins: `remove_database` used to mutate the config and then
+        // let `save()` reject the empty list, so it returned Err *after* the
+        // in-memory config had already lost the database. Memory and disk then
+        // disagreed, and the UI reported a failure for a change that had partly
+        // happened.
+        let mut cfg = config_with(&[("foodmart", "clickhouse")]);
+        let before = cfg.clone();
+        let err = edit_databases(&mut cfg, |c| {
+            c.databases.retain(|d| d.name != "foodmart");
+            Ok(())
+        })
+        .expect_err("emptying the database list must be refused");
+        assert!(
+            err.contains("at least one database"),
+            "the error must explain the rule, got: {err}"
+        );
+        assert_eq!(
+            cfg, before,
+            "a refused edit must leave the config untouched"
+        );
+    }
+
+    #[test]
+    fn adding_a_duplicate_name_is_refused_and_changes_nothing() {
+        let mut cfg = config_with(&[("foodmart", "clickhouse")]);
+        let before = cfg.clone();
+        let err = edit_databases(&mut cfg, |c| {
+            if c.databases.iter().any(|d| d.name == "foodmart") {
+                return Err("Database with name 'foodmart' already exists".into());
+            }
+            c.databases.push(db("foodmart", "clickhouse"));
+            Ok(())
+        })
+        .expect_err("a duplicate name must be refused");
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(cfg, before);
+        assert_eq!(cfg.databases.len(), 1, "no second entry was appended");
+    }
+
+    #[test]
+    fn an_unsupported_backend_type_is_refused_before_it_is_saved() {
+        // `Connections.vue` offered `doris`, which `validate()` rejects. Because
+        // the store wrote to localStorage it never surfaced; pointed at the YAML
+        // it would have written a config the server cannot load.
+        let mut cfg = config_with(&[("foodmart", "clickhouse")]);
+        let before = cfg.clone();
+        let err = edit_databases(&mut cfg, |c| {
+            c.databases.push(db("analytics", "doris"));
+            Ok(())
+        })
+        .expect_err("an unsupported type must be refused");
+        assert!(
+            err.contains("unsupported type") && err.contains("doris"),
+            "the error must name the offending type, got: {err}"
+        );
+        assert_eq!(cfg, before, "the unsupported entry must be rolled back");
+    }
+
+    #[test]
+    fn renaming_the_active_database_keeps_active_pointing_at_it() {
+        // Otherwise the file is left with `active: old` naming a database that no
+        // longer exists, and every later `active_database()` read fails.
+        let mut cfg = config_with(&[("foodmart", "clickhouse"), ("staging", "clickhouse")]);
+        cfg.active = Some("foodmart".into());
+        let renamed = db("prod", "clickhouse");
+        edit_databases(&mut cfg, |c| {
+            let pos = c
+                .databases
+                .iter()
+                .position(|d| d.name == "foodmart")
+                .expect("seeded");
+            c.databases[pos] = renamed;
+            if c.active.as_deref() == Some("foodmart") {
+                c.active = Some(c.databases[pos].name.clone());
+            }
+            Ok(())
+        })
+        .expect("rename should succeed");
+        assert_eq!(cfg.active.as_deref(), Some("prod"));
+        assert!(cfg.databases.iter().any(|d| d.name == "prod"));
+        assert!(!cfg.databases.iter().any(|d| d.name == "foodmart"));
+    }
+
+    #[test]
+    fn removing_the_active_database_clears_active_rather_than_dangling() {
+        let mut cfg = config_with(&[("foodmart", "clickhouse"), ("staging", "clickhouse")]);
+        cfg.active = Some("foodmart".into());
+        edit_databases(&mut cfg, |c| {
+            c.databases.retain(|d| d.name != "foodmart");
+            if c.active.as_deref() == Some("foodmart") {
+                c.active = None;
+            }
+            Ok(())
+        })
+        .expect("removing one of two should succeed");
+        assert_eq!(cfg.active, None, "no dangling name");
+        assert_eq!(cfg.databases.len(), 1);
+    }
+
+    #[test]
+    fn setting_an_unknown_database_active_is_refused() {
+        let mut cfg = config_with(&[("foodmart", "clickhouse")]);
+        let before = cfg.clone();
+        let err = edit_databases(&mut cfg, |c| {
+            if !c.databases.iter().any(|d| d.name == "nope") {
+                return Err("Database 'nope' not found".into());
+            }
+            c.active = Some("nope".into());
+            Ok(())
+        })
+        .expect_err("unknown name must be refused");
+        assert!(err.contains("not found"), "{err}");
+        assert_eq!(cfg, before);
+    }
+
+    #[test]
+    fn the_wire_field_is_type_not_db_type() {
+        // `DatabaseConfig` renames `db_type` to `type` on the wire. The frontend
+        // had a second definition using `db_type`, which would have deserialized
+        // to an empty type and then failed validation with a confusing message.
+        let json = serde_json::json!({
+            "name": "foodmart", "type": "clickhouse", "host": "h", "port": 9000,
+            "user": "u", "password": "p", "database": "foodmart", "schema": null,
+        });
+        let parsed: DatabaseConfig = serde_json::from_value(json).expect("should parse");
+        assert_eq!(parsed.db_type, "clickhouse");
     }
 
     #[test]

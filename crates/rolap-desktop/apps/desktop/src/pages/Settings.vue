@@ -6,6 +6,7 @@ import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
 import Label from '@/components/ui/label.vue'
 import Badge from '@/components/ui/badge.vue'
+import ExcelConnectionPanel from '@/components/server/ExcelConnectionPanel.vue'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import { useServerStore } from '@/stores/server'
@@ -17,6 +18,7 @@ const serverStore = useServerStore()
 const toast = useToast()
 
 const serverUrl = ref(serverStore.url)
+const savedServerUrl = ref(serverStore.url)
 /**
  * Control-plane credentials, distinct from the per-connection ClickHouse ones.
  *
@@ -31,6 +33,8 @@ const testing = ref(false)
 const dbLoading = ref(false)
 const databases = ref<string[]>([])
 const activeDb = ref('')
+const hasServerCredentials = ref(false)
+const connectionError = ref<string | null>(null)
 const queriesExecuted = ref(0)
 const version = ref('')
 const backend = ref('')
@@ -67,21 +71,34 @@ const testConnection = async () => {
       url?: string
       databases?: string[]
       active_db?: string
+      has_credentials?: boolean
     }>('get_server_settings', {})
 
     databases.value = res.databases ?? []
     activeDb.value = res.active_db || ''
+    hasServerCredentials.value = res.has_credentials === true
+    if (res.url) {
+      // The Excel endpoint must reflect the backend’s saved configuration, not
+      // this browser tab’s persisted default or an unsaved edit in the URL box.
+      savedServerUrl.value = res.url
+    }
+    connectionError.value = null
 
     try {
       const info = await invoke<Record<string, unknown>>('get_server_info', {})
       version.value = String(info.version ?? info.server_version ?? 'unknown')
       backend.value = String(info.backend ?? info.engine ?? 'unknown')
-    } catch {
+    } catch (e) {
+      // A failed info read is actionable connection state for the Excel panel:
+      // it distinguishes wrong credentials, disabled authentication, and an
+      // unreachable server. Swallowing it here would leave that panel “unknown”.
+      connectionError.value = typeof e === 'string' ? e : String(e)
       version.value = 'unknown'
       backend.value = 'unknown'
     }
     toast.success('Connected')
-  } catch {
+  } catch (e) {
+    connectionError.value = typeof e === 'string' ? e : String(e)
     version.value = 'unknown'
     backend.value = 'unknown'
     databases.value = []
@@ -222,6 +239,14 @@ watch([version, backend], syncBreadcrumbs)
         </div>
       </div>
     </Card>
+
+    <ExcelConnectionPanel
+      :saved-server-url="savedServerUrl"
+      :connected="version !== '' && version !== 'unknown'"
+      :connection-error="connectionError"
+      :has-credentials="hasServerCredentials"
+      :active-database="activeDb"
+    />
 
     <Card>
       <div class="p-4 border-b flex items-center gap-2">

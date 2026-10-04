@@ -41,7 +41,7 @@ Each journey below is marked with its state:
 | 12 | Switch which connection is active, from the page **and** from the header dropdown | ⚠️ J5.3 and J13.6 cover the page path; header-dropdown switching still needs its own journey |
 | 13 | Delete a connection, with a confirmation | ✅ J5.3 and J13.8 |
 | 14 | Manage the databases in `OlapAssist.yaml` (add / remove / set active) | ✅ J13; server-loaded schemas are shown by `SchemaPanel.vue` |
-| 15 | Never have a credential leak into the UI, the log, or a copied connection string | ✅ J5.1, J5.5, `assertNoSecretLeaked` |
+| 15 | Never have a credential leak into the UI, the log, or a copied connection string | ✅ J5.1, J5.5, `assertNoSecretLeaked`, and J14.2 |
 
 ## 3. Schema authoring — the core CDE job
 
@@ -131,11 +131,11 @@ is not the delivery mechanism for these clients; the XMLA endpoint is.
 | # | Journey | State |
 |---|---|---|
 | 62 | Connect Excel to the endpoint and browse the cube tree via Discover | ⚠️ `test-workspace/` has XMLA compat goldens, but nothing asserts the **shape Excel actually consumes** |
-| 63 | Get the connection string / endpoint details to paste into Excel's Data-from-Analysis-Services wizard | ❌ no UI surfaces the URL, port, credentials source or the `msmdsrv`-style provider settings |
+| 63 | Get the connection string / endpoint details to paste into Excel's Data-from-Analysis-Services wizard | ⚠️ J14 implements the Excel-only Settings panel and credential-free copies, but live Excel validation is still pending |
 | 64 | Have Power BI import a model and see measures/dimensions with correct data types | ❌ **untested** |
 | 65 | Run a Power BI DAX query that is rewritten to the backend | ❌ |
 | 66 | Diagnose a Power BI/Excel failure — the client usually reports only a generic XMLA error, so the server log is the only evidence | ❌ no path from "Excel said no" to the relevant log entry |
-| 67 | Authenticate: know whether credentials are configured at all (503) or merely wrong (401) | ⚠️ `scripts/test-control-plane.ps1` covers it outside the UI |
+| 67 | Authenticate: know whether credentials are configured at all (503) or merely wrong (401) | ⚠️ `scripts/test-control-plane.ps1` covers it outside the UI; the Settings Excel panel distinguishes these states in mocked J14 journeys, but not yet against a live server |
 | 68 | Handle the server being down while a client is connected | ❌ |
 
 ---

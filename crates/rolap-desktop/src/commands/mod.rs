@@ -607,6 +607,9 @@ pub fn get_server_settings(state: State<'_, AppState>) -> Result<serde_json::Val
         "url": config.server_url(),
         "databases": databases,
         "active_db": active_db,
+        // Presence only. The UI needs to say whether server credentials exist;
+        // it must never receive the password itself.
+        "has_credentials": config.server.credentials.is_configured(),
     }))
 }
 

@@ -246,11 +246,12 @@ export const RESPONSES: Record<string, unknown> = {
   // read version/backend/queries_executed from here, which it never returned,
   // and crashed on `databases.length`; keeping this faithful is the regression
   // guard for that.
-  get_server_settings: {
+get_server_settings: {
     url: 'http://127.0.0.1:8081',
     // Control-plane credentials are deliberately absent from this response. The
-    // command's own doc records that version/backend were never part of it, and
-    // the password must never be echoed back into the UI.
+    // command returns only whether they are configured, and the password must
+    // never be echoed back into the UI.
+    has_credentials: true,
     databases: ['foodmart', 'sales'],
     active_db: 'foodmart',
   },

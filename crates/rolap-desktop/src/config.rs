@@ -46,6 +46,17 @@ pub struct ServerCredentials {
     pub password: String,
 }
 
+impl ServerCredentials {
+    /// Whether both Basic-auth fields are present.
+    ///
+    /// A half-filled pair cannot authenticate and must therefore count as
+    /// absent. The boolean—not either secret—is what `get_server_settings`
+    /// reports to the UI.
+    pub fn is_configured(&self) -> bool {
+        !self.username.is_empty() && !self.password.is_empty()
+    }
+}
+
 /// Server endpoint settings (which OlapAssistServer to talk to).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct ServerSettings {
@@ -388,5 +399,18 @@ databases: []
         let cfg: AssistConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(cfg.server.credentials.username, "");
         assert_eq!(cfg.server.credentials.password, "");
+    }
+
+    #[test]
+    fn server_credentials_presence_requires_both_username_and_password() {
+        // The Excel panel may say that credentials are configured, but it must
+        // never receive the password itself. A half-filled pair is not usable for
+        // Basic authentication and must therefore count as absent.
+        let mut credentials = ServerCredentials::default();
+        assert!(!credentials.is_configured());
+        credentials.username = "studio".to_string();
+        assert!(!credentials.is_configured());
+        credentials.password = "s3cret".to_string();
+        assert!(credentials.is_configured());
     }
 }

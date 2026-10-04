@@ -237,17 +237,17 @@ async fn execute_handler(state: AppState, body: String) -> Response<Body> {
         execute::run_mdx(&model, state.connector.as_ref(), &statement, None, &session).await;
     // Recorded for successes and failures alike. A query that never compiled is
     // precisely the one you want in the log, and it has no `compiled_sql`.
-    crate::audit::record(
-        &state.query_log,
-        state.audit_user,
-        state.audit_tenant,
-        backend.clone(),
+    crate::audit::record(crate::audit::ExecuteAudit {
+        sink: &state.query_log,
+        user_id: state.audit_user,
+        tenant_id: state.audit_tenant,
+        backend: backend.clone(),
         request_id,
-        &statement,
+        mdx: &statement,
         started_at,
         started,
-        outcome.as_ref(),
-    )
+        outcome: outcome.as_ref(),
+    })
     .await;
     match outcome {
         Ok(result) => {

@@ -165,7 +165,9 @@ This is the part that isn't runnable yet (Phase 2/3, `docs/ROADMAP.md`),
 but here's what it'll look like when it is, so the shape is familiar:
 
 1. Start `rolap-server` locally (`cargo run -p rolap-server`, or set
-   `ROLAP_SERVER_URL` if it's running elsewhere).
+   `ROLAP_SERVER_URL` if it's running elsewhere). Because `/xmla` requires
+   authentication, also set `ROLAP_USERNAME` and `ROLAP_PASSWORD` to the
+   server's configured credentials before running compatibility tests.
 2. In `tests/xmla_compat.rs`, remove `#[ignore]` from the `compat_*` test
    for whichever MDX grammar/feature you just implemented — don't
    un-ignore everything at once; un-ignore case by case as each is

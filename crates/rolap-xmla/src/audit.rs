@@ -51,56 +51,79 @@ pub const SINGLE_TENANT_USER: Uuid = Uuid::from_u128(0x018f_0c2a_7b1e_7c4a_9f3d_
 /// a cube genuinely named ""; a sentinel is greppable.
 pub const UNKNOWN_CUBE: &str = "<unknown>";
 
+/// Everything needed to write one finished `Execute` to the audit log.
+///
+/// These fields are grouped because the audit row has too many independent
+/// inputs to pass safely as positional arguments. A struct keeps the call sites
+/// readable and prevents two same-shaped values—especially the request and user
+/// IDs—from being transposed.
+pub struct ExecuteAudit<'a> {
+    pub sink: &'a Arc<dyn QueryLogSink>,
+    pub user_id: Uuid,
+    pub tenant_id: Option<Uuid>,
+    pub backend: Option<String>,
+    pub request_id: Uuid,
+    pub mdx: &'a str,
+    pub started_at: DateTime<Utc>,
+    pub started: Instant,
+    pub outcome: Result<&'a QueryResult, &'a ExecuteError>,
+}
+
 /// Build the audit row for one finished `Execute`.
 ///
 /// Split from the write so the mapping is testable without a sink, and so the
 /// two decisions that are easy to get wrong — what a *failed* query should look
 /// like, and where the wall clock starts — are visible in one place.
-pub fn entry_for(
-    request_id: Uuid,
-    user_id: Uuid,
-    tenant_id: Option<Uuid>,
-    backend: Option<String>,
-    mdx: &str,
-    started_at: DateTime<Utc>,
-    elapsed: std::time::Duration,
-    outcome: Result<&QueryResult, &ExecuteError>,
-) -> QueryLogEntry {
-    match outcome {
-        Ok(result) => QueryLogEntry {
+impl ExecuteAudit<'_> {
+    fn entry(self) -> QueryLogEntry {
+        let Self {
             request_id,
             user_id,
             tenant_id,
-            // The cube the result actually came from, not the one the MDX
-            // mentioned: a resolved query is the authority on this.
-            cube: result.cellset.cube_name.clone(),
-            mdx_text: mdx.to_string(),
-            compiled_sql: result.sql.clone(),
             backend,
+            mdx,
             started_at,
-            duration_ms: Some(elapsed.as_millis() as i64),
-            row_count: Some(result.cellset.cells.len() as i64),
-            status: QueryStatus::Success,
-            error_message: None,
-        },
-        Err(e) => QueryLogEntry {
-            request_id,
-            user_id,
-            tenant_id,
-            cube: cube_from_mdx(mdx).unwrap_or_else(|| UNKNOWN_CUBE.to_string()),
-            mdx_text: mdx.to_string(),
-            // Documented on the field: `None` when the request never reached SQL
-            // compilation. A failed query genuinely has no compiled SQL, and
-            // inventing an empty string here would make "no SQL" and "empty SQL"
-            // indistinguishable in the table.
-            compiled_sql: None,
-            backend,
-            started_at,
-            duration_ms: Some(elapsed.as_millis() as i64),
-            row_count: None,
-            status: QueryStatus::Error,
-            error_message: Some(e.to_string()),
-        },
+            started,
+            outcome,
+            ..
+        } = self;
+        let elapsed = started.elapsed();
+        match outcome {
+            Ok(result) => QueryLogEntry {
+                request_id,
+                user_id,
+                tenant_id,
+                // The cube the result actually came from, not the one the MDX
+                // mentioned: a resolved query is the authority on this.
+                cube: result.cellset.cube_name.clone(),
+                mdx_text: mdx.to_string(),
+                compiled_sql: result.sql.clone(),
+                backend,
+                started_at,
+                duration_ms: Some(elapsed.as_millis() as i64),
+                row_count: Some(result.cellset.cells.len() as i64),
+                status: QueryStatus::Success,
+                error_message: None,
+            },
+            Err(e) => QueryLogEntry {
+                request_id,
+                user_id,
+                tenant_id,
+                cube: cube_from_mdx(mdx).unwrap_or_else(|| UNKNOWN_CUBE.to_string()),
+                mdx_text: mdx.to_string(),
+                // Documented on the field: `None` when the request never reached SQL
+                // compilation. A failed query genuinely has no compiled SQL, and
+                // inventing an empty string here would make "no SQL" and "empty SQL"
+                // indistinguishable in the table.
+                compiled_sql: None,
+                backend,
+                started_at,
+                duration_ms: Some(elapsed.as_millis() as i64),
+                row_count: None,
+                status: QueryStatus::Error,
+                error_message: Some(e.to_string()),
+            },
+        }
     }
 }
 
@@ -121,27 +144,9 @@ fn cube_from_mdx(mdx: &str) -> Option<String> {
 }
 
 /// Record one finished `Execute`, swallowing sink failures.
-pub async fn record(
-    sink: &Arc<dyn QueryLogSink>,
-    user_id: Uuid,
-    tenant_id: Option<Uuid>,
-    backend: Option<String>,
-    request_id: Uuid,
-    mdx: &str,
-    started_at: DateTime<Utc>,
-    started: Instant,
-    outcome: Result<&QueryResult, &ExecuteError>,
-) {
-    let entry = entry_for(
-        request_id,
-        user_id,
-        tenant_id,
-        backend,
-        mdx,
-        started_at,
-        started.elapsed(),
-        outcome,
-    );
+pub async fn record(request: ExecuteAudit<'_>) {
+    let sink = request.sink;
+    let entry = request.entry();
     if let Err(err) = sink.record(&entry).await {
         // `warn`, not `error`, and never propagated: see the module note. The
         // query already succeeded and the client already has its rows.
@@ -206,6 +211,27 @@ mod tests {
         }
     }
 
+    async fn record_outcome(
+        sink: &Arc<dyn QueryLogSink>,
+        request_id: Uuid,
+        backend: Option<String>,
+        mdx: &str,
+        outcome: Result<&QueryResult, &ExecuteError>,
+    ) {
+        record(ExecuteAudit {
+            sink,
+            user_id: SINGLE_TENANT_USER,
+            tenant_id: None,
+            backend,
+            request_id,
+            mdx,
+            started_at: Utc::now(),
+            started: Instant::now(),
+            outcome,
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_successful_query_records_its_compiled_sql() {
         // The whole point of this module: `compiled_sql` was the column that
@@ -214,15 +240,11 @@ mod tests {
         let id = Uuid::new_v4();
         let sql = "SELECT sum(unit_sales) FROM foodmart.sales_fact";
         let result = ok_result(Some(sql), "FoodMartSales", 12);
-        record(
+        record_outcome(
             &sink,
-            SINGLE_TENANT_USER,
-            None,
-            Some("clickhouse".into()),
             id,
+            Some("clickhouse".into()),
             "SELECT {} ON COLUMNS FROM [FoodMartSales]",
-            Utc::now(),
-            Instant::now(),
             Ok(&result),
         )
         .await;
@@ -244,15 +266,11 @@ mod tests {
     async fn a_failed_query_is_still_recorded_with_no_compiled_sql() {
         let (sink, log) = capturing();
         let err = ExecuteError::Parse("unexpected token".into());
-        record(
+        record_outcome(
             &sink,
-            SINGLE_TENANT_USER,
-            None,
-            Some("clickhouse".into()),
             Uuid::new_v4(),
+            Some("clickhouse".into()),
             "SELECT FROM [FoodMartSales]",
-            Utc::now(),
-            Instant::now(),
             Err(&err),
         )
         .await;
@@ -286,18 +304,7 @@ mod tests {
     async fn a_failure_with_no_parsable_cube_still_satisfies_the_not_null_cube() {
         let (sink, log) = capturing();
         let err = ExecuteError::Parse("garbage".into());
-        record(
-            &sink,
-            SINGLE_TENANT_USER,
-            None,
-            None,
-            Uuid::new_v4(),
-            "not mdx at all",
-            Utc::now(),
-            Instant::now(),
-            Err(&err),
-        )
-        .await;
+        record_outcome(&sink, Uuid::new_v4(), None, "not mdx at all", Err(&err)).await;
         let rows = log.lock().unwrap();
         assert_eq!(rows[0].cube, UNKNOWN_CUBE);
         assert!(!rows[0].cube.is_empty(), "cube is NOT NULL in the schema");
@@ -309,15 +316,11 @@ mod tests {
         // a full control-plane disk into 500s for every user's MDX.
         let sink: Arc<dyn QueryLogSink> = Arc::new(FailingSink);
         let result = ok_result(Some("SELECT 1"), "FoodMartSales", 3);
-        record(
+        record_outcome(
             &sink,
-            SINGLE_TENANT_USER,
-            None,
-            None,
             Uuid::new_v4(),
+            None,
             "SELECT {} ON COLUMNS FROM [FoodMartSales]",
-            Utc::now(),
-            Instant::now(),
             Ok(&result),
         )
         .await;
@@ -328,15 +331,11 @@ mod tests {
     async fn the_default_sink_is_the_noop_one() {
         let sink: Arc<dyn QueryLogSink> = Arc::new(NoopSink);
         let result = ok_result(Some("SELECT 1"), "C", 1);
-        record(
+        record_outcome(
             &sink,
-            SINGLE_TENANT_USER,
-            None,
-            None,
             Uuid::new_v4(),
+            None,
             "SELECT {} ON COLUMNS FROM [C]",
-            Utc::now(),
-            Instant::now(),
             Ok(&result),
         )
         .await;

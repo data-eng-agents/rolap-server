@@ -65,16 +65,56 @@ static REACHABILITY_CHECK: OnceCell<()> = OnceCell::const_new();
 /// The oracle is a correctness reference, not a load target.
 static XMLA_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Credentials for rolap-server's authenticated `/xmla` endpoint.
+///
+/// These intentionally use the same variable names as the server. Empty values
+/// are treated as absent so a half-configured environment fails closed rather
+/// than sending a malformed credential.
+fn rolap_credentials() -> (Option<String>, Option<String>) {
+    let username = std::env::var("ROLAP_USERNAME")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let password = std::env::var("ROLAP_PASSWORD")
+        .ok()
+        .filter(|value| !value.is_empty());
+    (username, password)
+}
+
 pub struct TestEnvironment {
     http: Client,
     pub emondrian_url: String,
     pub rolap_url: String,
+    rolap_username: Option<String>,
+    rolap_password: Option<String>,
     pub clickhouse_http_port: u16,
     pub clickhouse_native_port: u16,
     pub duckdb_path: PathBuf,
 }
 
 impl TestEnvironment {
+    /// Test-only environment pointing at a caller-supplied rolap-server URL.
+    ///
+    /// Integration tests use this to verify authentication behavior against a
+    /// local assertion server without requiring ClickHouse, eMondrian, or
+    /// environment variables.
+    #[cfg(test)]
+    pub fn for_auth_test(
+        rolap_url: String,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Self {
+        Self {
+            http: http_client(),
+            emondrian_url: EMONDRIAN_URL.to_string(),
+            rolap_url,
+            rolap_username: username,
+            rolap_password: password,
+            clickhouse_http_port: 8123,
+            clickhouse_native_port: 9000,
+            duckdb_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        }
+    }
+
     /// Connects to the environment started by
     /// `docker compose -f docker/docker-compose.test.yml up -d` and
     /// `... run --rm duckdb-loader`. Does not start anything itself —
@@ -152,6 +192,8 @@ impl TestEnvironment {
             http,
             emondrian_url: EMONDRIAN_URL.to_string(),
             rolap_url: rolap_server_url(),
+            rolap_username: rolap_credentials().0,
+            rolap_password: rolap_credentials().1,
             clickhouse_http_port,
             clickhouse_native_port,
             duckdb_path,
@@ -161,7 +203,7 @@ impl TestEnvironment {
     // ── eMondrian XMLA (the reference oracle) ──────────────────────────
 
     pub async fn execute_mdx_emondrian(&self, mdx: &str, catalog: &str) -> Result<String> {
-        self.execute_mdx_against(&self.emondrian_url, mdx, catalog)
+        self.execute_mdx_against(&self.emondrian_url, mdx, catalog, None)
             .await
     }
 
@@ -197,14 +239,24 @@ impl TestEnvironment {
     /// connection failure, so tests can `#[ignore]` themselves with a
     /// meaningful message.
     pub async fn execute_mdx_rolap(&self, mdx: &str, catalog: &str) -> Result<String> {
-        self.execute_mdx_against(&self.rolap_url, mdx, catalog)
+        let auth = match (&self.rolap_username, &self.rolap_password) {
+            (Some(username), Some(password)) => Some((username.as_str(), password.as_str())),
+            _ => None,
+        };
+        self.execute_mdx_against(&self.rolap_url, mdx, catalog, auth)
             .await
     }
 
-    async fn execute_mdx_against(&self, url: &str, mdx: &str, catalog: &str) -> Result<String> {
+    async fn execute_mdx_against(
+        &self,
+        url: &str,
+        mdx: &str,
+        catalog: &str,
+        auth: Option<(&str, &str)>,
+    ) -> Result<String> {
         let _guard = XMLA_LOCK.lock().await;
         let soap = build_xmla_execute(mdx, catalog);
-        let resp = self
+        let mut request = self
             .http
             .post(url)
             .header("Content-Type", "text/xml")
@@ -212,7 +264,14 @@ impl TestEnvironment {
                 "SOAPAction",
                 "\"urn:schemas-microsoft-com:xml-analysis:Execute\"",
             )
-            .body(soap)
+            .body(soap);
+        // Authentication belongs only on rolap-server requests. The eMondrian
+        // oracle is unauthenticated, so this method accepts credentials only
+        // when the caller explicitly supplies them.
+        if let Some((username, password)) = auth {
+            request = request.basic_auth(username, Some(password));
+        }
+        let resp = request
             .send()
             .await
             .with_context(|| format!("XMLA Execute request to {url} failed"))?;

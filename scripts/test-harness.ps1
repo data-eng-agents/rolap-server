@@ -11,6 +11,10 @@
 #       these the run dies on AUTHENTICATION_FAILED against a server that is up
 #       and healthy.
 #   CLICKHOUSE_HTTP_PORT / _NATIVE_PORT    The harness defaults to 8124/9004.
+#   ROLAP_USERNAME / ROLAP_PASSWORD        Credentials for rolap-server's
+#       authenticated /xmla compatibility endpoint. These are distinct from the
+#       ClickHouse warehouse credentials; the compatibility oracle remains
+#       unauthenticated.
 #   ROLAP_DUCKDB_SAMPLE                    Deliberately NOT set. The harness
 #       takes the value verbatim and the test's working directory is the crate,
 #       not the repo root, so a relative path resolves to nothing. Left unset,
@@ -24,6 +28,10 @@ param(
     [string]$Password = 'rolap',
     [int]$HttpPort = 8123,
     [int]$NativePort = 9000,
+    # Credentials for rolap-server's authenticated /xmla endpoint. These are
+    # separate from the ClickHouse warehouse credentials above.
+    [string]$RolapUser = 'studio',
+    [string]$RolapPassword = 's3cret',
     # Omit to run the whole harness; otherwise a single --test target.
     [string]$TestTarget = ''
 )
@@ -49,6 +57,8 @@ set CLICKHOUSE_HTTP_PORT=$HttpPort
 set CLICKHOUSE_NATIVE_PORT=$NativePort
 set CLICKHOUSE_USER=$User
 set CLICKHOUSE_PASSWORD=$Password
+set ROLAP_USERNAME=$RolapUser
+set ROLAP_PASSWORD=$RolapPassword
 $cargo > "$out" 2>&1
 "@ | Set-Content -Path $bat -Encoding ASCII
 

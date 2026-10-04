@@ -91,6 +91,81 @@ capture_mdx!(
      {[Time].[1997].Children} ON ROWS FROM [Sales]"
 );
 #[tokio::test]
+async fn rolap_execute_sends_configured_basic_auth() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("auth assertion server must bind");
+    let address = listener
+        .local_addr()
+        .expect("listener must have an address");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("client must connect");
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let read = socket
+                .read(&mut chunk)
+                .await
+                .expect("request must be readable");
+            assert!(read > 0, "client closed connection before sending headers");
+            raw.extend_from_slice(&chunk[..read]);
+            if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+            assert!(raw.len() <= 8192, "request headers are unexpectedly large");
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .next()
+            .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+            let read = socket
+                .read(&mut chunk)
+                .await
+                .expect("body must be readable");
+            assert!(read > 0, "client closed connection before sending body");
+            raw.extend_from_slice(&chunk[..read]);
+        }
+
+        let authorization = headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().to_string())
+            })
+            .next()
+            .expect("rolap request must include an Authorization header");
+        assert_eq!(authorization, "Basic c3R1ZGlvOnMzY3JldA==");
+
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .expect("assertion server must respond");
+    });
+
+    let env = TestEnvironment::for_auth_test(
+        format!("http://{address}/xmla"),
+        Some("studio".to_string()),
+        Some("s3cret".to_string()),
+    );
+    let body = env
+        .execute_mdx_rolap("SELECT {} ON COLUMNS FROM [Sales]", "FoodMart")
+        .await
+        .expect("authenticated test request must succeed");
+    assert_eq!(body, "ok");
+    server.await.expect("assertion server must complete");
+}
+
+#[tokio::test]
 async fn compat_basic_measure_on_columns() {
     let env = TestEnvironment::start().await.expect("env start failed");
     let reference = env

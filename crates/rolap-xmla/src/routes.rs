@@ -22,6 +22,10 @@ use rolap_semantic::SemanticModel;
 
 use crate::{discover, execute};
 
+/// Response header carrying the SQL the MDX compiled to, escaped by
+/// [`crate::sqlheader`]. Read by the desktop app; ignored by Excel and Power BI.
+pub const SQL_HEADER: &str = "x-rolap-generated-sql";
+
 /// Shared state: the semantic model + the connector (one per deployment).
 ///
 /// The model sits behind an [`RwLock`] so the control plane can reload it
@@ -189,13 +193,20 @@ async fn execute_handler(state: AppState, body: String) -> Response<Body> {
     // awaits the connector, and a guard held across it is !Send.
     let model = state.model_snapshot();
     match execute::run_mdx(&model, state.connector.as_ref(), &statement, None, &session).await {
-        Ok(result) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/xml")
-            .body(Body::from(soap::execute_response(&execute::encode_result(
-                &result,
-            ))))
-            .unwrap(),
+        Ok(result) => {
+            let xml = soap::execute_response(&execute::encode_result(&result));
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/xml");
+            // The generated SQL rides in a header, never the body: Excel and
+            // Power BI parse `<ExecuteResponse><return><root>` against the XMLA
+            // schema, and they ignore unknown response headers. Putting it in the
+            // body would risk the compatibility promise for no gain.
+            if let Some(sql) = result.sql.as_deref().filter(|s| !s.is_empty()) {
+                builder = builder.header(SQL_HEADER, crate::sqlheader::encode(sql));
+            }
+            builder.body(Body::from(xml)).unwrap()
+        }
         Err(e) => {
             let (status, fault) = fault_for(&e);
             Response::builder()

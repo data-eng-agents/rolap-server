@@ -37,6 +37,13 @@ pub enum ExecuteError {
 pub struct QueryResult {
     pub cellset: Cellset,
     pub batches: Vec<RecordBatch>,
+    /// The ClickHouse/DuckDB statement this MDX compiled to.
+    ///
+    /// Retained rather than dropped so it can be surfaced: the SQL is the only
+    /// way to answer "why did this return that", and it used to exist solely as a
+    /// local binding between `compile` and `execute`. `None` only if a future
+    /// backend supplies no text.
+    pub sql: Option<String>,
 }
 
 /// Run one MDX statement end-to-end against `connector`.
@@ -67,7 +74,11 @@ pub async fn run_mdx(
         .map_err(|e| ExecuteError::Execute(e.to_string()))?;
     let cellset = cellset::materialize(&plan, &batches)
         .map_err(|e| ExecuteError::Materialize(e.to_string()))?;
-    Ok(QueryResult { cellset, batches })
+    Ok(QueryResult {
+        cellset,
+        batches,
+        sql: Some(sql),
+    })
 }
 
 /// Encode a query result as MDDataSet XML (inner `<root>` content).

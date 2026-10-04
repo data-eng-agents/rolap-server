@@ -182,12 +182,16 @@ const executeQuery = async () => {
       rows: any[][]
       row_count: number
       elapsed_ms: number
+      sql?: string
     }>('execute_mdx', { mdx: tab.mdx })
     const result = {
       columns: res.columns.map(c => c.name),
       rows: res.rows,
       rowCount: res.row_count,
       executionTimeMs: res.elapsed_ms,
+      // Kept on the tab so switching tabs does not lose it: the point of showing
+      // the SQL is to compare it against the numbers next to it.
+      sql: res.sql,
     }
     // Detached via Cancel while in flight ? discard the late response
     // instead of resurrecting a dead query.
@@ -225,6 +229,33 @@ const cancelQuery = () => {
   if (tab?.running) {
     store.cancelExecution(tab.id)
     toast.info('Query cancelled � late results will be discarded')
+  }
+}
+
+/**
+ * Whether the results pane shows the generated SQL instead of the grid.
+ *
+ * Reset when the active tab changes: left on, it would show one tab's SQL over
+ * another tab's numbers, which is worse than either view on its own.
+ */
+const showSql = ref(false)
+
+watch(
+  () => activeTab.value?.id,
+  () => {
+    showSql.value = false
+  },
+)
+
+/** Copy the generated SQL, for pasting into ClickHouse or a bug report. */
+const copySql = async () => {
+  const sql = activeTab.value?.result?.sql
+  if (!sql) return
+  try {
+    await navigator.clipboard.writeText(sql)
+    toast.success('SQL copied')
+  } catch {
+    toast.error('Could not copy the SQL')
   }
 }
 
@@ -470,6 +501,21 @@ onUnmounted(() => {
         <div class="flex h-8 items-center justify-between border-b px-3">
           <span class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Results</span>
           <div class="flex items-center gap-1">
+            <!--
+              Grid/SQL switch. Only offered once there is a result, because there
+              is no SQL to show before a query has run.
+            -->
+            <button
+              v-if="activeTab?.result"
+              @click="showSql = !showSql"
+              :aria-pressed="showSql"
+              data-testid="toggle-sql"
+              class="rounded px-1.5 py-0.5 text-xs transition-colors hover:bg-accent"
+              :class="showSql ? 'bg-accent font-medium' : 'text-muted-foreground'"
+              title="Toggle the generated ClickHouse SQL"
+            >
+              {{ showSql ? 'Grid' : 'SQL' }}
+            </button>
             <button
               @click="copyCsv"
               :disabled="!activeTab?.result"
@@ -524,6 +570,39 @@ onUnmounted(() => {
           </div>
           <div v-else-if="!activeTab?.result" class="flex h-full items-center justify-center text-sm text-muted-foreground">
             Execute a query to see results
+          </div>
+          <!--
+            The generated ClickHouse statement, when the server sent it.
+
+            This is the missing half of "why did this return that": the MDX says
+            what was asked for, the SQL says what was actually run against the
+            warehouse, and only the SQL explains a wrong number. Shown read-only
+            and copyable rather than editable - editing it here would not change
+            the query that ran, which would be a trap.
+          -->
+          <div v-else-if="showSql" class="flex h-full flex-col">
+            <div class="flex items-center justify-between border-b px-3 py-1.5">
+              <span class="text-xs font-medium text-muted-foreground">
+                Generated ClickHouse SQL
+              </span>
+              <button
+                v-if="activeTab.result.sql"
+                title="Copy SQL"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent"
+                @click="copySql"
+              >
+                <Copy class="h-3 w-3" /> Copy
+              </button>
+            </div>
+            <pre
+              v-if="activeTab.result.sql"
+              data-testid="generated-sql"
+              class="flex-1 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-xs leading-relaxed"
+            >{{ activeTab.result.sql }}</pre>
+            <p v-else class="p-4 text-xs text-muted-foreground">
+              This server did not report the generated SQL. It is returned in the
+              <code>x-rolap-generated-sql</code> response header; update rolap-server to see it here.
+            </p>
           </div>
           <table v-else class="w-full text-sm">
             <thead class="sticky top-0 bg-background">

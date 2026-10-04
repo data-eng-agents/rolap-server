@@ -10,6 +10,7 @@ pub mod discover;
 pub mod execute;
 pub mod mddataset;
 pub mod routes;
+pub mod sqlheader;
 
 pub use cellset::{materialize, Axis, Cellset, CellsetError, Member};
 pub use discover::{rowset, DiscoverError, SUPPORTED};

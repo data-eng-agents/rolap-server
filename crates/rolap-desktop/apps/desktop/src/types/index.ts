@@ -34,10 +34,16 @@ export interface QueryResultColumn {
 }
 
 export interface QueryResult {
-  columns: QueryResultColumn[]
-  rows: unknown[][]
-  row_count?: number
-  elapsed_ms?: number
+    columns: QueryResultColumn[]
+    rows: unknown[][]
+    row_count?: number
+    elapsed_ms?: number
+    /**
+     * The ClickHouse statement this MDX compiled to, sent by the server in a
+     * response header. Optional: an older server omits it, so the UI must treat
+     * its absence as "not available" rather than "no SQL".
+     */
+    sql?: string
 }
 
 export interface MdxQuery {

@@ -28,6 +28,61 @@ pub struct QueryResultJson {
     pub rows: Vec<Vec<serde_json::Value>>,
     pub row_count: usize,
     pub elapsed_ms: u64,
+    /// The ClickHouse/DuckDB statement the MDX compiled to, when the server
+    /// reported it. `None` against an older server, so the UI must treat it as
+    /// optional rather than assume it exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+}
+
+/// Response header carrying the generated SQL. Must match `SQL_HEADER` in
+/// `crates/rolap-xmla/src/routes.rs`.
+const SQL_HEADER: &str = "x-rolap-generated-sql";
+
+/// Reverse the server's header escaping (`rolap_xmla::sqlheader::decode`).
+///
+/// Duplicated rather than shared because this crate does not depend on
+/// `rolap-xmla` — it talks to the server over HTTP. `SQL_VECTOR` below is the
+/// same table the server's tests assert, so the two cannot drift silently.
+fn decode_sql_header(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                match bytes[i + 1] {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b'\\' => out.push(b'\\'),
+                    other => {
+                        out.push(b'\\');
+                        out.push(other);
+                    }
+                }
+                i += 2;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Shared HTTP client (proxy disabled: see module docs).
@@ -130,7 +185,16 @@ pub fn discover_envelope(request_type: &str) -> String {
 }
 
 /// POST an envelope to `{base}/xmla` with the given SOAPAction.
-pub async fn post_soap(base: &str, envelope: &str, soap_action: &str) -> Result<String, String> {
+///
+/// Returns the SOAP body plus the response headers. The headers are needed
+/// because the server reports the SQL an MDX compiled to in one of them, and this
+/// function used to drop the header map where it is still readable —
+/// `resp.text()` consumes the response.
+pub async fn post_soap(
+    base: &str,
+    envelope: &str,
+    soap_action: &str,
+) -> Result<(String, reqwest::header::HeaderMap), String> {
     let url = format!("{}/xmla", base.trim_end_matches('/'));
     let client = client()?;
     let resp = client
@@ -146,6 +210,8 @@ pub async fn post_soap(base: &str, envelope: &str, soap_action: &str) -> Result<
         })?;
 
     let status = resp.status();
+    // Read the headers before the body consumes the response.
+    let headers = resp.headers().clone();
     let body = resp.text().await.map_err(|e| {
         tracing::error!(target: "command", command = "xmla", "read response: {e}");
         format!("read response: {e}")
@@ -157,19 +223,28 @@ pub async fn post_soap(base: &str, envelope: &str, soap_action: &str) -> Result<
     if let Some(fault) = fault_string(&body) {
         return Err(fault);
     }
-    Ok(body)
+    Ok((body, headers))
 }
 
 /// Execute MDX against the server, parse the MDDataSet into a grid.
+///
+/// Also returns the SQL the statement compiled to, when the server sent it. That
+/// is what lets the UI answer "why did this return that": the MDX does not say
+/// which SQL was generated, and the SQL does not say which measure or filter
+/// produced a number.
 pub async fn execute_mdx(base: &str, mdx: &str) -> Result<QueryResultJson, String> {
     let started = std::time::Instant::now();
-    let body = post_soap(
+    let (body, headers) = post_soap(
         base,
         &execute_envelope(mdx),
         "urn:schemas-microsoft-com:xml-analysis:Execute",
     )
     .await?;
-    let grid = parse_mddataset(&body)?;
+    let mut grid = parse_mddataset(&body)?;
+    grid.sql = headers
+        .get(SQL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(decode_sql_header);
     Ok(QueryResultJson {
         elapsed_ms: started.elapsed().as_millis() as u64,
         ..grid
@@ -178,12 +253,14 @@ pub async fn execute_mdx(base: &str, mdx: &str) -> Result<QueryResultJson, Strin
 
 /// Discover against the server; returns the raw SOAP response XML.
 pub async fn discover(base: &str, request_type: &str) -> Result<String, String> {
+    // Discover carries no SQL, so the headers are discarded.
     post_soap(
         base,
         &discover_envelope(request_type),
         "urn:schemas-microsoft-com:xml-analysis:Discover",
     )
     .await
+    .map(|(body, _)| body)
 }
 
 /// Extract `<faultstring>` from a SOAP fault response.
@@ -410,6 +487,9 @@ pub fn parse_mddataset(xml: &str) -> Result<QueryResultJson, String> {
         row_count: nrows,
         rows: grid,
         elapsed_ms: 0,
+        // Filled in by `execute_mdx` from the response header; the SOAP body
+        // carries no SQL.
+        sql: None,
     })
 }
 

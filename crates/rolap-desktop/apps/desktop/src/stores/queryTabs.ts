@@ -2,10 +2,16 @@ import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 
 export interface QueryResult {
-  columns: string[]
-  rows: any[][]
-  rowCount: number
-  executionTimeMs: number
+    columns: string[]
+    rows: any[][]
+    rowCount: number
+    executionTimeMs: number
+    /**
+     * The ClickHouse statement this MDX compiled to, when the server sent it.
+     * Diagnostic output, not part of the persisted tab - `tabSignature` reads
+     * only persisted fields, so this never triggers a save.
+     */
+    sql?: string
 }
 
 export interface QueryTab {

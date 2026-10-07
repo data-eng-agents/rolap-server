@@ -64,7 +64,11 @@ $orcaCli = Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'
 $serverPort = if ($env:ROLAP_SERVER_PORT) { $env:ROLAP_SERVER_PORT } else { '8081' }
 $serverUrl = "http://127.0.0.1:$serverPort"
 $xmlaUrl = "$serverUrl/xmla"
-$emondrianUrl = 'http://127.0.0.1:8080/xmla'
+# `/emondrian/xmla`, matching crates/rolap-test-harness and the compose
+# healthcheck. The bare `/xmla` path 404s here - it is rolap-server's path, not
+# eMondrian's - and a 404 makes the provider control meaningless, because it
+# looks like the same failure as a broken provider while testing nothing.
+$emondrianUrl = 'http://127.0.0.1:8080/emondrian/xmla'
 $shotDir = Join-Path $env:TEMP "rolap-excel-compat"
 
 $script:server = $null
@@ -211,6 +215,34 @@ function Invoke-MsolapQuery {
 
 function Test-MsolapControl {
     Write-Step 'Control query against eMondrian (a known-good XMLA server)'
+
+    # Prove the control server is actually up before blaming the provider. A
+    # wrong path or a cold Tomcat answers 404, and MSOLAP reports that
+    # identically to a broken provider - so without this the control cannot
+    # distinguish "provider is broken" from "control is misconfigured".
+    try {
+        $probe = '<?xml version="1.0"?><Envelope xmlns="http://schemas.xmlsoap.org/soap/envelope/"><Header><XA:Discovery xmlns:XA="urn:schemas-microsoft-com:xml-analysis"/></Header><Body><DiscoverRequest xmlns="urn:schemas-microsoft-com:xml-analysis"><RequestType>MDSCHEMA_CUBES</RequestType></DiscoverRequest></Body></Envelope>'
+        $response = Invoke-WebRequest -Uri $emondrianUrl -Method Post -Body $probe `
+            -ContentType 'text/xml' -Headers @{ SOAPAction = '"urn:schemas-microsoft-com:xml-analysis:Discover"' } `
+            -UseBasicParsing -TimeoutSec 30
+        if ($response.StatusCode -ne 200) { throw "HTTP $($response.StatusCode)" }
+        Write-Pass "eMondrian control server reachable at $emondrianUrl"
+    }
+    catch {
+        throw @"
+Cannot reach the eMondrian control server at $emondrianUrl
+
+  $($_.Exception.Message)
+
+This must be fixed before the control means anything: a wrong path or a
+container that is not serving yet returns 404, which MSOLAP reports exactly
+like a broken provider. Start it with:
+
+  docker compose -f test-workspace/docker-compose.test.yml up -d emondrian
+
+Then wait for it - it is a cold-starting Tomcat - and re-run.
+"@
+    }
 
     # eMondrian needs no credentials. If the provider cannot reach it, no amount
     # of fixing rolap-server will help.

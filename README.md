@@ -197,6 +197,34 @@ If `msolap.dll` is absent entirely, add the Analysis Services client to the
 Office installation (Change → Online repair, or the Office Deployment Tool)
 rather than copying DLLs around by hand.
 
+**A registered provider can still be unusable.** `regsvr32` succeeding only
+proves the DLL loaded. If `reg query "HKCR\MSOLAP\CLSID"` prints a CLSID and
+connections *still* fail with `0xC1030001`, test COM activation directly —
+this needs no server, URL or network, and separates "the provider is broken"
+from "the provider is fine, our server is not":
+
+```powershell
+# Expect S_OK. 0xC1030001 means msolap.dll's class factory is failing, which
+# no server-side change can affect. See docs/EXCEL-PROVIDER-0xC1030001.md.
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class OleProbe {
+  [DllImport("ole32.dll")] public static extern int CoCreateInstance(
+    ref Guid rclsid, IntPtr pUnkOuter, uint clsctx, ref Guid riid, out IntPtr ppv);
+  [DllImport("ole32.dll")] public static extern int CoInitializeEx(IntPtr p, uint flags);
+}
+'@
+[OleProbe]::CoInitializeEx([IntPtr]::Zero, 2) | Out-Null   # COINIT_APARTMENTTHREADED
+$clsid = [Guid]'{DBC724B0-DD86-4772-BB5A-FCC6CAB2FC1A}'
+$iid   = [Guid]'{00000000-0000-0000-C000-000000000046}'   # IUnknown
+$ppv   = [IntPtr]::Zero
+'0x{0:X8}' -f [OleProbe]::CoCreateInstance([ref]$clsid, [IntPtr]::Zero, 1, [ref]$iid, [ref]$ppv)
+```
+
+`scripts/test-excel-compat.ps1` performs this check as part of its provider
+preflight and prints the Office and MSOLAP versions it exercised, since every
+user runs a different Excel.
+
 Note that registering the provider is necessary but not sufficient: a
 registered MSOLAP that still fails with `0xC1030001` against *every* endpoint,
 including a known-good one such as eMondrian and even a closed port, is a

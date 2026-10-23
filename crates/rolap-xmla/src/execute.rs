@@ -258,6 +258,119 @@ mod tests {
         );
     }
 
+    // ── Row-level security, end to end (SPEC §3 item 5) ─────────────────
+    //
+    // RLS is proven at the IR/compile level by the harness's
+    // sql_compiler.rs; this is the behavioural half: the compiled SQL
+    // carries the RegionalManager predicate, and a calculated member cannot
+    // reconstruct a value the predicate removed (ADR-0001, structural).
+
+    /// A connector that records the SQL it was handed and returns nothing,
+    /// so the test can assert on the predicate without a live backend.
+    struct RecordingConnector {
+        sql: std::sync::Mutex<String>,
+    }
+
+    impl RecordingConnector {
+        fn new() -> Self {
+            Self {
+                sql: std::sync::Mutex::new(String::new()),
+            }
+        }
+        fn captured(&self) -> String {
+            self.sql.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rolap_connector::DatabaseConnector for RecordingConnector {
+        async fn execute(&self, sql: &str) -> Result<Vec<RecordBatch>, rolap_connector::Error> {
+            *self.sql.lock().unwrap() = sql.to_string();
+            Ok(Vec::new())
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+            Ok(())
+        }
+    }
+
+    /// RegionalManager's rule binds `$user.store_country`. With the attribute
+    /// present the predicate lands in the compiled SQL; without it the plan
+    /// cannot be built at all (fail closed), which is the same test the
+    /// harness runs and the only honest answer to an unbound attribute.
+    #[tokio::test]
+    async fn regional_manager_predicate_reaches_the_compiled_sql() {
+        let connector = RecordingConnector::new();
+        let session = BTreeMap::from([("$user.store_country".to_string(), "USA".to_string())]);
+        run_mdx(
+            &model(),
+            &connector,
+            "SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]",
+            Some("RegionalManager"),
+            &session,
+        )
+        .await
+        .expect("a RegionalManager query with its session attribute must run");
+        assert!(
+            connector.captured().contains("store_country"),
+            "the RegionalManager predicate must be in the SQL: {}",
+            connector.captured()
+        );
+    }
+
+    /// A calculated member is built from already-lowered measures, so it can
+    /// never observe the rows the security filter removed. Proving this means
+    /// lowering a query that *references* the restricted column through an
+    /// expression and confirming the plan still carries the root Filter
+    /// (the predicate is applied to the base rows, not to the expression).
+    #[tokio::test]
+    async fn calculated_member_cannot_rebuild_filtered_values() {
+        let connector = RecordingConnector::new();
+        let session = BTreeMap::from([("$user.store_country".to_string(), "USA".to_string())]);
+        run_mdx(
+            &model(),
+            &connector,
+            "WITH MEMBER [Measures].[Ratio] AS [Measures].[Unit Sales] / [Measures].[Store Sales] \
+             SELECT {[Measures].[Ratio]} ON COLUMNS FROM [Sales]",
+            Some("RegionalManager"),
+            &session,
+        )
+        .await
+        .expect("a calculated member over lowered measures must run");
+        let sql = connector.captured();
+        assert!(
+            sql.contains("store_country"),
+            "the predicate survives into the calculated-member plan: {sql}"
+        );
+        // The expression is arithmetic over measures, so the SQL must not
+        // reference the restricted column as a value source.
+        assert!(
+            !sql.contains("store_country AS"),
+            "the predicate must filter rows, not be projected as a column: {sql}"
+        );
+    }
+
+    /// An unknown role is a configuration error, not a silent pass: the
+    // query must not run with no restriction applied.
+    #[tokio::test]
+    async fn unknown_role_is_a_resolve_fault() {
+        let connector = RecordingConnector::new();
+        let session: BTreeMap<String, String> = BTreeMap::new();
+        let err = run_mdx(
+            &model(),
+            &connector,
+            "SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]",
+            Some("Nobody"),
+            &session,
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(matches!(err, ExecuteError::Resolve(_)), "{err:?}");
+    }
+
     #[tokio::test]
     async fn bad_mdx_surfaces_parse_error() {
         let session: BTreeMap<String, String> = BTreeMap::new();

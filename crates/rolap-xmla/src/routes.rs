@@ -371,6 +371,23 @@ async fn execute_handler(state: AppState, body: String, session: Option<String>)
     let started_at = chrono::Utc::now();
     let started = Instant::now();
 
+    // Row security. XMLA carries a `Roles` property on the Execute request
+    // (Power BI and Excel both send one), and the deployment default is the
+    // most privileged role a client can ask for — so an unset role means
+    // "no restriction", never "the RegionalManager predicate applies to
+    // everyone". A role the model does not define is a resolve fault, which
+    // is the right answer: it is a configuration error, not a silent pass.
+    //
+    // When the request names no role, the deployment's default applies:
+    // `ROLAP_XMLA_ROLE` restricts every client that asks for nothing, and
+    // an unset variable means admin. Request wins over environment: a
+    // client that explicitly asks for a role must not be silently
+    // downgraded to the deployment default (nor upgraded past it).
+    let role = resolve_role(
+        role_from_request(&body),
+        std::env::var("ROLAP_XMLA_ROLE").ok(),
+    );
+
     // Excel's connection test: MSOLAP sends an `Execute` with an empty
     // `<Statement>` to probe a new connection and expects an empty cellset,
     // not an error. The oracle answers 200 with
@@ -401,7 +418,7 @@ async fn execute_handler(state: AppState, body: String, session: Option<String>)
         &model,
         state.connector.as_ref(),
         &statement,
-        None,
+        role.as_deref(),
         &session_map,
         &state.limits,
         &query_id,
@@ -519,6 +536,71 @@ fn extract_restrictions(xml: &str) -> Vec<(&str, &str)> {
         rest = &rest[end + "</RestrictionList>".len()..];
     }
     out
+}
+
+/// Extract `<PropertyList><Name>..</Name><Value>..</Value></PropertyList>` pairs.
+///
+/// XMLA carries execution properties this way (Catalog, Format, Roles, …),
+/// and `Roles` is the only one the Execute path consumes: it is what lets a
+/// client ask for a specific role instead of the deployment's default. Both
+/// child elements are optional in the spec, so a missing one skips the entry
+/// rather than producing a half-built pair.
+fn extract_properties(xml: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<PropertyList>") {
+        rest = &rest[start + "<PropertyList>".len()..];
+        let end = match rest.find("</PropertyList>") {
+            Some(e) => e,
+            None => break,
+        };
+        let inner = &rest[..end];
+        let name = child_value(inner, "Name");
+        let value = child_value(inner, "Value");
+        if let (Some(name), Some(value)) = (name, value) {
+            out.push((name, value));
+        }
+        rest = &rest[end + "</PropertyList>".len()..];
+    }
+    out
+}
+
+/// Text of the first `<TAG>…</TAG>` child of `xml`.
+///
+/// `tag` cannot be borrowed from: the tag *name* may come from anywhere,
+/// while the returned text always borrows from `xml`, so it gets its own
+/// explicit lifetime (two input references and one output defeat elision).
+fn child_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(&xml[start..end])
+}
+
+/// The role the Execute request asked for, or `None`.
+///
+/// The XMLA property is spelled `Roles` in the spec, but a single-role
+/// client (and older Power BI builds) send `Role`, so both spellings are
+/// accepted case-insensitively. An empty value is treated as absent:
+/// `<Roles></Roles>` means "no role named", not "the empty role".
+fn role_from_request(xml: &str) -> Option<String> {
+    extract_properties(xml)
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("roles") || k.eq_ignore_ascii_case("role"))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|r| !r.is_empty())
+}
+
+/// Combine the request's role with the deployment default
+/// (`ROLAP_XMLA_ROLE`): request wins, environment fills in for a request
+/// that names none, and two absent values mean admin (no restriction).
+///
+/// Splitting the environment read out of this function keeps it a pure
+/// mapping: the tests do not mutate the process environment, which would
+/// race every other test in this binary that reads it.
+fn resolve_role(requested: Option<String>, deployment: Option<String>) -> Option<String> {
+    requested.or_else(|| deployment.filter(|r| !r.trim().is_empty()))
 }
 
 /// Map an ExecuteError to a SOAP fault + HTTP status.
@@ -1312,5 +1394,77 @@ mod tests {
     #[test]
     fn extract_restrictions_empty_when_absent() {
         assert!(extract_restrictions("<Discover/>").is_empty());
+    }
+
+    // ── Row security: the role an Execute runs under (SPEC §3 item 5) ──
+
+    fn execute_with_properties(properties: &str) -> String {
+        format!("<Execute><Command><Statement>SELECT 1</Statement></Command><Properties>{properties}</Properties></Execute>")
+    }
+
+    #[test]
+    fn role_from_request_reads_the_roles_property() {
+        let body = execute_with_properties(
+            "<PropertyList><Name>Roles</Name><Value>RegionalManager</Value></PropertyList>",
+        );
+        assert_eq!(role_from_request(&body).as_deref(), Some("RegionalManager"));
+    }
+
+    /// Some clients spell it `Role`, and the XMLA spec is case-insensitive
+    /// about the name; both must land, or those clients silently run as
+    /// admin with the deployment default never applying.
+    #[test]
+    fn role_from_request_accepts_the_singular_spelling_and_any_case() {
+        let body = execute_with_properties(
+            "<PropertyList><Name>role</Name><Value>RegionalManager</Value></PropertyList>",
+        );
+        assert_eq!(role_from_request(&body).as_deref(), Some("RegionalManager"));
+        let body = execute_with_properties(
+            "<PropertyList><Name>ROLES</Name><Value> RegionalManager </Value></PropertyList>",
+        );
+        assert_eq!(
+            role_from_request(&body).as_deref(),
+            Some("RegionalManager"),
+            "surrounding whitespace must not become part of the role name"
+        );
+    }
+
+    /// An empty value names no role, and "the empty role" is not a thing:
+    /// falling through to the deployment default is the honest reading.
+    #[test]
+    fn role_from_request_treats_an_empty_value_as_absent() {
+        let body = execute_with_properties(
+            "<PropertyList><Name>Roles</Name><Value>   </Value></PropertyList>",
+        );
+        assert_eq!(role_from_request(&body), None);
+        assert_eq!(
+            role_from_request("<Execute><Statement>SELECT 1</Statement></Execute>"),
+            None
+        );
+    }
+
+    /// The deployment default (`ROLAP_XMLA_ROLE`) restricts requests that
+    /// name no role; unset means admin. A request that names a role must
+    /// never be silently replaced by the environment value.
+    #[test]
+    fn resolve_role_prefers_the_request_then_the_deployment_default() {
+        let admin = resolve_role(None, None);
+        assert_eq!(admin, None, "no role anywhere means no restriction");
+
+        let deployed = resolve_role(None, Some("RegionalManager".to_string()));
+        assert_eq!(deployed.as_deref(), Some("RegionalManager"));
+
+        let requested = resolve_role(
+            Some("SalesManager".to_string()),
+            Some("RegionalManager".to_string()),
+        );
+        assert_eq!(
+            requested.as_deref(),
+            Some("SalesManager"),
+            "the client's explicit role must win over the deployment default"
+        );
+
+        // A blank environment value is as good as unset.
+        assert_eq!(resolve_role(None, Some("  ".to_string())), None);
     }
 }

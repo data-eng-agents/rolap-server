@@ -1,126 +1,251 @@
-# PLAN.md — Phase 3: ClickHouse execution (the MVP)
+# PLAN.md — Phase 3 closeout: Excel → ClickHouse, live
 
-This is the actionable build plan for Phase 3 (`docs/ROADMAP.md`): the
-full query path `MDX → OLAP IR → Relational IR → ClickHouse SQL → Arrow
-→ Cellset → MDDataSet`, served over `/xmla` to a live Excel PivotTable,
-with DuckDB as the second compiler target. For what "done" means, see
-[`SPEC.md`](SPEC.md).
+This is the actionable work list for **finishing** Phase 3 (`docs/ROADMAP.md`,
+`SPEC.md`). The query path itself is built; what is missing is the proof that
+a real Excel PivotTable can drive it against ClickHouse, plus the governance
+and corpus gaps that `SPEC.md` §3 still lists as unmet.
 
-Read first: `AGENTS.md` (§0 environment; ADR-0005 consolidation),
-`docs/ARCHITECTURE.md` §3.5–§3.8, `docs/SPEC.md` §2 (esp. 6–8, 10–12),
-`docs/TESTING.md` §4 + "Phase 3 acceptance test",
-`crates/rolap-test-harness/PLAN.md`.
+The single outcome that ends this plan:
 
-## Current state (honest inventory, 2026-09-27)
+> Open Excel → Data → From Analysis Services → `http://localhost:8081/xmla`
+> (user/password from `ROLAP_USERNAME`/`ROLAP_PASSWORD`) → pick catalog
+> `FoodMart`, cube `Sales` → drag `Time.Year` to Rows and `Unit Sales` to
+> Values → the PivotTable renders, and its numbers equal the same aggregate
+> run directly in ClickHouse.
+
+Everything below is ordered by what blocks that outcome. Tasks are written to
+be test-first per `AGENTS.md`: the failing test (or the recorded wire
+conversation) lands before the code that satisfies it.
+
+## Current state (honest inventory, 2026-10-23)
 
 | Piece | Status |
-|-------|--------|
-| `rolap-mdx` | Full v1 parser, 41 tests green |
-| `rolap-ir` (OLAP) | Types + resolver + ADR-0001 injection, 25 tests green |
-| `rolap-ir` (Relational) | Stub (`RelNode::{Join,Aggregate,Filter}` with `String` placeholders, `lower()` unimplemented) |
-| `rolap-semantic` | Complete (Phase 1) |
-| `rolap-sql` | Stub (`NotImplemented` error only) |
-| `rolap-connector` | Trait + 4 config scaffolds; `execute` returns `NotImplemented` |
-| `rolap-xmla` | Stub (`NotImplemented` error only) |
-| `rolap-server` | Health stub + Turso open (needs C toolchain — CI-only build) |
-| `rolap-governor` / `rolap-cache` | Stubs |
-| `rolap-cli` | Command tree parses, all stubs |
-| `test-workspace/` | Live env, 36 tests green (incl. 16 `mdx_ir`) |
-| `crates/rolap-test-harness` | Runs vs live stack (ADR-0005); `compat_*` ignored, 6 goldens committed |
+|---|---|
+| `rolap-mdx` | Full v1 parser, tests green |
+| `rolap-ir` (OLAP + lowering) | Real `RelNode`/`Expr`, security predicate injection (ADR-0001), seeds green |
+| `rolap-sql` | ClickHouse + DuckDB dialects compile all 16 seeds |
+| `rolap-connector` | ClickHouse native (Arrow), DuckDB ADBC; Doris/StarRocks `NotImplemented` |
+| `rolap-xmla` | Discover (incl. `MDSCHEMA_CATALOGS`, `DISCOVER_*`), Execute, cellset, MDDataSet, MSOLAP session protocol |
+| `rolap-server` | `/xmla` + control plane behind Basic Auth, `query_log` sink, hot model reload |
+| `rolap-governor` | `Limits` + `check_cardinality`/`execute_with_timeout` exist, **not wired into the request path** |
+| `rolap-cli` | `explain`/`query` implemented; lifecycle/management commands still stubs |
+| `compat_*` corpus | 4 captured MDX cases, **1 un-ignored**; no RLS case |
+| DuckDB | Compiles the corpus; **executes nothing** (sample DB is not FoodMart-shaped) |
+| Real Excel | **Blocked on this machine**: MSOLAP `CoCreateInstance` fails `0xC1030001` (`docs/EXCEL-PROVIDER-0xC1030001.md`); no live PivotTable has ever been produced |
 
-## Steps
+Uncommitted at plan time: the MSOLAP handshake work (session headers, empty
+`Execute`, catalogs rowsets, SOAP auth rejections) — `rolap-xmla` 67 tests and
+`rolap-server` 58 tests pass, `cargo fmt` does not. That is T1.
 
-### Step 3.0 — Deps + module setup
+## Tasks
 
-1. `rolap-sql/Cargo.toml`: `rolap-ir`, `rolap-semantic`, `rolap-connector` (path) + `thiserror`, `serde`.
-2. `rolap-connector/Cargo.toml`: `clickhouse-arrow = "0.2"` (native ClickHouse), `adbc_core`/`adbc_driver_manager` (DuckDB; versions matching `test-workspace` — 0.22, not the spec's broken-on-Windows 0.21).
-3. `rolap-xmla/Cargo.toml`: `axum`, `quick-xml`, `arrow`, `rolap-mdx`, `rolap-ir`, `rolap-semantic`, `rolap-sql`, `rolap-connector`, `tokio`, `tracing`.
-4. `rolap-server`: no new deps (wires existing crates); `rolap-cli`:ditto.
-5. `rolap-governor`: `tokio` (timeouts/cancellation) — already a dep? verify.
-6. Module layout: `rolap-ir`: `rel.rs` (Relational IR) alongside `olap.rs`; `rolap-sql`: `lib.rs` + `clickhouse.rs` + `duckdb.rs` + `capabilities` re-export from connector; `rolap-xmla`: `lib.rs` + `discover.rs` + `execute.rs` + `cellset.rs` + `mddataset.rs` + `routes.rs`; `rolap-server`: `main.rs` + `pipeline.rs` (shared MDX→MDDataSet fn used by server AND `rolap explain`).
+### T1 — Land the MSOLAP handshake work (blocking everything Excel)
 
-- **Exit criterion:** `cargo check --workspace` (minus turso-gated crates locally; full on CI) green with new deps.
+**Why:** the session protocol, the empty-`Statement` cellset and the
+`MDSCHEMA_CATALOGS`/`DISCOVER_*` rowsets are what let Excel's connection wizard
+get past "cannot obtain a list of databases". They are implemented and tested
+individually but not committed, and three things must be fixed first.
 
-### Step 3.1 — Relational IR + lowering (`rolap-ir`)
+1. `cargo fmt` clean. Currently fails in `crates/rolap-server/src/auth.rs`
+   (~106, ~400, ~434) and `scripts/verify.ps1` gates on it.
+2. Remove the `TEMP(diagnosis)` macro in `crates/rolap-xmla/src/routes.rs`
+   (~213). It buffers the **whole response** with
+   `to_bytes(..., usize::MAX)` to log 300 characters — doubles memory per
+   request and defeats streaming. Replace with a status-only log that does not
+   touch the body.
+3. Restrict session detection to the SOAP `<Header>` block. Today
+   `session_header()` matches `BeginSession` and `SessionId="…"` anywhere in
+   the body, including inside the MDX `<Statement>`: a query containing that
+   text would be answered with a bogus session. Still stateless (ids are
+   minted/echoed, never stored).
 
-Replace the `String`-placeholder `RelNode` with real expression types:
-`Rel { Scan, Join { left, right, keys }, Filter { predicate }, Aggregate { group_by, measures }, Project, Limit }` + `Expr` (column refs, literals, binary ops, aggregate calls) + `Sort` (for Order/TopCount).
+**Tests:**
+- one scripted **handshake sequence** test: `BeginGetSessionToken` →
+  `BeginSession` → `DISCOVER_DATASOURCES` → `MDSCHEMA_CATALOGS` →
+  `MDSCHEMA_CUBES` → `DISCOVER_PROPERTIES` → empty `Execute`, asserting each
+  response carries the session header the client needs and no fault;
+- an MDX statement containing `BeginSession` does **not** produce a session
+  header;
+- a large cellset is not copied by the logging path (assert the macro is gone;
+  the regression is structural, not numeric).
 
-`lower(olap: &OlapIr, model: &SemanticModel) -> Result<RelNode>`:
-- `CubeScan` → `Scan` of fact table (grain comment carried for EXPLAIN).
-- `MemberSet` → joins (fact ⋈ dims on `join` metadata) + filters (member equality on level columns) + grouping sets per axis.
-- `TopK`/`Order` → `Sort` + `Limit`.
-- `CalculatedMember` → expression over already-lowered measures (never sees base rows the security filter removed — ADR-0001 preserved structurally: `Filter` lowers outermost).
-- Security `Filter` lowers to the outermost `Filter` node (predicate expression from `rbac::Predicate`).
+**Exit:** `cargo fmt --check`, `cargo test -p rolap-xmla -p rolap-server` green;
+squashed into one commit with the diagnostic note in the message.
 
-- Test-first: unit tests lowering each seed IR shape (reuse `crates/rolap-ir/tests/resolve_seed.rs` snapshots as inputs).
-- **Exit criterion:** every seed OLAP IR lowers without error; lowering snapshot tests committed.
+### T2 — Wire the governor into every query (SPEC §1.5 item 18, §3 item 6)
 
-### Step 3.2 — SQL compiler (`rolap-sql`)
+**Why:** `rolap-governor` is a dependency of `rolap-server` that nothing calls.
+v1 requires a max execution time and a max crossjoin cardinality, with
+cancellation plumbed through `execute`/`cancel`, and it must be *demonstrable*
+on an adversarial crossjoin.
 
-`compile(rel: &RelNode, backend: &str, caps: &Capabilities) -> Result<String>`:
-- ClickHouse: quoted identifiers, `uniqExact` iff `exact_distinct_count` else `uniq`, Date/Decimal literal formats, `LIMIT`/`ORDER BY` placement, JOIN syntax.
-- DuckDB: standard SQL equivalents (`count(DISTINCT ...)`, double-quoted idents). Same `RelNode` in, dialect out — any divergence is a dialect rule, never a fork of the IR.
-- `EXPLAIN` shape: compiled SQL + backend + capabilities used (consumed by `rolap explain` and the Management UI later).
+**Where:** `rolap_xmla::execute::run_mdx` is the single choke point (server,
+CLI, tests). Add `Limits` to the call (parameter or a small `QueryOptions`
+struct), then:
 
-- Test-first: `crates/rolap-test-harness/tests/sql_compiler.rs` placeholders become real assertions on `compile()` output (string contains, per backend). Plus `rolap-sql` unit tests per rule.
-- **Exit criterion:** all 16 seed IRs compile for ClickHouse AND DuckDB; compiler tests green.
+- `rolap_governor::check_cardinality(&plan.root, &limits)` **before** `execute`,
+  mapping `CrossjoinCardinality` to a new `ExecuteError::Governance`;
+- run the connector under `tokio::time::timeout(limits.max_execution_time, …)`
+  and on expiry call `connector.cancel(query_id)` best-effort;
+- carry a real query id into execution. The trait's `execute(&str)` mints the
+  ClickHouse `Qid` internally, so `cancel` cannot target it. Extend the trait
+  with `execute_with_id(&self, sql, query_id: Option<&str>)` (default impl
+  forwards to `execute`) and have `ClickHouseConnector` use the supplied id;
+  `rolap_xmla` mints one per request and passes it.
+- limit values from env (`ROLAP_MAX_EXECUTION_SECS`, default 30;
+  `ROLAP_MAX_CROSSJOIN_CARDINALITY`, default 1_000_000) with `Limits::default()`
+  as the fallback.
 
-### Step 3.3 — Real connectors (`rolap-connector`)
+**Tests (all in `rolap_xmla`, no live backend):**
+- a fake connector that sleeps → `Governance::Timeout`, `cancel` observed with
+  the same query id;
+- a plan whose branch count exceeds the limit → `Governance::Cardinality`, and
+  the connector is **never** called;
+- a fake connector that returns immediately → governor does not change the
+  result;
+- `rolap_governor` keeps its existing cap tests and gains one for the
+  request-id path.
 
-- `ClickHouseConnector::execute`: native `clickhouse-arrow` client → `Vec<RecordBatch>`. Endpoint/user/db from config; `cancel` wired to client cancellation.
-- `DuckDBConnector::execute`: ADBC (`duckdb_adbc_init` entrypoint, mutex-serialized like the harness — see `test-workspace/README.md`).
-- Doris/StarRocks stay `NotImplemented` (Phase 4/post-v1).
-- Tests: ignored live smokes (already exist) + unit tests with config validation.
+**Exit:** governor cap demonstrably trips (SPEC §3 item 6) and the failure is
+an XMLA fault, never a truncated cellset.
 
-- **Exit criterion:** ignored smokes verified manually once each against `test-workspace` cluster; unit green.
+### T3 — Row-level security, end to end (SPEC §3 item 5)
 
-### Step 3.4 — Cellset + MDDataSet (`rolap-xmla`)
+**Why:** RLS is proven at IR/compile level only. The acceptance test is
+behavioural: `RegionalManager`'s cellset omits other regions *and the query
+succeeds*.
 
-- `cellset.rs`: Arrow `RecordBatch`es + resolved axes → cellset (axis tuples × cell ordinals, `NON EMPTY` respected — empty cells omitted exactly as eMondrian emits).
-- `mddataset.rs`: cellset → XMLA `MDDataSet` XML (axes, slicer, cell data with `FmtValue`/`Value` typing). Golden-tested against `test-workspace` eMondrian snapshots — byte-shape compatibility where Excel is picky (tuple ordering, ordinal layout).
-- `discover.rs`: `MDSCHEMA_CUBES`/`MEASURES`/`DIMENSIONS`/`HIERARCHIES`/`LEVELS`/`MEMBERS` from `SemanticModel`.
-- `execute.rs`: MDX statement → full pipeline (parse/resolve/lower/compile/execute/cellset/encode).
-- `routes.rs`: axum `POST /xmla` SOAP dispatch (Discover vs Execute), fault mapping (incl. `Unauthorized` → credential prompt shape).
+**How:** add a `compat_rls_regional_manager` case to
+`crates/rolap-test-harness/tests/xmla_compat.rs` that executes a
+`Store.State`-by-measure query as `RegionalManager` against `rolap-server` and
+asserts only `USA`-region members appear, plus a unit test in `rolap-xmla` with
+a recording fake connector asserting the compiled SQL contains the predicate
+and that a calculated member cannot rebuild the filtered value (ADR-0001).
+The role must be passed from the request, not hard-coded: add an optional
+`role` to the Execute path (XMLA `Roles`/`Role` property) and default to
+admin only when `ROLAP_XMLA_ROLE` is unset.
 
-- Test-first: unit tests with fixture Arrow batches → expected MDDataSet XML (insta snapshots).
-- **Exit criterion:** `cargo test -p rolap-xmla` green.
+**Exit:** a non-admin Execute returns filtered cells; an unbound session
+attribute still fails closed.
 
-### Step 3.5 — Server wiring + `rolap explain`/`query`
+### T4 — Grow the compatibility corpus (SPEC §1.6 item 20)
 
-- `rolap-server/pipeline.rs`: `run_mdx(mdx, role, model, backend) -> MDDataSet` — the single function the route, CLI, and tests share.
-- `main.rs`: `/xmla` route + existing `/healthz`; model loaded from YAML path (env/flag); backend selection (ClickHouse default, DuckDB flag).
-- `rolap-cli`: `explain <mdx>` (print compiled SQL without executing — SPEC §2.12), `query <mdx>` (run, print cell table). Other commands stay stubs.
-- Minimal governor enforcement (ARCHITECTURE risk table: ships in v1): max execution time (tokio timeout around execute), max crossjoin cardinality (checked during lowering/materialization), cancellation token plumbed through `execute`/`cancel`. Resource pools → Phase 5.
-- Cache: L0 process-local schema cache only (Phase 3 scope; L1 members iff free, else Phase 5 — record the call in code).
+**Why:** 16 seed MDX files, 4 `capture_*`, 1 un-ignored `compat_*`. The corpus
+is the acceptance bar, and it is thin.
 
-- **Exit criterion:** `cargo run -p rolap-server` serves `/xmla`; `rolap explain` prints SQL for a seed query; governor caps demonstrably trip on an adversarial crossjoin (test).
+**How (per case, never en masse):**
+- extend `xmla_compat.rs`'s `SEED_PATHS`-driven loop with a `compat` mode that
+  runs each seed against both servers and compares normalized MDDataSet;
+- add the missing `capture_mdx!` cases so every seed has an eMondrian golden
+  (`cargo insta review` locally, goldens committed);
+- un-ignore `compat_crossjoin_year_product` first, then one seed at a time as
+  each passes; any failure is a real bug, recorded in the commit message, not
+  silenced.
 
-### Step 3.6 — `compat_*` un-ignoring + DuckDB corpus run
+**Exit:** all un-ignored `compat_*` pass against the live stack; the ignored set
+is empty or explicitly justified per case.
 
-- In `crates/rolap-test-harness/tests/xmla_compat.rs`, remove `#[ignore]` case by case as each MDX shape passes against `rolap-server` (per `How-To-Test.md` §4 — never un-ignore en masse).
-- Same 16 seed queries compile + execute against DuckDB (corpus-driven backend-agnosticism proof): extend the harness with a DuckDB-target run reusing goldens where values coincide, structural assertions where fixtures differ (FoodMart vs synthetic DuckDB data — cf. `docs/TESTING.md` §3).
-- **Exit criterion:** every un-ignored `compat_*` passes; DuckDB run documented per case.
+### T5 — DuckDB executes the corpus (SPEC §1.6 item 21)
 
-### Step 3.7 — Excel end-to-end (the demo)
+**Why:** today the DuckDB proof is compile-only because the sample database is
+not FoodMart-shaped. Compilation is not backend-agnosticism; execution is.
 
-- Point Excel at `http://localhost:8080/xmla` (rolap-server, NOT eMondrian): browse fields, build PivotTable (Year/Quarter × measures), verify values vs ClickHouse aggregates.
-- Extend `test-workspace/scripts/refresh-excel.ps1` (or a `refresh-excel-rolap.ps1` variant) to build the workbook against rolap-server; verification compares pivot totals to ClickHouse ground truth (same PASS/FAIL pattern).
-- Capture the Excel-generated MDX for at least one interaction back into the corpus (Phase 0 debt payment — real client traffic, not hand-authored).
+**How:** build a FoodMart-shaped DuckDB file (`sales_fact_1997` + dimensions,
+same column names as `test-workspace/sample-data/foodmart/clickhouse`) in
+`test-workspace/scripts`; point `ROLAP_DUCKDB_SAMPLE` at it; add
+`duckdb_corpus_executes` asserting structural equality (row/column counts,
+totals) against the same MDX compiled for DuckDB. No goldens shared with
+eMondrian — different fixture, structural assertions per `docs/TESTING.md` §3.
 
-- **Exit criterion:** TESTING.md acceptance test green + a human-built PivotTable against rolap-server showing correct numbers (screenshot or recorded values in the commit message).
+**Exit:** a seed MDX parses → resolves → lowers → compiles → **executes** on
+DuckDB and returns the expected totals.
+
+### T6 — Prove the Excel wire conversation without Excel
+
+**Why:** real Excel is blocked by a broken MSOLAP provider on this machine
+(`0xC1030001`, reproduces against eMondrian and a closed port). Waiting for
+Excel to validate the server is not acceptable; the conversation must be
+testable before a PivotTable ever opens.
+
+**How:** add `scripts/test-excel-wire.ps1` (or extend
+`test-excel-compat.ps1` with a `-Wire` mode) that replays the exact request
+sequence MSOLAP sends, captured 2026-10-08:
+`BeginGetSessionToken` → `BeginSession` → `DISCOVER_DATASOURCES` →
+`DISCOVER_SCHEMA_ROWSETS` → `MDSCHEMA_CATALOGS` → `MDSCHEMA_CUBES` →
+`MDSCHEMA_MEASURES`/`DIMENSIONS`/`HIERARCHIES`/`LEVELS` → `DISCOVER_PROPERTIES`
+→ empty `Execute` → a PivotTable-shaped MDX from the corpus. Assert HTTP 200,
+the session header, and the rowsets Excel needs, with an XML parser (not
+substring matching). Run with real Basic Auth against a live `rolap-server`
+and ClickHouse.
+
+**Exit:** one command proves the whole handshake against the real stack, and
+the output names each step `PASS`/`FAIL`. This is the proxy for Excel until
+T7.
+
+### T7 — A real Excel PivotTable (SPEC §1.6 item 22 — the demo)
+
+**Two sub-steps, in order:**
+
+1. **Get a working MSOLAP provider.** Only the Office-bundled
+   `16.0.139.29` is present, and its class factory fails. Install the
+   standalone *Microsoft Analysis Services OLE DB Provider* (SQL Server feature
+   pack, `SQL_AS_OLEDB.msi`, 17.x), which registers its own CLSID/DLL
+   independent of the Office payload. Re-run the `CoCreateInstance` probe from
+   `docs/EXCEL-PROVIDER-0xC1030001.md`; it must return `S_OK` before anything
+   else is debugged.
+2. **Build the PivotTable** against `http://localhost:8081/xmla` with the
+   Basic Auth credentials, `FoodMart` / `Sales`, Year on rows, `Unit Sales` on
+   values. Record the rendered values, then run the same aggregate directly
+   against ClickHouse (`clickhouse-client`/HTTP) and compare. Capture the
+   Excel-generated MDX from the log (`target: "xmla"`, `Statement=…`) into
+   `test-workspace/tests/mdx/` as a real-client case, then add it to T4's
+   corpus.
+
+If the machine still cannot activate the provider, the honest fallback is to
+run this one leg on another machine (VM with Office/Win11, or a Windows CI
+runner with Excel) and commit the recorded MDX + values. The plan does not
+claim item 22 is met until a human has seen the PivotTable.
+
+**Exit:** screenshot/recorded values in the merge commit, Excel MDX added to
+the corpus, `scripts/test-excel-compat.ps1` green end to end.
+
+### T8 — Final gate and documentation truth
+
+- `scripts/verify.ps1` green (fmt, clippy, Rust tests, `vue-tsc`, front-end
+  tests, build, Playwright).
+- `docs/USER-JOURNEYS.md` #63 and `docs/TESTING.md` updated with the live
+  result; `docs/EXCEL-PROVIDER-0xC1030001.md` gains a resolution/notes section
+  if a provider was installed.
+- `docs/ROADMAP.md` Phase 3 marked complete with the link to the demo.
+
+## Ordering and dependencies
+
+```
+T1 ──► T2 ──► T3 ──► T4 ──► T7
+        │            ▲      ▲
+        └──► T5 ─────┘      │
+T6 ─────────────────────────┘
+```
+
+T1 and T2 are independent of the live stack (fast, unit-tested). T3–T6 need
+`test-workspace` up (ClickHouse + eMondrian + FoodMart). T7 needs the machine
+fix, and nothing in the repo can substitute for it.
+
+## Risks
+
+- **MSOLAP 0xC1030001** is external to the repo and may not be fixable on this
+  machine. Mitigation: T6 proves the conversation, T7 runs wherever the
+  provider works, and the plan does not pretend Excel is verified until it is.
+- **Governor cancellation** changes a trait every connector and test implements.
+  Mitigation: default method body forwards to `execute`, so only ClickHouse
+  opts in; `rolap_governor` tests the id plumbing with a fake.
+- **Corpus un-ignoring** surfaces real ordinal/shape bugs late. Mitigation:
+  un-ignore one case per commit, never en masse (per `How-To-Test.md` §4).
+- **DuckDB fixture drift**: a FoodMart-shaped DuckDB DB adds a second fixture
+  to keep in sync. Mitigation: generate it from the same loader input as
+  ClickHouse, in `test-workspace/scripts`, checked in as reproducible SQL.
 
 ## Explicitly not in this phase
 
-- Doris connector (Phase 4), StarRocks (post-v1).
-- Power BI/DAX/Tabular (Phase 6). Full MDX surface beyond v1 grammar.
-- L2/L3 caches, resource pools, HA/SSO/audit sinks, Management UI, TMSL, write ops (Phase 5).
-- `tests/compat_corpus/` mitmproxy captures beyond Step 3.7's Excel session (ongoing Phase 0 track).
-
-## Ordering risks
-
-- **Cellset ordinal bugs** — the #1 Excel-compat killer. Every ordinal/layout decision gets a golden test against eMondrian snapshots before Excel ever opens.
-- **Capability drift** — any new `Capabilities` flag needs both dialect rules + a compiler test the same day.
-- **Security regression** — every `compat_*` un-ignore re-runs the RegionalManager case; the root-`Filter` assertion from Phase 2 stays in the pipeline tests.
-- **Scope pull toward server polish** (auth, UI, packaging) — v1 needs Basic Auth only; everything else is Phase 5. Say no.
-- **Turbo-tax of turso** — server/audit builds need C toolchain; local Windows dev uses `--exclude` baselines, CI is the full-workspace gate (established Phase 1).
+Same as before: Doris (Phase 4), Power BI/DAX (Phase 6), L2/L3 caches, resource
+pools, HA/SSO, Management UI beyond the existing control plane.

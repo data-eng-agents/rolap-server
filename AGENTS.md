@@ -305,6 +305,21 @@ Raw commands still work; the prefix for Rust is
 `cargo test --workspace` needs `-j 2` here or rustc-LLVM runs out of memory on
 `rolap-test-harness`.
 
+- **Never pipe cargo output through a PowerShell pipeline cmdlet** (`...
+  | Select-Object -Last 8`, `| Select-String`, ...). The agent tool aborts on
+  those pipelines at least some of the time — observed repeatedly on
+  2026-10-08 with `cargo test -p rolap-xmla` — so a passing build reports
+  "Tool execution aborted" and looks like a failure. **The safe pattern
+  (Out-File to a temp file, then read it):**
+
+  ```powershell
+  cargo test -p rolap-xmla 2>&1 | Out-File -FilePath "$env:TEMP\out.txt" -Encoding utf8
+  Get-Content "$env:TEMP\out.txt" | Select-Object -Last 5
+  ```
+
+  Same for `cargo clippy`, `cargo check`, `cargo build` and `docker logs`.
+  Non-cargo commands (curl, docker ps, plain `cargo fmt`) pipe fine.
+
 ### Driving the real app (Orca computer-use)
 
 Playwright proves the frontend against a **mocked** IPC layer. It therefore

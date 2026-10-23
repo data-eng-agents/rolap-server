@@ -186,55 +186,210 @@ pub async fn handle_xmla(
         .unwrap_or("")
         .trim_matches('"');
 
+    // Log what the client asked for. The handler has no other logging, so a
+    // rejection here is otherwise invisible - MSOLAP reports "Bad Request"
+    // while the server log shows nothing after the authenticated request.
+    let detail = if action.contains("Discover") {
+        format!(
+            "RequestType={}",
+            extract_tag(&body, "RequestType").unwrap_or_default()
+        )
+    } else if action.contains("Execute") {
+        let stmt = extract_tag(&body, "Statement").unwrap_or_default();
+        format!("Statement={}", &stmt[..stmt.len().min(120)])
+    } else {
+        String::new()
+    };
+    tracing::info!(
+        target: "xmla",
+        soap_action = %action,
+        detail = %detail,
+        body_head = %body.chars().take(1200).collect::<String>(),
+        "xmla request"
+    );
+
+    let session = session_header(&body);
+
     if action.contains("Discover") {
-        return discover_handler(state, body).await;
+        let resp = discover_handler(state, body, session).await;
+        return log_response(resp, action);
     }
     if action.contains("Execute") {
-        return execute_handler(state, body).await;
+        let resp = execute_handler(state, body, session).await;
+        return log_response(resp, action);
     }
-
     Response::builder()
         .status(StatusCode::BAD_REQUEST)
         .header(header::CONTENT_TYPE, "text/xml")
         .body(Body::from(soap::fault(
             "XMLA",
             &format!("Unsupported SOAPAction: {action}"),
+            session.as_deref(),
         )))
         .unwrap()
 }
 
-async fn discover_handler(state: AppState, body: String) -> Response<Body> {
+/// Log the response status **without touching the body**.
+///
+/// An earlier diagnostic version drained every response through
+/// `to_bytes(..., usize::MAX)` to log a 300-character head. That copied the
+/// entire MDDataSet for each request (doubling peak memory on a large cellset)
+/// and made the logging path the most expensive part of a query. Status is the
+/// part that answers "did the client get an answer", and it is free.
+fn log_response(resp: Response<Body>, action: &str) -> Response<Body> {
+    tracing::info!(
+        target: "xmla",
+        soap_action = %action,
+        response_status = %resp.status(),
+        "xmla response"
+    );
+    resp
+}
+
+/// Microsoft XMLA session protocol (MSOLAP).
+///
+/// MSOLAP opens every connection with the Microsoft session extension:
+/// `<BeginGetSessionToken>` then `<BeginSession>`, both carried in the SOAP
+/// header of an empty-statement `Execute`, and it *requires* the matching
+/// answer - `<SessionToken>` / `<Session SessionId=…>` - or
+/// `PCXMLAClient::BeginSession` throws "Internal error" and the user cannot
+/// connect at all. Captured live 2026-10-08 from the real Excel connection
+/// dialog (request bodies in the app log); eMondrian does not implement the
+/// extension, which is why Excel never worked against it either on that
+/// machine, and why this is the only server in the stack that can.
+///
+/// The server is stateless by design (module docs), so ids are minted per
+/// request and never stored: what the protocol needs is a consistent,
+/// echoed id, not affinity. A request that already carries a `SessionId`
+/// gets the same one back verbatim, because a changed id reads to MSOLAP as
+/// a session that moved under it. Clients that send none of this (the
+/// desktop app, the harness) get no session header at all.
+///
+/// Only the SOAP `<Header>` is inspected. Scanning the whole envelope would
+/// let the MDX `<Statement>` open a session by containing the word
+/// `BeginSession`, which is user-controlled text.
+fn session_header(body: &str) -> Option<String> {
+    const MSXMLA: &str = "http://schemas.microsoft.com/analysisservices/2003/xmla";
+    const SESSION_NS: &str = "urn:schemas-microsoft-com:xml-analysis";
+    let header = soap_header(body)?;
+    if header.contains("BeginGetSessionToken") {
+        return Some(format!(
+            r#"<SessionToken xmlns:msxmla="{MSXMLA}">{}</SessionToken>"#,
+            uuid::Uuid::new_v4()
+        ));
+    }
+    if header.contains("BeginSession") {
+        return Some(format!(
+            r#"<Session xmlns="{SESSION_NS}" SessionId="{}"/>"#,
+            uuid::Uuid::new_v4()
+        ));
+    }
+    extract_session_id(header)
+        .map(|id| format!(r#"<Session xmlns="{SESSION_NS}" SessionId="{id}"/>"#))
+}
+
+/// Contents of the SOAP `<Header>` element, whichever prefix the client used.
+///
+/// Hand-rolled rather than parsed because the envelope may be a fragment in
+/// tests and because the only client that sends a header is MSOLAP; the
+/// permissive prefix list covers `soap:`, `SOAP-ENV:` and a default namespace.
+fn soap_header(body: &str) -> Option<&str> {
+    for (open, close) in [
+        ("<soap:Header", "</soap:Header>"),
+        ("<SOAP-ENV:Header", "</SOAP-ENV:Header>"),
+        ("<Header", "</Header>"),
+    ] {
+        let Some(start) = body.find(open) else {
+            continue;
+        };
+        let Some(tag_end) = body[start..].find('>').map(|i| start + i) else {
+            continue;
+        };
+        let content_start = tag_end + 1;
+        let Some(end) = body[content_start..].find(close) else {
+            continue;
+        };
+        return Some(&body[content_start..content_start + end]);
+    }
+    None
+}
+
+/// Pull `SessionId="…"` out of the SOAP header.
+fn extract_session_id(header: &str) -> Option<&str> {
+    let needle = "SessionId=\"";
+    let start = header.find(needle)? + needle.len();
+    let end = header[start..].find('"')? + start;
+    Some(&header[start..end])
+}
+
+async fn discover_handler(
+    state: AppState,
+    body: String,
+    session: Option<String>,
+) -> Response<Body> {
     let request_type = extract_tag(&body, "RequestType").unwrap_or_default();
     let restrictions = extract_restrictions(&body);
     let model = state.model_snapshot();
+    let session = session.as_deref();
     match discover::rowset(&model, &request_type, &restrictions) {
         Ok(rowset) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/xml")
-            .body(Body::from(soap::discover_response(&rowset)))
+            .body(Body::from(soap::discover_response(&rowset, session)))
             .unwrap(),
         Err(e) => Response::builder()
-            .status(StatusCode::BAD_REQUEST)
+            // 200 with a SOAP fault, the same rule as the Execute faults
+            // below: a non-200 status is a transport error to MSOLAP and it
+            // never reads the fault, so an unsupported request type becomes
+            // "cannot obtain a list of databases" instead of a rowset the
+            // client can fall back from. eMondrian answers 200 for these too.
+            .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/xml")
-            .body(Body::from(soap::fault("XMLA", &e.to_string())))
+            .body(Body::from(soap::fault("XMLA", &e.to_string(), session)))
             .unwrap(),
     }
 }
 
-async fn execute_handler(state: AppState, body: String) -> Response<Body> {
+async fn execute_handler(state: AppState, body: String, session: Option<String>) -> Response<Body> {
     let statement = extract_tag(&body, "Statement").unwrap_or_default();
-    let session = std::collections::BTreeMap::new();
+    let session_map = std::collections::BTreeMap::new();
     // Minted before the query runs so it can be returned in a header on the
     // error path too, and so the response and the log row agree.
     let request_id = uuid::Uuid::new_v4();
     let started_at = chrono::Utc::now();
     let started = Instant::now();
+
+    // Excel's connection test: MSOLAP sends an `Execute` with an empty
+    // `<Statement>` to probe a new connection and expects an empty cellset,
+    // not an error. The oracle answers 200 with
+    // `<root xmlns="urn:schemas-microsoft-com:xml-analysis:empty"/>`; a
+    // fault here (of any HTTP shape) makes Excel report "Unable to connect
+    // to data source. Reason: Unable to locate database server", which is
+    // how this was captured 2026-10-08 - the real Excel dialog against this
+    // server, next to a live eMondrian comparison.
+    if statement.trim().is_empty() {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/xml")
+            .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string())
+            .body(Body::from(soap::execute_response(
+                EMPTY_ROOT,
+                session.as_deref(),
+            )))
+            .unwrap();
+    }
     // Snapshot the model and drop the lock BEFORE the await below: run_mdx
     // awaits the connector, and a guard held across it is !Send.
     let model = state.model_snapshot();
     let backend = Some(state.connector.name().to_string());
-    let outcome =
-        execute::run_mdx(&model, state.connector.as_ref(), &statement, None, &session).await;
+    let outcome = execute::run_mdx(
+        &model,
+        state.connector.as_ref(),
+        &statement,
+        None,
+        &session_map,
+    )
+    .await;
     // Recorded for successes and failures alike. A query that never compiled is
     // precisely the one you want in the log, and it has no `compiled_sql`.
     crate::audit::record(crate::audit::ExecuteAudit {
@@ -251,22 +406,22 @@ async fn execute_handler(state: AppState, body: String) -> Response<Body> {
     .await;
     match outcome {
         Ok(result) => {
-            let xml = soap::execute_response(&execute::encode_result(&result));
+            let xml = soap::execute_response(&execute::encode_result(&result), session.as_deref());
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/xml")
                 .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string());
             // The generated SQL rides in a header, never the body: Excel and
             // Power BI parse `<ExecuteResponse><return><root>` against the XMLA
-            // schema, and they ignore unknown response headers. Putting it in the
-            // body would risk the compatibility promise for no gain.
+            // schema, and they ignore unknown response headers. Putting it in
+            // the body would risk the compatibility promise for no gain.
             if let Some(sql) = result.sql.as_deref().filter(|s| !s.is_empty()) {
                 builder = builder.header(SQL_HEADER, crate::sqlheader::encode(sql));
             }
             builder.body(Body::from(xml)).unwrap()
         }
         Err(e) => {
-            let (status, fault) = fault_for(&e);
+            let (status, fault) = fault_for(&e, session.as_deref());
             Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "text/xml")
@@ -350,79 +505,122 @@ fn extract_restrictions(xml: &str) -> Vec<(&str, &str)> {
 }
 
 /// Map an ExecuteError to a SOAP fault + HTTP status.
-fn fault_for(err: &execute::ExecuteError) -> (StatusCode, String) {
+///
+/// Request-level errors (the MDX never ran: parse, resolve, lower) answer
+/// **200 with a SOAP fault**, not a 4xx/5xx transport status. MSOLAP turns
+/// any non-200 into a transport "Bad Request" dialog *before it can read the
+/// body*, so a fault carried behind a 400 is invisible to the client - the
+/// user gets "Bad Request" instead of "Failed to parse MDX: …". This is also
+/// what the eMondrian oracle does for the same request (verified live in
+/// `test-workspace/`). The eMondrian comparison and a reproduction of the
+/// Excel handshake are in the tests below.
+///
+/// Backend failures (compile/execute/materialize) keep 500: those are
+/// genuine server failures, and nothing about them is a client-side
+/// transport error to paper over.
+///
+/// `session` is the SOAP `<Header>` content from [`session_header`], carried
+/// on the fault so a session-opening request that fails still answers with
+/// its session header.
+fn fault_for(err: &execute::ExecuteError, session: Option<&str>) -> (StatusCode, String) {
     match err {
         execute::ExecuteError::Parse(m) => (
-            StatusCode::BAD_REQUEST,
-            soap::fault("XMLA", &format!("Failed to parse MDX: {m}")),
+            StatusCode::OK,
+            soap::fault("XMLA", &format!("Failed to parse MDX: {m}"), session),
         ),
         execute::ExecuteError::Resolve(m) => (
-            StatusCode::BAD_REQUEST,
-            soap::fault("XMLA", &format!("Failed to resolve: {m}")),
+            StatusCode::OK,
+            soap::fault("XMLA", &format!("Failed to resolve: {m}"), session),
         ),
         execute::ExecuteError::Lower(m) => (
-            StatusCode::BAD_REQUEST,
-            soap::fault("XMLA", &format!("Failed to lower: {m}")),
+            StatusCode::OK,
+            soap::fault("XMLA", &format!("Failed to lower: {m}"), session),
         ),
         execute::ExecuteError::Compile(m) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            soap::fault("XMLA", &format!("Failed to compile: {m}")),
+            soap::fault("XMLA", &format!("Failed to compile: {m}"), session),
         ),
         execute::ExecuteError::Execute(m) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            soap::fault("XMLA", &format!("Backend error: {m}")),
+            soap::fault("XMLA", &format!("Backend error: {m}"), session),
         ),
         execute::ExecuteError::Materialize(m) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            soap::fault("XMLA", &format!("Failed to materialize: {m}")),
+            soap::fault("XMLA", &format!("Failed to materialize: {m}"), session),
         ),
     }
 }
 
+/// Root element of an empty MDDataSet. The `xml-analysis:empty` namespace
+/// (with the companion namespaces the reference servers emit) is what MSOLAP
+/// expects from a successful `Execute` that has nothing to return.
+const EMPTY_ROOT: &str = r#"<root xmlns="urn:schemas-microsoft-com:xml-analysis:empty" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:EX="urn:schemas-microsoft-com:xml-analysis:exception"/>"#;
+
 /// SOAP envelope builders.
 pub mod soap {
     /// Wrap inner `<root>` content in a DiscoverResponse envelope.
-    pub fn discover_response(root: &str) -> String {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-<SOAP-ENV:Body>
-<DiscoverResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
+    ///
+    /// `session` is optional SOAP `<Header>` content (see `session_header`).
+    /// It is emitted only when the client asked for a session, so the
+    /// headerless envelope that plain clients see is unchanged.
+    pub fn discover_response(root: &str, session: Option<&str>) -> String {
+        envelope(
+            header(session),
+            &format!(
+                r#"<DiscoverResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
   <return>
     {root}
   </return>
-</DiscoverResponse>
-</SOAP-ENV:Body>
-</SOAP-ENV:Envelope>"#
+</DiscoverResponse>"#
+            ),
         )
     }
 
     /// Wrap inner `<root>` content in an ExecuteResponse envelope.
-    pub fn execute_response(root: &str) -> String {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-<SOAP-ENV:Body>
-<ExecuteResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
+    pub fn execute_response(root: &str, session: Option<&str>) -> String {
+        envelope(
+            header(session),
+            &format!(
+                r#"<ExecuteResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
   <return>
     {root}
   </return>
-</ExecuteResponse>
-</SOAP-ENV:Body>
-</SOAP-ENV:Envelope>"#
+</ExecuteResponse>"#
+            ),
         )
     }
 
     /// Build a SOAP fault.
-    pub fn fault(code: &str, message: &str) -> String {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">
-<SOAP-ENV:Body>
-<SOAP-ENV:Fault>
+    pub fn fault(code: &str, message: &str, session: Option<&str>) -> String {
+        envelope(
+            header(session),
+            &format!(
+                r#"<SOAP-ENV:Fault>
   <faultcode>{code}</faultcode>
   <faultstring>{message}</faultstring>
-</SOAP-ENV:Fault>
+</SOAP-ENV:Fault>"#
+            ),
+        )
+    }
+
+    /// `<Header>` element for the given session content; absent when there
+    /// is none, which keeps the envelope exactly as it was before the
+    /// Microsoft session protocol was supported.
+    fn header(session: Option<&str>) -> String {
+        session
+            .map(|inner| format!("<SOAP-ENV:Header>{inner}</SOAP-ENV:Header>"))
+            .unwrap_or_default()
+    }
+
+    /// XML declaration + envelope around a body, with the declaration and
+    /// encoding attribute exactly as the reference servers emit them.
+    fn envelope(header: String, body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+{header}
+<SOAP-ENV:Body>
+{body}
 </SOAP-ENV:Body>
 </SOAP-ENV:Envelope>"#
         )
@@ -432,24 +630,63 @@ pub mod soap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rolap_connector::Capabilities;
+    use rolap_semantic::SemanticModel;
+
+    struct FakeConnector;
+
+    #[async_trait::async_trait]
+    impl rolap_connector::DatabaseConnector for FakeConnector {
+        async fn execute(
+            &self,
+            _sql: &str,
+        ) -> Result<Vec<arrow::record_batch::RecordBatch>, rolap_connector::Error> {
+            Err(rolap_connector::Error::NotImplemented("fake"))
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+            Err(rolap_connector::Error::NotImplemented("fake"))
+        }
+    }
+
+    fn model() -> SemanticModel {
+        SemanticModel::load_str(
+            include_str!("../../../crates/rolap-ir/tests/fixtures/foodmart.yaml"),
+            "foodmart.yaml",
+        )
+        .unwrap()
+    }
 
     #[test]
     fn fault_shape() {
-        let f = soap::fault("XMLA", "bad");
+        let f = soap::fault("XMLA", "bad", None);
         assert!(f.contains("<faultcode>XMLA</faultcode>"), "{f}");
         assert!(f.contains("<faultstring>bad</faultstring>"), "{f}");
+        // No session asked for -> no <Header> element, plain client shape.
+        assert!(!f.contains("<SOAP-ENV:Header>"), "{f}");
+    }
+
+    #[test]
+    fn session_header_is_carried_on_a_fault() {
+        let f = soap::fault("XMLA", "bad", Some(r#"<Session SessionId="x"/>"#));
+        assert!(
+            f.contains(r#"<SOAP-ENV:Header><Session SessionId="x"/></SOAP-ENV:Header>"#),
+            "{f}"
+        );
     }
 
     #[test]
     fn discover_response_wraps_root() {
-        let r = soap::discover_response("<root/>");
+        let r = soap::discover_response("<root/>", None);
         assert!(r.contains("<DiscoverResponse"), "{r}");
         assert!(r.contains("<root/>"), "{r}");
     }
 
     #[test]
     fn execute_response_wraps_root() {
-        let r = soap::execute_response("<root/>");
+        let r = soap::execute_response("<root/>", None);
         assert!(r.contains("<ExecuteResponse"), "{r}");
         assert!(r.contains("<root/>"), "{r}");
     }
@@ -539,6 +776,505 @@ mod tests {
         assert_eq!(strip_cdata("<![CDATA[SELECT 1"), "<![CDATA[SELECT 1");
         assert_eq!(strip_cdata("plain"), "plain");
         assert_eq!(strip_cdata("<![CDATA[]]>"), "");
+    }
+
+    /// Excel's connection handshake ends with an `Execute` carrying an empty
+    /// `<Statement>`. MSOLAP answers any non-200 with a transport "Bad
+    /// Request" dialog before it parses the body, so a request-level MDX
+    /// error has to travel as a SOAP fault inside a 200 - exactly what the
+    /// eMondrian oracle does for the same request. Captured 2026-10-08 from
+    /// a live Excel session against a running server: the handshake reached
+    /// DISCOVER_PROPERTIES successfully, then aborted on that empty Execute,
+    /// which the user saw only as "Bad Request".
+    #[test]
+    fn request_level_mdx_errors_are_soap_faults_over_http_200() {
+        let (status, fault) = fault_for(
+            &execute::ExecuteError::Parse("found end of input".into()),
+            None,
+        );
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "MSOLAP never parses a fault carried behind a non-200"
+        );
+        assert!(fault.contains("Failed to parse MDX"), "{fault}");
+
+        for err in [
+            execute::ExecuteError::Resolve("no such cube".into()),
+            execute::ExecuteError::Lower("unbound $user.store_country".into()),
+        ] {
+            let (status, fault) = fault_for(&err, None);
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{err} must not fail as a transport error"
+            );
+            assert!(fault.contains("<faultstring>"), "{fault}");
+        }
+
+        // A backend failure is still a server failure and keeps 500.
+        let (status, _) = fault_for(&execute::ExecuteError::Execute("backend down".into()), None);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Excel's connection handshake ends with an `Execute` carrying an empty
+    /// `<Statement>`. The oracle answers **200 with an empty cellset** -
+    /// `<root xmlns="urn:schemas-microsoft-com:xml-analysis:empty"/>`,
+    /// captured live from eMondrian - and MSOLAP treats a fault here as a
+    /// failed connection: the user sees "Unable to connect to data source.
+    /// Reason: Unable to locate database server". Verified 2026-10-08 by
+    /// driving the real Excel connection dialog against this server.
+    #[tokio::test]
+    async fn execute_empty_statement_returns_an_empty_cellset_like_the_oracle() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            "\"urn:schemas-microsoft-com:xml-analysis:Execute\""
+                .parse()
+                .unwrap(),
+        );
+        // `<Statement></Statement>` is what MSOLAP sends while testing the
+        // connection, so the answer must not be an error.
+        let body = "<Execute><Command><Statement></Statement></Command>\
+                    <Properties><PropertyList><Catalog>FoodMart</Catalog></PropertyList>\
+                    </Properties></Execute>";
+        let resp = handle_xmla(State(state), headers, body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("urn:schemas-microsoft-com:xml-analysis:empty"),
+            "must answer with an empty cellset, the way the oracle does: {text}"
+        );
+        assert!(!text.contains("<faultstring>"), "{text}");
+    }
+
+    /// The same fault-over-200 rule as above, but for MDX that is present
+    /// and genuinely broken: the fault must be readable by the client,
+    /// which is impossible behind a 4xx/5xx transport status.
+    #[tokio::test]
+    async fn execute_malformed_mdx_answers_a_soap_fault_over_200() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            "\"urn:schemas-microsoft-com:xml-analysis:Execute\""
+                .parse()
+                .unwrap(),
+        );
+        let body = "<Execute><Command><Statement>SELECT FROM WHERE</Statement>\
+                    </Command></Execute>";
+        let resp = handle_xmla(State(state), headers, body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains("<faultstring>Failed to parse MDX"), "{text}");
+    }
+
+    /// Excel (MSOLAP) runs the Microsoft XMLA session protocol during its
+    /// connection handshake before any data request, and it *requires* the
+    /// answer: without a `SessionToken`/`Session` SOAP header in the
+    /// response, `PCXMLAClient::BeginSession` throws "Internal error" and
+    /// the user cannot connect at all. Captured live 2026-10-08 from the
+    /// real Excel connection dialog (bodies in the log): `<BeginGetSessionToken
+    /// xmlns:msxmla="http://schemas.microsoft.com/analysisservices/2003/xmla"/>`
+    /// then `<BeginSession xmlns="urn:schemas-microsoft-com:xml-analysis"/>`,
+    /// each with an empty `<Statement/>`.
+    #[tokio::test]
+    async fn begin_get_session_token_is_answered_with_a_session_token() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            "\"urn:schemas-microsoft-com:xml-analysis:Execute\""
+                .parse()
+                .unwrap(),
+        );
+        let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header>\
+            <BeginGetSessionToken xmlns:msxmla="http://schemas.microsoft.com/analysisservices/2003/xmla"/>\
+            </soap:Header><soap:Body><Execute xmlns="urn:schemas-microsoft-com:xml-analysis">\
+            <Command><Statement/></Command></Execute></soap:Body></soap:Envelope>"#;
+        let resp = handle_xmla(State(state), headers, body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains(r#"<SessionToken xmlns:msxmla="http://schemas.microsoft.com/analysisservices/2003/xmla">"#),
+            "the msxmla SessionToken header is what lets MSOLAP open a session: {text}"
+        );
+        // Still a valid ExecuteResponse beside the header.
+        assert!(text.contains("ExecuteResponse"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn begin_session_is_answered_with_a_session_id() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            "\"urn:schemas-microsoft-com:xml-analysis:Execute\""
+                .parse()
+                .unwrap(),
+        );
+        let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header>\
+            <BeginSession xmlns="urn:schemas-microsoft-com:xml-analysis"/>\
+            </soap:Header><soap:Body><Execute xmlns="urn:schemas-microsoft-com:xml-analysis">\
+            <Command><Statement/></Command></Execute></soap:Body></soap:Envelope>"#;
+        let resp = handle_xmla(State(state), headers, body.to_string()).await;
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains(r#"<Session xmlns="urn:schemas-microsoft-com:xml-analysis" SessionId=""#),
+            "MSOLAP fails its BeginSession without a SessionId header: {text}"
+        );
+        assert!(text.contains("ExecuteResponse"), "{text}");
+    }
+
+    /// A session already open is carried by the client on every later
+    /// request; the server echoes the same id back, because a changed id
+    /// looks to MSOLAP like a session that moved under it.
+    #[tokio::test]
+    async fn established_session_id_is_echoed() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            "\"urn:schemas-microsoft-com:xml-analysis:Execute\""
+                .parse()
+                .unwrap(),
+        );
+        let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header>\
+            <Session xmlns="urn:schemas-microsoft-com:xml-analysis" SessionId="AABBCC-1234"/>\
+            </soap:Header><soap:Body><Execute xmlns="urn:schemas-microsoft-com:xml-analysis">\
+            <Command><Statement>SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]</Statement>\
+            </Command></Execute></soap:Body></soap:Envelope>"#;
+        let resp = handle_xmla(State(state), headers, body.to_string()).await;
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains(r#"SessionId="AABBCC-1234""#),
+            "the open session id must be echoed verbatim: {text}"
+        );
+    }
+
+    /// The same rule as the Execute faults, for Discover: an unknown request
+    /// type is a readable SOAP fault over 200, not a transport error. Excel
+    /// probes several schema rowsets it does not know are unsupported
+    /// (the wizard got "unknown Discover request type 'MDSCHEMA_CATALOGS'"
+    /// behind a 400 and aborted with "cannot obtain a list of databases"),
+    /// and MSOLAP can only fall back to another rowset if it can read the
+    /// fault. eMondrian answers its equivalent faults with 200 as well.
+    #[tokio::test]
+    async fn unknown_discover_request_type_is_a_soap_fault_over_200() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        let soap_action = "\"urn:schemas-microsoft-com:xml-analysis:Discover\""
+            .parse()
+            .unwrap();
+        headers.insert("SOAPAction", soap_action);
+        let body = r#"<Discover xmlns="urn:schemas-microsoft-com:xml-analysis"><RequestType>MDSCHEMA_ACTIONS</RequestType></Discover>"#;
+        let resp = handle_xmla(State(state), headers, body.to_string()).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "a 400 here reads to MSOLAP as a dead data source"
+        );
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("<faultstring>unknown Discover request type 'MDSCHEMA_ACTIONS'"),
+            "{text}"
+        );
+    }
+
+    /// Plain clients (the desktop app, the harness) get no session header:
+    /// adding one unconditionally would put elements in responses that no
+    /// one asked for.
+    #[tokio::test]
+    async fn session_less_request_gets_no_session_header() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        let soap_action = "\"urn:schemas-microsoft-com:xml-analysis:Discover\""
+            .parse()
+            .unwrap();
+        headers.insert("SOAPAction", soap_action);
+        let body = r#"<Discover xmlns="urn:schemas-microsoft-com:xml-analysis"><RequestType>MDSCHEMA_CUBES</RequestType></Discover>"#;
+        let resp = handle_xmla(State(state), headers, body.to_string()).await;
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!text.contains("SessionId"), "{text}");
+        assert!(!text.contains("SessionToken"), "{text}");
+    }
+
+    // ── The Excel handshake, in the order MSOLAP sends it ──────────────
+    //
+    // Each step below is a separate test elsewhere; this one exists because
+    // the *sequence* is what fails in a client, and this machine cannot
+    // reproduce it with a real Excel (the MSOLAP provider fails COM
+    // activation: docs/EXCEL-PROVIDER-0xC1030001.md). A server that answers
+    // every step in isolation but refuses the third one still cannot be
+    // connected to, and that is invisible to per-step tests.
+
+    fn test_state() -> AppState {
+        AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        )
+    }
+
+    /// One XMLA call, with the SOAPAction the client would send.
+    async fn xmla(state: &AppState, action: &str, body: &str) -> (StatusCode, String) {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            format!("\"urn:schemas-microsoft-com:xml-analysis:{action}\"")
+                .parse()
+                .unwrap(),
+        );
+        let resp = handle_xmla(State(state.clone()), headers, body.to_string()).await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn envelope(header: &str, inner: &str) -> String {
+        format!(
+            r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">\
+            <soap:Header>{header}</soap:Header><soap:Body>{inner}</soap:Body></soap:Envelope>"#
+        )
+    }
+
+    fn discover(request_type: &str, restrictions: &str) -> String {
+        format!(
+            r#"<Discover xmlns="urn:schemas-microsoft-com:xml-analysis">\
+            <RequestType>{request_type}</RequestType>{restrictions}</Discover>"#
+        )
+    }
+
+    const XL: &str = "urn:schemas-microsoft-com:xml-analysis";
+
+    fn session_header_in(body: &str) -> String {
+        envelope(
+            r#"<Session xmlns="urn:schemas-microsoft-com:xml-analysis" SessionId="SESS-E2E"/>"#,
+            body,
+        )
+    }
+
+    #[tokio::test]
+    async fn excel_connection_handshake_sequence_is_answered_in_order() {
+        let state = test_state();
+
+        // 1. BeginGetSessionToken. Without the answer MSOLAP throws
+        //    "Internal error" before it ever asks for a catalog.
+        let (status, text) = xmla(
+            &state,
+            "Execute",
+            &envelope(
+                r#"<BeginGetSessionToken xmlns:msxmla="http://schemas.microsoft.com/analysisservices/2003/xmla"/>"#,
+                &format!(r#"<Execute xmlns="{XL}"><Command><Statement/></Command></Execute>"#),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            text.contains("SessionToken"),
+            "step 1 (BeginGetSessionToken) must answer a token: {text}"
+        );
+
+        // 2. BeginSession: the id the client repeats on every later request.
+        let (status, text) = xmla(
+            &state,
+            "Execute",
+            &envelope(
+                &format!(r#"<BeginSession xmlns="{XL}"/>"#),
+                &format!(r#"<Execute xmlns="{XL}"><Command><Statement/></Command></Execute>"#),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            text.contains(r#"<Session xmlns="urn:schemas-microsoft-com:xml-analysis" SessionId=""#),
+            "step 2 (BeginSession) must answer a session id: {text}"
+        );
+
+        // 3. DISCOVER_DATASOURCES, so the wizard can list a data source.
+        let (status, text) = xmla(
+            &state,
+            "Discover",
+            &session_header_in(&discover("DISCOVER_DATASOURCES", "")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("<DataSourceName>"), "step 3: {text}");
+        assert!(
+            text.contains(r#"SessionId="SESS-E2E""#),
+            "step 3 session: {text}"
+        );
+
+        // 4. MDSCHEMA_CATALOGS: the database dropdown. Answering this with a
+        //    fault is "cannot obtain a list of databases".
+        let (status, text) = xmla(
+            &state,
+            "Discover",
+            &session_header_in(&discover("MDSCHEMA_CATALOGS", "")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            text.contains("<CATALOG_NAME>FoodMart</CATALOG_NAME>"),
+            "step 4: {text}"
+        );
+
+        // 5. MDSCHEMA_CUBES restricted by the catalog the user picked.
+        let (status, text) = xmla(
+            &state,
+            "Discover",
+            &session_header_in(&discover(
+                "MDSCHEMA_CUBES",
+                "<Restrictions><RestrictionList><CATALOG_NAME>FoodMart</CATALOG_NAME></RestrictionList></Restrictions>",
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("<CUBE_NAME>"), "step 5: {text}");
+
+        // 6. DISCOVER_PROPERTIES, the last schema probe before the test query.
+        let (status, text) = xmla(
+            &state,
+            "Discover",
+            &session_header_in(&discover("DISCOVER_PROPERTIES", "")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("<root"), "step 6: {text}");
+        assert!(!text.contains("<faultstring>"), "step 6 faulted: {text}");
+
+        // 7. The connection test itself: an Execute with an empty Statement,
+        //    which must be an empty cellset and never a fault.
+        let (status, text) = xmla(
+            &state,
+            "Execute",
+            &session_header_in(&format!(
+                r#"<Execute xmlns="{XL}"><Command><Statement/></Command></Execute>"#
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            text.contains("urn:schemas-microsoft-com:xml-analysis:empty"),
+            "step 7 must be an empty cellset: {text}"
+        );
+        assert!(!text.contains("<faultstring>"), "step 7 faulted: {text}");
+        assert!(
+            text.contains(r#"SessionId="SESS-E2E""#),
+            "step 7 session: {text}"
+        );
+    }
+
+    /// A query whose MDX text happens to contain `BeginSession` is still a
+    /// query. Session detection must read the SOAP header, never the body.
+    #[tokio::test]
+    async fn mdx_text_cannot_open_a_session() {
+        let (status, text) = xmla(
+            &test_state(),
+            "Execute",
+            &format!(
+                r#"<Execute xmlns="{XL}"><Command><Statement>\
+                SELECT {{[Measures].[BeginSession]}} ON COLUMNS FROM [Sales]\
+                </Statement></Command></Execute>"#
+            ),
+        )
+        .await;
+        // The query itself is invalid, so a fault is expected - but no session.
+        assert_eq!(status, StatusCode::OK);
+        assert!(!text.contains("SessionId"), "{text}");
+        assert!(!text.contains("SessionToken"), "{text}");
+    }
+
+    #[test]
+    fn soap_header_is_extracted_with_any_prefix() {
+        let body = r#"<soap:Envelope><soap:Header><BeginSession/></soap:Header><soap:Body/></soap:Envelope>"#;
+        assert_eq!(soap_header(body), Some("<BeginSession/>"));
+        let env = r#"<SOAP-ENV:Envelope><SOAP-ENV:Header><Session SessionId="x"/></SOAP-ENV:Header></SOAP-ENV:Envelope>"#;
+        assert_eq!(soap_header(env), Some(r#"<Session SessionId="x"/>"#));
+        assert_eq!(soap_header("<Discover/>"), None);
+        // A self-closing header has no content to inspect.
+        assert_eq!(soap_header("<soap:Header/><soap:Body/>"), None);
     }
 
     #[test]

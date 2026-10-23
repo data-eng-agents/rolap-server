@@ -58,6 +58,9 @@ for the product scope. Companion plan: [`PLAN.md`](PLAN.md).
     (`Unauthorized` → Excel credential-prompt shape).
 15. `POST /xmla` axum route; stateless (no server-side sessions — the
     eMondrian session race in `test-workspace` is the cautionary tale).
+    The Microsoft session extension MSOLAP opens with is answered
+    (`<SessionToken>`, `<Session SessionId=…>`) but not stored: ids are minted
+    or echoed per request, so the statelessness guarantee holds.
 
 ### 1.5 Server, CLI, governance, cache
 
@@ -111,6 +114,28 @@ All of the following, together:
    other-region rows while the query succeeds.
 6. Governor caps demonstrably trip on an adversarial crossjoin (test).
 7. No Phase-4+ code (Doris, DAX/Tabular, HA/SSO, UI) beyond existing stubs.
+
+### 3.1 Acceptance status (2026-10-23)
+
+Status is re-verified against the branch `phase3-excel-clickhouse-closeout`;
+where a criterion has unmet parts they are listed, with the owning task from
+[`PLAN.md`](PLAN.md).
+
+| # | Criterion | Status |
+|---|---|---|
+| 1 | Every `PLAN.md` exit criterion met | **No** — T2–T7 open |
+| 2 | Unit suites + fmt/clippy clean | **Partial** — `rolap-xmla` 67, `rolap-server` 58 green; fmt was dirty at plan time (T1) |
+| 3 | Corpus acceptance test, both backends | **No** — 1 `compat_*` un-ignored; DuckDB compile-only (T4, T5) |
+| 4 | `rolap explain` / `rolap query` work | **Yes** |
+| 5 | RLS end-to-end for a non-admin role | **No** — proven at IR/compile level only (T3) |
+| 6 | Governor caps demonstrably trip | **No** — crate exists, unused by the request path (T2) |
+| 7 | No Phase-4+ code | **Yes** |
+
+The Excel PivotTable (item 22 / §1.6) is **not met**: the MSOLAP provider on
+the development machine fails COM activation (`0xC1030001`,
+`docs/EXCEL-PROVIDER-0xC1030001.md`). The server side of the conversation is
+implemented; T6/T7 in `PLAN.md` are the path from "implemented" to "seen
+working".
 
 ## 4. Explicit non-goals
 

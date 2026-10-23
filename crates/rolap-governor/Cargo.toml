@@ -13,3 +13,6 @@ tokio = { workspace = true }
 rolap-ir = { path = "../rolap-ir" }
 rolap-connector = { path = "../rolap-connector" }
 arrow = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }

@@ -28,6 +28,11 @@ pub enum ExecuteError {
     Compile(String),
     #[error("execution failed: {0}")]
     Execute(String),
+    /// Refused by the query governor (cardinality cap or time limit). A
+    /// policy decision, not a backend failure, so the route answers it as a
+    /// readable SOAP fault rather than a transport 500.
+    #[error("query refused: {0}")]
+    Governance(String),
     #[error("materialization failed: {0}")]
     Materialize(String),
 }
@@ -51,12 +56,44 @@ pub struct QueryResult {
 /// `role` supplies row-security context (Phase 3 auth always passes one;
 /// `None` = unrestricted, test-only). `session` binds `$user.*` /
 /// `$session.*` attributes — unbound attributes fail closed in lowering.
+///
+/// Governor limits come from [`rolap_governor::Limits::default`] here; the
+/// server passes its configured limits through [`run_mdx_with_limits`].
 pub async fn run_mdx(
     model: &SemanticModel,
     connector: &dyn rolap_connector::DatabaseConnector,
     mdx: &str,
     role: Option<&str>,
     session: &std::collections::BTreeMap<String, String>,
+) -> Result<QueryResult, ExecuteError> {
+    let query_id = uuid::Uuid::new_v4().to_string();
+    run_mdx_with_limits(
+        model,
+        connector,
+        mdx,
+        role,
+        session,
+        &rolap_governor::Limits::default(),
+        &query_id,
+    )
+    .await
+}
+
+/// The full pipeline with governance applied.
+///
+/// `query_id` is minted by the caller (the XMLA route uses its request id, so
+/// the log row, the response header and the backend's `KILL QUERY` all name
+/// the same query). The cardinality cap is checked on the lowered plan,
+/// before any SQL reaches the warehouse; the time limit wraps execution and
+/// cancels by that id on expiry.
+pub async fn run_mdx_with_limits(
+    model: &SemanticModel,
+    connector: &dyn rolap_connector::DatabaseConnector,
+    mdx: &str,
+    role: Option<&str>,
+    session: &std::collections::BTreeMap<String, String>,
+    limits: &rolap_governor::Limits,
+    query_id: &str,
 ) -> Result<QueryResult, ExecuteError> {
     let ast =
         rolap_mdx::parse_mdx(mdx.trim()).map_err(|e| ExecuteError::Parse(format!("{e:?}")))?;
@@ -65,13 +102,25 @@ pub async fn run_mdx(
         .map_err(|e| ExecuteError::Resolve(e.to_string()))?;
     let plan =
         rolap_ir::lower(&ir, model, session).map_err(|e| ExecuteError::Lower(e.to_string()))?;
+    // Before compile: a plan past the cap must never produce SQL, let alone
+    // reach the warehouse.
+    rolap_governor::check_cardinality(&plan.root, limits)
+        .map_err(|e| ExecuteError::Governance(e.to_string()))?;
     let caps: Capabilities = connector.capabilities();
     let sql = rolap_sql::compile(&plan.root, connector.name(), &caps)
         .map_err(|e| ExecuteError::Compile(e.to_string()))?;
-    let batches = connector
-        .execute(&sql)
+    let batches = rolap_governor::execute_governed(connector, &sql, query_id, limits)
         .await
-        .map_err(|e| ExecuteError::Execute(e.to_string()))?;
+        .map_err(|e| match e {
+            rolap_governor::Error::CrossjoinCardinality { .. } => {
+                ExecuteError::Governance(e.to_string())
+            }
+            rolap_governor::Error::Timeout(limit) => ExecuteError::Governance(format!(
+                "query exceeded the {} second limit",
+                limit.as_secs_f64()
+            )),
+            rolap_governor::Error::Execution(m) => ExecuteError::Execute(m),
+        })?;
     let cellset = cellset::materialize(&plan, &batches)
         .map_err(|e| ExecuteError::Materialize(e.to_string()))?;
     Ok(QueryResult {
@@ -110,6 +159,103 @@ mod tests {
     fn model() -> SemanticModel {
         let text = include_str!("../../../crates/rolap-ir/tests/fixtures/foodmart.yaml");
         SemanticModel::load_str(text, "foodmart.yaml").unwrap()
+    }
+
+    /// A connector that records what the governor did to it.
+    struct GovernedConnector {
+        delay: std::time::Duration,
+        executes: std::sync::atomic::AtomicUsize,
+        cancelled: tokio::sync::Mutex<Vec<String>>,
+    }
+
+    impl GovernedConnector {
+        fn new(delay: std::time::Duration) -> Self {
+            Self {
+                delay,
+                executes: std::sync::atomic::AtomicUsize::new(0),
+                cancelled: tokio::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rolap_connector::DatabaseConnector for GovernedConnector {
+        async fn execute(&self, _sql: &str) -> Result<Vec<RecordBatch>, rolap_connector::Error> {
+            self.executes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Ok(Vec::new())
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn cancel(&self, query_id: &str) -> Result<(), rolap_connector::Error> {
+            self.cancelled.lock().await.push(query_id.to_string());
+            Ok(())
+        }
+    }
+
+    fn limits(cardinality: u64, millis: u64) -> rolap_governor::Limits {
+        rolap_governor::Limits {
+            max_crossjoin_cardinality: cardinality,
+            max_execution_time: std::time::Duration::from_millis(millis),
+        }
+    }
+
+    const VALID_MDX: &str = "SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]";
+
+    /// The cardinality cap is checked on the lowered plan, so a refused query
+    /// never reaches the warehouse. `max_crossjoin_cardinality: 0` refuses
+    /// every plan, which is the simplest way to prove the check is on the path
+    /// at all.
+    #[tokio::test]
+    async fn cardinality_cap_refuses_before_touching_the_backend() {
+        let connector = GovernedConnector::new(std::time::Duration::ZERO);
+        let session: BTreeMap<String, String> = BTreeMap::new();
+        let err = run_mdx_with_limits(
+            &model(),
+            &connector,
+            VALID_MDX,
+            None,
+            &session,
+            &limits(0, 30_000),
+            "QID-cardinality",
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(matches!(err, ExecuteError::Governance(_)), "{err:?}");
+        assert_eq!(
+            connector.executes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused plan must not execute"
+        );
+    }
+
+    /// The time limit cancels exactly the query it started, by the id the
+    /// caller supplied (the XMLA request id).
+    #[tokio::test]
+    async fn time_limit_cancels_the_request_id() {
+        let connector = GovernedConnector::new(std::time::Duration::from_secs(30));
+        let session: BTreeMap<String, String> = BTreeMap::new();
+        let err = run_mdx_with_limits(
+            &model(),
+            &connector,
+            VALID_MDX,
+            None,
+            &session,
+            &limits(1_000_000, 10),
+            "QID-timeout",
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(matches!(err, ExecuteError::Governance(_)), "{err:?}");
+        assert_eq!(
+            *connector.cancelled.lock().await,
+            vec!["QID-timeout".to_string()],
+            "the backend must be killed under the id the governor used"
+        );
     }
 
     #[tokio::test]

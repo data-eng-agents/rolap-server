@@ -137,6 +137,20 @@ impl DatabaseConnector for ClickHouseConnector {
         super::clickhouse::execute(&self.endpoint, sql).await
     }
 
+    /// Pass the caller's id through to the native client. The id has to be a
+    /// UUID (or 32-hex) for `KILL QUERY` to accept it, so an implausible id
+    /// falls back to a freshly minted one rather than becoming unkillable.
+    async fn execute_with_id(
+        &self,
+        sql: &str,
+        query_id: &str,
+    ) -> Result<Vec<arrow::record_batch::RecordBatch>, Error> {
+        match uuid::Uuid::parse_str(query_id) {
+            Ok(id) => super::clickhouse::execute_with_qid(&self.endpoint, sql, Some(id)).await,
+            Err(_) => super::clickhouse::execute(&self.endpoint, sql).await,
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Self::profile()
     }

@@ -5022,6 +5022,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -5047,6 +5048,7 @@ name = "rolap-governor"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "async-trait",
  "rolap-connector",
  "rolap-ir",
  "serde",
@@ -5193,6 +5195,7 @@ dependencies = [
  "quick-xml 0.36.2",
  "rolap-audit",
  "rolap-connector",
+ "rolap-governor",
  "rolap-ir",
  "rolap-mdx",
  "rolap-semantic",

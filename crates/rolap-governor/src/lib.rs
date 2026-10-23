@@ -76,21 +76,36 @@ fn count_union_branches(node: &RelNode) -> u64 {
     }
 }
 
-/// Execute SQL with a timeout. On timeout, the connector's `cancel` is
-/// called best-effort (the query id is not tracked in v1).
-pub async fn execute_with_timeout(
+/// Execute SQL under the wall-clock limit, cancelling the backend query by
+/// `query_id` when it expires.
+///
+/// The cancel is best-effort and its failure never replaces the timeout: a
+/// backend that cannot kill (DuckDB is embedded) still has to report the
+/// timeout, not "not implemented".
+pub async fn execute_governed(
     connector: &dyn DatabaseConnector,
     sql: &str,
+    query_id: &str,
     limits: &Limits,
 ) -> Result<Vec<arrow::record_batch::RecordBatch>, Error> {
-    tokio::time::timeout(limits.max_execution_time, connector.execute(sql))
-        .await
-        .map_err(|_| {
-            // Best-effort cancel; the query id is not tracked in v1.
-            drop(connector.cancel(""));
-            Error::Timeout(limits.max_execution_time)
-        })?
-        .map_err(|e| Error::Execution(e.to_string()))
+    match tokio::time::timeout(
+        limits.max_execution_time,
+        connector.execute_with_id(sql, query_id),
+    )
+    .await
+    {
+        Ok(result) => result.map_err(|e| Error::Execution(e.to_string())),
+        Err(_elapsed) => {
+            if let Err(e) = connector.cancel(query_id).await {
+                tracing::warn!(
+                    query_id = %query_id,
+                    error = %e,
+                    "cancel after governor timeout failed; the query may still run server-side"
+                );
+            }
+            Err(Error::Timeout(limits.max_execution_time))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,5 +173,100 @@ mod tests {
     fn single_branch_plan_has_cardinality_1() {
         let plan = plan_with_branches(1);
         assert_eq!(count_union_branches(&plan), 1);
+    }
+
+    // ── Execution time + cancellation ──────────────────────────────────
+    //
+    // The governor's other half is time, and time is only observable when the
+    // query id reaches `cancel`: a timeout that kills nothing leaves the
+    // warehouse running the query the user was told had failed.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeConnector {
+        delay: Duration,
+        executes: AtomicUsize,
+        cancelled: tokio::sync::Mutex<Vec<String>>,
+        cancel_fails: bool,
+    }
+
+    impl FakeConnector {
+        fn new(delay: Duration) -> Self {
+            Self {
+                delay,
+                executes: AtomicUsize::new(0),
+                cancelled: tokio::sync::Mutex::new(Vec::new()),
+                cancel_fails: false,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatabaseConnector for FakeConnector {
+        async fn execute(
+            &self,
+            _sql: &str,
+        ) -> Result<Vec<arrow::record_batch::RecordBatch>, rolap_connector::Error> {
+            self.executes.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Ok(Vec::new())
+        }
+
+        fn capabilities(&self) -> rolap_connector::Capabilities {
+            rolap_connector::Capabilities::default()
+        }
+
+        async fn cancel(&self, query_id: &str) -> Result<(), rolap_connector::Error> {
+            self.cancelled.lock().await.push(query_id.to_string());
+            if self.cancel_fails {
+                return Err(rolap_connector::Error::NotImplemented("fake cancel"));
+            }
+            Ok(())
+        }
+    }
+
+    fn tight_timeout() -> Limits {
+        Limits {
+            max_crossjoin_cardinality: 1_000_000,
+            max_execution_time: Duration::from_millis(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_cancels_the_query_it_started() {
+        let connector = FakeConnector::new(Duration::from_secs(30));
+        let limits = tight_timeout();
+        let err = execute_governed(&connector, "SELECT 1", "QID-42", &limits)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        assert_eq!(
+            *connector.cancelled.lock().await,
+            vec!["QID-42".to_string()],
+            "cancel must target the query id this execution used, not an empty string"
+        );
+        assert_eq!(connector.executes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_query_inside_the_limit_is_not_cancelled() {
+        let connector = FakeConnector::new(Duration::ZERO);
+        let limits = tight_timeout();
+        execute_governed(&connector, "SELECT 1", "QID-1", &limits)
+            .await
+            .expect("fast query must succeed");
+        assert!(connector.cancelled.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_cancel_still_reports_the_timeout() {
+        // Embedded backends cannot cancel at all; that must not turn a
+        // timeout into "not implemented" or, worse, a success.
+        let mut connector = FakeConnector::new(Duration::from_secs(30));
+        connector.cancel_fails = true;
+        let err = execute_governed(&connector, "SELECT 1", "QID-9", &tight_timeout())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
     }
 }

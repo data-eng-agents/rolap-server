@@ -16,3 +16,5 @@ futures-util = "0.3"
 clickhouse-arrow = { workspace = true }
 adbc_core = { workspace = true }
 adbc_driver_manager = { workspace = true }
+# Caller-minted query ids (the governor's, passed through to ClickHouse).
+uuid = { version = "1", features = ["v4"] }

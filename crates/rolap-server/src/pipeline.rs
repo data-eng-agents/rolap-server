@@ -43,9 +43,40 @@ pub fn clickhouse_connector() -> anyhow::Result<ClickHouseConnector> {
         .map_err(|e| anyhow::anyhow!("clickhouse connector: {e}"))
 }
 
+/// Governor limits from the environment (SPEC §1.5 item 18).
+///
+/// Invalid values fall back to the default and warn rather than failing
+/// startup: a typo in a limit must not turn into an unbounded server, and it
+/// must not take the endpoint down either. `0` means "no query is admissible",
+/// so it is rejected as invalid for both knobs.
+pub fn governor_limits() -> rolap_governor::Limits {
+    let mut limits = rolap_governor::Limits::default();
+    if let Ok(raw) = std::env::var("ROLAP_MAX_EXECUTION_SECS") {
+        match raw.parse::<u64>() {
+            Ok(secs) if secs > 0 => {
+                limits.max_execution_time = std::time::Duration::from_secs(secs)
+            }
+            _ => tracing::warn!(
+                value = %raw,
+                "ROLAP_MAX_EXECUTION_SECS must be a positive integer; using the default"
+            ),
+        }
+    }
+    if let Ok(raw) = std::env::var("ROLAP_MAX_CROSSJOIN_CARDINALITY") {
+        match raw.parse::<u64>() {
+            Ok(n) if n > 0 => limits.max_crossjoin_cardinality = n,
+            _ => tracing::warn!(
+                value = %raw,
+                "ROLAP_MAX_CROSSJOIN_CARDINALITY must be a positive integer; using the default"
+            ),
+        }
+    }
+    limits
+}
+
 /// Build the full AppState for the server.
 pub fn app_state() -> anyhow::Result<AppState> {
     let model = load_model()?;
     let connector = clickhouse_connector()?;
-    Ok(AppState::new(Arc::new(model), Arc::new(connector)))
+    Ok(AppState::new(Arc::new(model), Arc::new(connector)).with_limits(governor_limits()))
 }

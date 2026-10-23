@@ -14,12 +14,22 @@ use super::{Endpoint, Error};
 
 /// Execute `sql` over the native protocol and collect the Arrow batches.
 pub async fn execute(endpoint: &Endpoint, sql: &str) -> Result<Vec<RecordBatch>, Error> {
+    execute_with_qid(endpoint, sql, None).await
+}
+
+/// Execute with a caller-supplied query id (the governor's, so a timeout can
+/// `KILL QUERY` exactly this statement). `None` mints a fresh one.
+pub async fn execute_with_qid(
+    endpoint: &Endpoint,
+    sql: &str,
+    qid: Option<uuid::Uuid>,
+) -> Result<Vec<RecordBatch>, Error> {
     let client = build_client(endpoint)
         .await
         .map_err(|e| Error::Connection(format!("clickhouse: {e}")))?;
     // Explicit server-side query id so `cancel` can target this query; also
     // traced for operator correlation (the governor consumes it in Step 3.6).
-    let qid = Qid::new();
+    let qid = qid.map(Qid::from).unwrap_or_default();
     tracing::info!(query_id = %qid, database = %endpoint.database, "clickhouse execute");
     let mut response = client
         .query(sql, Some(qid))

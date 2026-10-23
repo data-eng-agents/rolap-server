@@ -45,6 +45,21 @@ pub trait DatabaseConnector: Send + Sync {
     /// a placeholder to keep the trait dependency-light for now.
     async fn execute(&self, sql: &str) -> Result<Vec<arrow::record_batch::RecordBatch>, Error>;
 
+    /// Execute with a caller-minted query id, so the governor can cancel
+    /// exactly this query when its deadline expires.
+    ///
+    /// The default forwards to [`execute`](DatabaseConnector::execute): a
+    /// backend that cannot name a query (DuckDB is embedded, Doris is a stub)
+    /// stays correct, it just cannot be cancelled server-side. ClickHouse
+    /// overrides it because it has a `KILL QUERY` path.
+    async fn execute_with_id(
+        &self,
+        sql: &str,
+        _query_id: &str,
+    ) -> Result<Vec<arrow::record_batch::RecordBatch>, Error> {
+        self.execute(sql).await
+    }
+
     /// Report which optional capabilities this backend supports, so the SQL
     /// compiler (`rolap-sql`) can decide, e.g., whether to emit exact or
     /// approximate `COUNT(DISTINCT ...)`, or use materialized-view rewrites.

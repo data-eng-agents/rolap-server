@@ -51,6 +51,10 @@ pub struct AppState {
     /// [`crate::audit::SINGLE_TENANT_USER`].
     audit_user: Uuid,
     audit_tenant: Option<Uuid>,
+    /// Governor limits applied to every Execute (SPEC §1.5 item 18). Defaults
+    /// to [`rolap_governor::Limits::default`]; `rolap-server` overrides them
+    /// from the environment.
+    limits: rolap_governor::Limits,
 }
 
 impl AppState {
@@ -77,6 +81,7 @@ impl AppState {
             query_log: Arc::new(NoopSink),
             audit_user: crate::audit::SINGLE_TENANT_USER,
             audit_tenant: None,
+            limits: rolap_governor::Limits::default(),
         }
     }
 
@@ -84,6 +89,12 @@ impl AppState {
     /// hands it here; without this the sink is constructed and dropped.
     pub fn with_query_log(mut self, sink: Arc<dyn QueryLogSink>) -> Self {
         self.query_log = sink;
+        self
+    }
+
+    /// Apply the deployment's governor limits.
+    pub fn with_limits(mut self, limits: rolap_governor::Limits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -114,6 +125,7 @@ impl AppState {
             query_log: Arc::new(NoopSink),
             audit_user: crate::audit::SINGLE_TENANT_USER,
             audit_tenant: None,
+            limits: rolap_governor::Limits::default(),
         }
     }
 
@@ -382,12 +394,17 @@ async fn execute_handler(state: AppState, body: String, session: Option<String>)
     // awaits the connector, and a guard held across it is !Send.
     let model = state.model_snapshot();
     let backend = Some(state.connector.name().to_string());
-    let outcome = execute::run_mdx(
+    // The request id doubles as the backend query id: the log row, the
+    // response header and a governor `KILL QUERY` all name the same query.
+    let query_id = request_id.to_string();
+    let outcome = execute::run_mdx_with_limits(
         &model,
         state.connector.as_ref(),
         &statement,
         None,
         &session_map,
+        &state.limits,
+        &query_id,
     )
     .await;
     // Recorded for successes and failures alike. A query that never compiled is
@@ -547,6 +564,14 @@ fn fault_for(err: &execute::ExecuteError, session: Option<&str>) -> (StatusCode,
         execute::ExecuteError::Materialize(m) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             soap::fault("XMLA", &format!("Failed to materialize: {m}"), session),
+        ),
+        // A governor refusal is a policy answer about *this query*, not a
+        // server failure: it belongs in front of the user ("query too
+        // large", "timed out"), and MSOLAP can only show it if the status is
+        // 200 and the fault is in the body.
+        execute::ExecuteError::Governance(m) => (
+            StatusCode::OK,
+            soap::fault("XMLA", &format!("Query refused: {m}"), session),
         ),
     }
 }

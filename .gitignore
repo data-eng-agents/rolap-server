@@ -5,6 +5,36 @@
 .DS_Store
 *.log
 
+# `*.log` does NOT match a rotated log (`app.log.2026-10-24`), which is what
+# `rolap_logging` writes via tracing_appender's daily rolling file appender.
+# The default log dir lives under ~/OlapAssistant, but a project-scoped
+# `project.root` puts it at <repo>/logs — either way it must never be tracked.
+*.log.[0-9]*
+/logs/
+
+# DuckDB leaves a write-ahead log beside the database file.
+*.duckdb
+*.duckdb-wal
+*.duckdb.wal
+
+# --- editor / OS scratch ---
+.vscode/
+.idea/
+.fleet/
+Thumbs.db
+Desktop.ini
+*~
+
+# --- Python scratch (scripts/build-excel-data.py) ---
+__pycache__/
+*.pyc
+*.pyo
+
+# --- Windows build/link output ---
+*.obj
+*.exp
+*.ilk
+
 # license tokens (never commit real entitlements)
 *.rolap-license.json
 license-request.json

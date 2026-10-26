@@ -182,3 +182,35 @@ $pivot = $cache.CreatePivotTable($ws.Range('A3'), 'RolapPivotTable')
 
 With those fixes, `CreatePivotTable` succeeds and the pivot reads real members
 (`[Product].[Product Family]`, `[Measures].[Unit Sales]`) against ClickHouse.
+
+## "From Analysis Services" wizard: a different stack that fails client-side
+
+**Symptom.** `Data → Get Data → From Database → From Analysis Services`, server
+`127.0.0.1:8081/xmla`, user `studio`: the Data Connection Wizard opens with the
+fields filled, then fails with **"The specified class not found"** (COM
+`REGDB_E_CLASSNOTREG`).
+
+**Diagnosis: no server request is ever made.** This is the PivotTable recipe
+above done through a *different* client stack, and the two must not be
+conflated:
+
+- The `CreatePivotTable` path uses the classic **MSOLAP OLE DB provider** and
+  works from inside `EXCEL.EXE` on this machine (see §Update above).
+- `Get Data → From Analysis Services` drives **Power Query's** Analysis
+  Services connector, a separate COM/.NET component — *not* `msolap.dll`.
+
+The proof that it is 100% client-side: during a failed wizard attempt the
+`xmla` log records **no Discover/Execute request at all** (only the successful
+MDX `Execute` from the PivotTable run and our own manual `DBSCHEMA_CATALOGS`
+probe). Meanwhile rolap-server answers the very request the wizard would issue —
+`DBSCHEMA_CATALOGS` with the `<CATALOG_NAME><Value>FoodMart</Value></...>`
+restriction returns the `FoodMart` row over `200 OK`. So the server is fine; the
+Power Query AS connector cannot find its own class and dies before touching the
+network.
+
+**Fix.** Use the PivotTable recipe in the section above (the
+`workbook.Connections.Add2(..., "OLEDB;Provider=MSOLAP;Data Source=...;...")`
+form), which is verified working against ClickHouse-backed rolap-server. Do not
+route through `Get Data → From Analysis Services`. If Power Query's AS connector
+is ever needed, that is a client/Office install concern (the connector
+component), not a rowset fix.

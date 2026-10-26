@@ -205,6 +205,7 @@ mod tests {
                 // from depending on the materializer's own behaviour.
                 axes: Vec::new(),
                 cells: vec![vec![Some(1.0)]; rows],
+                measure_formats: vec![None],
             },
             batches: Vec::new(),
             sql: sql.map(str::to_string),

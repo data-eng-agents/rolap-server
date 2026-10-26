@@ -123,6 +123,12 @@ pub struct Measure {
     pub calculated: bool,
     #[serde(default)]
     pub expression: Option<String>,
+    /// Excel/Mondrian number format for the measure's cells
+    /// (`#,###`, `#,###.00`). Reported as `DEFAULT_FORMAT_STRING` by
+    /// `MDSCHEMA_MEASURES` and applied to each cell's `FORMATTED_VALUE`,
+    /// which is what a PivotTable actually displays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_string: Option<String>,
 }
 
 /// Row-security rule of a role: restrict `dimension` by `predicate`.
@@ -496,12 +502,14 @@ mod tests {
                     aggregation: Some(Aggregation::Sum),
                     calculated: false,
                     expression: None,
+                    format_string: None,
                 },
                 Measure {
                     name: "Average Order Value".to_string(),
                     column: None,
                     aggregation: None,
                     calculated: true,
+                    format_string: None,
                     expression: Some(
                         "[Measures].[Sales Amount] / [Measures].[Order Count]".to_string(),
                     ),

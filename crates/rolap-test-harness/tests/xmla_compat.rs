@@ -57,31 +57,58 @@ macro_rules! capture_mdx {
 }
 
 /// Macro for the real acceptance test: run the same MDX against eMondrian
-/// AND rolap-server, normalize both, and diff. `#[ignore]`d until the
-/// relevant MDX grammar/execution path exists in rolap-server — remove the
-/// `#[ignore]` for a given case as soon as it's expected to pass, don't
-/// wait for the whole corpus to be ready at once.
+/// AND rolap-server, normalize both, and diff.
+///
+/// A case moves from [`compat_mdx_pending`] to this macro as soon as the
+/// query shape is implemented — one case at a time, not the whole corpus at
+/// once (`docs/TESTING.md §2`).
 macro_rules! compat_mdx {
     ($name:ident, $mdx:expr) => {
         #[tokio::test]
-        #[ignore = "enable once rolap-xmla implements Execute for this query shape"]
         async fn $name() {
-            let env = TestEnvironment::start().await.expect("env start failed");
-            let reference = env
-                .execute_mdx_emondrian($mdx, "FoodMart")
-                .await
-                .expect("MDX execute against eMondrian failed");
-            let under_test = env
-                .execute_mdx_rolap($mdx, "FoodMart")
-                .await
-                .expect("MDX execute against rolap-server failed");
-            pretty_assertions::assert_eq!(
-                normalize_xmla_response(&reference),
-                normalize_xmla_response(&under_test),
-                "rolap-server's MDDataSet must match eMondrian's for: {}",
-                $mdx
-            );
+            compat_mdx_body!($name, $mdx);
         }
+    };
+}
+
+/// The still-unimplemented variant: same test, parked with a reason so it is
+/// visible in `cargo test -- --ignored` and in the ignore list. The reason is
+/// part of the record: a parked case must say *what* is missing, not just
+/// that something is.
+macro_rules! compat_mdx_pending {
+    ($name:ident, $mdx:expr) => {
+        compat_mdx_pending!(
+            $name,
+            $mdx,
+            "enable once rolap-xmla implements Execute for this query shape"
+        );
+    };
+    ($name:ident, $mdx:expr, $reason:literal) => {
+        #[tokio::test]
+        #[ignore = $reason]
+        async fn $name() {
+            compat_mdx_body!($name, $mdx);
+        }
+    };
+}
+
+macro_rules! compat_mdx_body {
+    ($name:ident, $mdx:expr) => {
+        let env = TestEnvironment::start().await.expect("env start failed");
+        let reference = env
+            .execute_mdx_emondrian($mdx, "FoodMart")
+            .await
+            .expect("MDX execute against eMondrian failed");
+        let under_test = env
+            .execute_mdx_rolap($mdx, "FoodMart")
+            .await
+            .expect("MDX execute against rolap-server failed");
+        pretty_assertions::assert_eq!(
+            normalize_cell_values(&normalize_xmla_response(&reference)),
+            normalize_cell_values(&normalize_xmla_response(&under_test)),
+            "rolap-server's MDDataSet must match eMondrian's for: {}",
+            $mdx
+        );
     };
 }
 
@@ -210,9 +237,27 @@ capture_mdx!(
      TopCount([Product].[Product Name].Members, 10, [Measures].[Store Sales]) \
      ON ROWS FROM [Sales]"
 );
+compat_mdx_pending!(
+    compat_topcount_products,
+    "SELECT {[Measures].[Store Sales]} ON COLUMNS, \
+     TopCount([Product].[Product Name].Members, 10, [Measures].[Store Sales]) \
+     ON ROWS FROM [Sales]",
+    "eMondrian's own answer is corrupt: it returns 10 tuples for 5 product names, \
+     five of them carrying the measure value as the first level key \
+     ([Product].[1499.97].[Non-Consumable]...) and empty cells. rolap-server \
+     returns the correct 5 tuples in descending sales order. Never match the \
+     oracle's bug — see docs/PHASE3-T4-MDXDATASET-PARITY.md §6."
+);
 
 capture_mdx!(
     calculated_member_profit,
+    "WITH MEMBER [Measures].[Profit] AS \
+       [Measures].[Store Sales] - [Measures].[Store Cost] \
+     SELECT {[Measures].[Store Sales], [Measures].[Store Cost], [Measures].[Profit]} \
+     ON COLUMNS, {[Time].[1997].[Q1]} ON ROWS FROM [Sales]"
+);
+compat_mdx!(
+    compat_calculated_member_profit,
     "WITH MEMBER [Measures].[Profit] AS \
        [Measures].[Store Sales] - [Measures].[Store Cost] \
      SELECT {[Measures].[Store Sales], [Measures].[Store Cost], [Measures].[Profit]} \

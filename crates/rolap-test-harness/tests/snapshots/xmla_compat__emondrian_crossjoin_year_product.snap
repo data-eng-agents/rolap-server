@@ -1,5 +1,6 @@
 ---
 source: crates/rolap-test-harness/tests/xmla_compat.rs
+assertion_line: 194
 expression: normalize_xmla_response(& response)
 ---
 <?xml version="1.0" encoding="UTF-8"?>
@@ -225,7 +226,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Unit Sales</Caption>
                 <LName>[Measures].[MeasuresLevel]</LName>
                 <LNum>0</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
           </Tuples>
@@ -238,14 +239,14 @@ expression: normalize_xmla_response(& response)
                 <Caption>Drink</Caption>
                 <LName>[Product].[Product Family]</LName>
                 <LNum>1</LNum>
-                <DisplayInfo>1</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
               <Member Hierarchy="[Time]">
                 <UName>[Time].[1997].[Q1]</UName>
                 <Caption>Q1</Caption>
                 <LName>[Time].[Quarter]</LName>
                 <LNum>2</LNum>
-                <DisplayInfo>3</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -254,14 +255,14 @@ expression: normalize_xmla_response(& response)
                 <Caption>Drink</Caption>
                 <LName>[Product].[Product Family]</LName>
                 <LNum>1</LNum>
-                <DisplayInfo>131073</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
               <Member Hierarchy="[Time]">
                 <UName>[Time].[1997].[Q2]</UName>
                 <Caption>Q2</Caption>
                 <LName>[Time].[Quarter]</LName>
                 <LNum>2</LNum>
-                <DisplayInfo>131075</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -270,14 +271,14 @@ expression: normalize_xmla_response(& response)
                 <Caption>Food</Caption>
                 <LName>[Product].[Product Family]</LName>
                 <LNum>1</LNum>
-                <DisplayInfo>131074</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
               <Member Hierarchy="[Time]">
                 <UName>[Time].[1997].[Q1]</UName>
                 <Caption>Q1</Caption>
                 <LName>[Time].[Quarter]</LName>
                 <LNum>2</LNum>
-                <DisplayInfo>131075</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -286,14 +287,14 @@ expression: normalize_xmla_response(& response)
                 <Caption>Food</Caption>
                 <LName>[Product].[Product Family]</LName>
                 <LNum>1</LNum>
-                <DisplayInfo>131074</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
               <Member Hierarchy="[Time]">
                 <UName>[Time].[1997].[Q2]</UName>
                 <Caption>Q2</Caption>
                 <LName>[Time].[Quarter]</LName>
                 <LNum>2</LNum>
-                <DisplayInfo>131075</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -302,14 +303,14 @@ expression: normalize_xmla_response(& response)
                 <Caption>Non-Consumable</Caption>
                 <LName>[Product].[Product Family]</LName>
                 <LNum>1</LNum>
-                <DisplayInfo>131074</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
               <Member Hierarchy="[Time]">
                 <UName>[Time].[1997].[Q1]</UName>
                 <Caption>Q1</Caption>
                 <LName>[Time].[Quarter]</LName>
                 <LNum>2</LNum>
-                <DisplayInfo>131075</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -318,14 +319,14 @@ expression: normalize_xmla_response(& response)
                 <Caption>Non-Consumable</Caption>
                 <LName>[Product].[Product Family]</LName>
                 <LNum>1</LNum>
-                <DisplayInfo>131074</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
               <Member Hierarchy="[Time]">
                 <UName>[Time].[1997].[Q2]</UName>
                 <Caption>Q2</Caption>
                 <LName>[Time].[Quarter]</LName>
                 <LNum>2</LNum>
-                <DisplayInfo>131075</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
           </Tuples>

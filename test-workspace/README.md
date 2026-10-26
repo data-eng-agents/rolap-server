@@ -162,6 +162,81 @@ Options:
 3. The checked-in workbook covers ClickHouse only; a DuckDB-fed sheet is
    deferred to Phase 3 (same MDX corpus, second backend).
 
+## Diagnostics (XMLA / Excel interop)
+
+An XMLA client is stateful: what MSOLAP asks next depends on the previous
+answer, so "Excel says 0x800A03EC" cannot be debugged from one response in
+isolation. These scripts capture or replay one request at a time. They are
+diagnostics, not tests — each prints what it found and exits 0 unless it
+could not run at all.
+
+| Script | Question it answers |
+|---|---|
+| `scripts/xmla-proxy.py` (repo root) | What exactly does the client send, in what order, and what did the server answer? Optionally answers one `RequestType` with a captured body. |
+| `test-workspace/scripts/discover-probe.ps1` | For one `Discover`, how does our answer differ from eMondrian's? |
+| `test-workspace/scripts/execute-probe.ps1` | For one `Execute`, how does our answer differ from eMondrian's? |
+| `test-workspace/scripts/excel-vba-probe.ps1` | Does MSOLAP itself work from inside `EXCEL.EXE`, and what is the raw HRESULT? |
+| `test-workspace/scripts/excel-pivot-probe.ps1` | Which step of building an OLAP PivotTable fails, for one call variant per run? |
+| `test-workspace/scripts/excel-pivot-e2e.ps1` | The acceptance test: a real PivotTable with real members from ClickHouse. |
+| `scripts/test-excel-compat.ps1` (repo root) | The Excel gate: MSOLAP preflight, an eMondrian control, then MDX through `/xmla`. |
+
+### `scripts/xmla-proxy.py`
+
+A logging HTTP proxy that sits between the client and a server.
+
+```powershell
+# Listen on 8098, forward to eMondrian, write every pair to %TEMP%\prox-em.
+python scripts/xmla-proxy.py 8098 http://127.0.0.1:8080/emondrian/xmla $env:TEMP\prox-em
+
+# Same, against rolap-server.
+python scripts/xmla-proxy.py 8099 http://127.0.0.1:8081/xmla $env:TEMP\prox-rolap
+```
+
+Point the client at `http://127.0.0.1:8098/xmla`. Each call lands as
+`NNN-request.xml` / `NNN-response.xml` (plus `-headers.txt`), numbered
+per connection. MSOLAP retries every request after the `401` challenge, so
+expect **two** entries per logical call — the first body contains
+`authentication required`. Filter those out before comparing sequences.
+
+The interesting part is substitution: answer one `RequestType` from a
+capture instead of forwarding it, which turns "which response makes the
+client behave differently" into a single-variable experiment.
+
+```powershell
+python scripts/xmla-proxy.py 8099 http://127.0.0.1:8081/xmla $env:TEMP\prox-bisect `
+    --sub-rt=DISCOVER_SCHEMA_ROWSETS --sub-file=$env:TEMP\prox-em\011-response.xml `
+    --sub-drop-rows=DBSCHEMA_COLUMNS,DBSCHEMA_TABLES
+```
+
+`--sub-keep-rows=` does the opposite. Both exist because the decision to
+continue is driven by the *list of rowsets* a server advertises, so bisecting
+that list is much faster than implementing rowsets blindly. A substituted
+answer is marked with `NNN-substituted.txt`.
+
+### Excel PivotTable specifics
+
+An Excel pivot cache over XMLA needs `CommandType = xlCmdCube` (**1**).
+`2` is `xlCmdList`: Excel then reads `CommandText` as a literal list of
+items, never opens a connection, and the failure surfaces later as a
+misleading `0x800A03EC` from `CreatePivotTable`.
+
+Two more traps, both in `excel-pivot-probe.ps1` as worked examples:
+
+- Do **not** set `OLEDBConnection.BackgroundQuery = False` on a cube
+  connection — VBA error 5, "Invalid procedure call or argument".
+- Refresh through `OLEDBConnection.Refresh()`, not
+  `WorkbookConnection.Refresh()` ("Value does not fall within the expected
+  range").
+
+MSOLAP on this machine only instantiates inside an Office host: `CreateInstance`
+from PowerShell fails `0xC1030001`, so a PowerShell-side ADO probe proves
+nothing about the provider. `excel-vba-probe.ps1` runs the probe in Excel's own
+process instead. It also needs `HKCU\Software\Microsoft\Office\16.0\Excel\Security\AccessVBOM = 1`.
+
+Kill stray `EXCEL.EXE` before a run: a modal *Analysis Services Connection*
+dialog left by a previous attempt blocks the next one, and a leaked COM
+instance keeps the workbook locked.
+
 ## Environment notes (learned the hard way)
 
 - **ClickHouse `rolap` user.** Recent images restrict passwordless

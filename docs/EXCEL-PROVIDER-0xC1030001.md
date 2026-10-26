@@ -134,3 +134,51 @@ SSAS, or this project. Because the failure is silent, the user-visible symptom i
 indistinguishable from a server outage, which is why the product's compatibility
 check runs a control query against a known-good server first and reports the
 provider's Office and MSOLAP versions alongside the result.
+
+## Update (2026-10-25): the provider was never the problem; the server's rowsets were
+
+**Resolution.** The `0xC1030001` diagnosis stands, and it turned out to be real
+for the *host* the whole time: MSOLAP's COM class factory refuses to create an
+instance anywhere other than inside an Office host (`EXCEL.EXE`) on this
+machine. A probe driven from PowerShell (`ADODB` + `CoCreateInstance`) therefore
+fails with `0xC1030001` — but that is a *process-identity* failure, not a
+provider defect: no server, URL, or credentials could have affected it.
+
+The follow-up `0x800A03EC` ("Application-defined or object-defined error") from
+`CreatePivotTable` was equally a server problem, though not the same root cause:
+
+- Our `MDSCHEMA_DIMENSIONS` answer emitted `<DIMENSION_IS_VISIBLE/>`, which is
+  **not a valid `xsd:boolean`**, and our optional rows (`DIMENSION_MASTER_UNIQUE_NAME`,
+  `HIERARCHY IS_VISIBLE`-style empties) were written as empty elements instead of
+  being omitted. MSOLAP validates rowsets against the inline `xsd:schema`, so the
+  metadata read stopped right after `MDSCHEMA_DIMENSIONS` and the pivot cache was
+  created with **zero fields** — which is what then failed `CreatePivotTable` with
+  `0x800A03EC`.
+
+- The fixed shape now matches the eMondrian oracle: real booleans
+  (`DIMENSION_IS_VISIBLE = true`), and the missing `[Measures]` hierarchy /
+  per-hierarchy `(All)` levels that Excel's field list is built from.
+
+The provider was fine. The blocker was ours.
+
+## The pivot recipe that worked
+
+The connection/pivot step is a fixed sequence, and any divergence fails with
+`0x800A03EC` or a modal "Analysis Services Connection" dialog (always kill
+stray `EXCEL.EXE` before a run):
+
+```powershell
+$wbConn = $workbook.Connections.Add2('RolapXmla', 'ROLAP XMLA endpoint',
+    "OLEDB;Provider=MSOLAP;Data Source=http://127.0.0.1:8081/xmla;Catalog=FoodMart;User ID=studio;Password=s3cret;Persist Security Info=True;",
+    @($Cube),   # $xlCmdCube = 1, NOT 2 (2 = xlCmdList = literal item list)
+    $false, $false)
+
+# No OLEDBConnection.BackgroundQuery on a cube connection (VBA err 5).
+$conn.OLEDBConnection.Refresh()   # not WorkbookConnection.Refresh()
+
+$cache = $workbook.PivotCaches().Create(2, $wbConn)   # xlExternal = 2
+$pivot = $cache.CreatePivotTable($ws.Range('A3'), 'RolapPivotTable')
+```
+
+With those fixes, `CreatePivotTable` succeeds and the pivot reads real members
+(`[Product].[Product Family]`, `[Measures].[Unit Sales]`) against ClickHouse.

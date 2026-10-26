@@ -197,6 +197,22 @@ If `msolap.dll` is absent entirely, add the Analysis Services client to the
 Office installation (Change → Online repair, or the Office Deployment Tool)
 rather than copying DLLs around by hand.
 
+### Utilities
+
+| Script | Repo | Purpose |
+|---|---|---|
+| `scripts/cargo.ps1` | root | Single cargo entry point on Windows: MSVC vcvarsall + `CC=cl`/`CXX=cl`. Always run through it when building crates needing C compilation. |
+| `scripts/xmla-proxy.py` | root | Logging HTTP proxy for comparing XMLA servers request by request (`--sub-rt`, `--sub-file`, `--sub-keep-rows`, `--sub-drop-rows`). Use when "which response makes Excel behave differently". |
+| `scripts/xmla-log-summary.py` | root | Human-readable summary of a `xmla-proxy.py` log directory. |
+| `scripts/xmla-rowset-parity.py` | root | Compare a rolap-server proxy log against an eMondrian proxy log by call multiset and per-rowset answer size/row count (the Phase 3 pivot parity check). |
+| `scripts/xmla-rowset-inventory.py` | root | Enumerate the rowsets a server actually answers over a captured proxy log — request/response conversation inventory per rowset. |
+| `scripts/oracle-rowset-capture.py` | root | Regenerate `docs/EMONDRIAN-XMLA-ROWSET-REFERENCE.md` from the live eMondrian control server: every advertised rowset with its `SchemaGuid`, restriction list and per-restriction `xsd:` type, and every `xsd:schema` field in order. Read that doc before changing `crates/rolap-xmla/src/discover.rs`. |
+| `scripts/fix-mojibake.ps1` | root | Reverse the PowerShell 5.1 console-encoding damage on UTF-8 docs and source. `AGENTS.md` § Helper scripts and non-ASCII files documents why it exists. |
+| `scripts/fix-mojibake.test.ps1` | root | Regression test for `fix-mojibake.ps1`: corrupts four damaged characters and requires them back, plus an untouched file and a single character left alone. |
+| `test-workspace/scripts/*.ps1` | test-workspace | Per-tool diagnostics; see `test-workspace/README.md § Diagnostics` (updated now) for each. `excel-pivot-e2e.ps1` is the acceptance gate. |
+| `test-workspace/scripts/dump-rowsets.ps1` | test-workspace | Dump cube-scoped rowsets from either server into files for structural inspection. |
+| `docs/PHASE3-T4-MDXDATASET-PARITY.md` | docs | Decision record for the Phase 3 T4 table-vs-disk parity. Committed once the implementation lands.
+
 **A registered provider can still be unusable.** `regsvr32` succeeding only
 proves the DLL loaded. If `reg query "HKCR\MSOLAP\CLSID"` prints a CLSID and
 connections *still* fail with `0xC1030001`, test COM activation directly —

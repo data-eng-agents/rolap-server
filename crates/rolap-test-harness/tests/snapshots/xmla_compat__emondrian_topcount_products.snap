@@ -1,5 +1,6 @@
 ---
 source: crates/rolap-test-harness/tests/xmla_compat.rs
+assertion_line: 207
 expression: normalize_xmla_response(& response)
 ---
 <?xml version="1.0" encoding="UTF-8"?>
@@ -218,7 +219,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Store Sales</Caption>
                 <LName>[Measures].[MeasuresLevel]</LName>
                 <LNum>0</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
           </Tuples>
@@ -231,7 +232,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Brand D</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -240,7 +241,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Brand A</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -249,7 +250,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Brand E</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -258,7 +259,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Brand C</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -267,7 +268,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Brand B</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -276,7 +277,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Coffee Ground 1kg</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -285,7 +286,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Bagels Plain 6ct</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -294,7 +295,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Berries Organic 500g</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -303,7 +304,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>TV LED 42inch</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
             <Tuple>
@@ -312,7 +313,7 @@ expression: normalize_xmla_response(& response)
                 <Caption>Shampoo Herbal 400ml</Caption>
                 <LName>[Product].[Product Name]</LName>
                 <LNum>6</LNum>
-                <DisplayInfo>0</DisplayInfo>
+                <DisplayInfo>REDACTED</DisplayInfo>
               </Member>
             </Tuple>
           </Tuples>

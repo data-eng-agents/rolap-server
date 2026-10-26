@@ -23,5 +23,5 @@ pub use normalize::normalize_ir;
 pub use olap::{
     Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr, ResolverError,
 };
-pub use rel::{AggExpr, Aggregation, BinOp, Expr, RelNode, RelPlan, SortDir};
+pub use rel::{AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, SortDir};
 pub use resolver::Resolver;

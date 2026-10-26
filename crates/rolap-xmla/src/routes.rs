@@ -508,7 +508,20 @@ fn strip_cdata(value: &str) -> &str {
     }
 }
 
-/// Extract `<RestrictionList><KEY>value</KEY></RestrictionList>` pairs.
+/// Extract `<RestrictionList>…</RestrictionList>` restrictions as
+/// (name, value) pairs, in either of the two shapes XMLA allows.
+///
+/// The spec spells out the bare shape — `<CUBE_NAME>Sales</CUBE_NAME>` — and
+/// that is what the eMondrian oracle echoes in our own tests. MSOLAP sends the
+/// *wrapped* shape: `<CUBE_NAME><Value>Sales</Value></CUBE_NAME>`. Reading only
+/// the bare shape silently produced an empty value for every wrapped
+/// restriction, which is invisible in a unit test and fatal in Excel: the
+/// restriction then matched nothing, so the Data Connection Wizard's database
+/// dropdown came up empty.
+///
+/// A repeated `<Value>` is how a client asks for several names in one call
+/// (MSOLAP sends five `PropertyName`s on a single `DISCOVER_PROPERTIES`), so
+/// each `<Value>` becomes its own pair rather than being concatenated.
 fn extract_restrictions(xml: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let mut rest = xml;
@@ -518,22 +531,60 @@ fn extract_restrictions(xml: &str) -> Vec<(&str, &str)> {
             Some(e) => e,
             None => break,
         };
-        let inner = &rest[..end];
-        if let Some(kstart) = inner.find('<') {
-            let kend = match inner[kstart..].find('>') {
-                Some(k) => k + kstart,
-                None => break,
-            };
-            let key = &inner[kstart + 1..kend];
-            let vstart = kend + 1;
-            let vend = match inner[vstart..].find('<') {
-                Some(v) => v + vstart,
-                None => break,
-            };
-            let value = &inner[vstart..vend];
-            out.push((key, value));
-        }
+        out.extend(restriction_pairs(&rest[..end]));
         rest = &rest[end + "</RestrictionList>".len()..];
+    }
+    out
+}
+
+/// The restrictions inside one `<RestrictionList>` block: one (name, value)
+/// pair per child element, or one pair per `<Value>` child when the restriction
+/// is wrapped.
+fn restriction_pairs(inner: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while let Some(open) = rest.find('<') {
+        let after_open = open + 1;
+        let gt = match rest[after_open..].find('>') {
+            Some(g) => after_open + g,
+            None => break,
+        };
+        let name = rest[after_open..gt].trim();
+        if name.starts_with('/') || name.starts_with('?') || name.is_empty() {
+            rest = &rest[gt + 1..];
+            continue;
+        }
+        let close = format!("</{name}>");
+        let content_start = gt + 1;
+        let close_at = match rest[content_start..].find(&close) {
+            Some(c) => content_start + c,
+            // A self-closing `<KEY/>` carries no value at all: it is not a
+            // restriction this request narrows by, so it is dropped rather than
+            // reported as an empty one that would then match nothing.
+            None => {
+                rest = &rest[content_start..];
+                continue;
+            }
+        };
+        let content = &rest[content_start..close_at];
+        rest = &rest[close_at + close.len()..];
+
+        // `<KEY><Value>a</Value><Value>b</Value></KEY>`: each Value is one
+        // restriction. Otherwise the element's own text is the value.
+        if content.contains("<Value>") {
+            let mut values = content;
+            while let Some(vstart) = values.find("<Value>") {
+                let from = vstart + "<Value>".len();
+                let vend = match values[from..].find("</Value>") {
+                    Some(v) => from + v,
+                    None => break,
+                };
+                out.push((name, &values[from..vend]));
+                values = &values[vend + "</Value>".len()..];
+            }
+        } else {
+            out.push((name, content));
+        }
     }
     out
 }
@@ -684,13 +735,23 @@ pub mod soap {
     }
 
     /// Wrap inner `<root>` content in an ExecuteResponse envelope.
+    ///
+    /// `root` is already an indented document (`mddataset::encode` places
+    /// `<root>` at column 4 to match eMondrian), so it is inserted at column
+    /// zero of its line rather than being re-indented here — otherwise the
+    /// first line alone would drift four columns right of its own children.
+    ///
+    /// The trailing newline `encode` leaves on `<root>` is the one the
+    /// template needs; keeping both would emit a blank line before
+    /// `</return>`, which eMondrian does not have.
     pub fn execute_response(root: &str, session: Option<&str>) -> String {
+        let root = root.trim_end_matches(['\r', '\n']);
         envelope(
             header(session),
             &format!(
                 r#"<ExecuteResponse xmlns="urn:schemas-microsoft-com:xml-analysis">
   <return>
-    {root}
+{root}
   </return>
 </ExecuteResponse>"#
             ),
@@ -710,13 +771,17 @@ pub mod soap {
         )
     }
 
-    /// `<Header>` element for the given session content; absent when there
-    /// is none, which keeps the envelope exactly as it was before the
-    /// Microsoft session protocol was supported.
+    /// `<Header>` element for the given session content.
+    ///
+    /// eMondrian always emits the element, even empty (`<SOAP-ENV:Header>`
+    /// then `</SOAP-ENV:Header>` on their own lines), and the corpus golden
+    /// files are byte-compared against it — so a session-less response gets
+    /// an empty header rather than omitting the element.
     fn header(session: Option<&str>) -> String {
-        session
-            .map(|inner| format!("<SOAP-ENV:Header>{inner}</SOAP-ENV:Header>"))
-            .unwrap_or_default()
+        match session {
+            Some(inner) => format!("<SOAP-ENV:Header>{inner}</SOAP-ENV:Header>"),
+            None => "<SOAP-ENV:Header>\n</SOAP-ENV:Header>".to_string(),
+        }
     }
 
     /// XML declaration + envelope around a body, with the declaration and
@@ -724,12 +789,13 @@ pub mod soap {
     fn envelope(header: String, body: &str) -> String {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
-<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" >
 {header}
 <SOAP-ENV:Body>
 {body}
 </SOAP-ENV:Body>
-</SOAP-ENV:Envelope>"#
+</SOAP-ENV:Envelope>
+"#
         )
     }
 }
@@ -771,8 +837,9 @@ mod tests {
         let f = soap::fault("XMLA", "bad", None);
         assert!(f.contains("<faultcode>XMLA</faultcode>"), "{f}");
         assert!(f.contains("<faultstring>bad</faultstring>"), "{f}");
-        // No session asked for -> no <Header> element, plain client shape.
-        assert!(!f.contains("<SOAP-ENV:Header>"), "{f}");
+        // No session asked for -> empty <Header>, which is what eMondrian
+        // emits (the corpus golden files compare the envelope byte-for-byte).
+        assert!(f.contains("<SOAP-ENV:Header>\n</SOAP-ENV:Header>"), "{f}");
     }
 
     #[test]
@@ -796,6 +863,23 @@ mod tests {
         let r = soap::execute_response("<root/>", None);
         assert!(r.contains("<ExecuteResponse"), "{r}");
         assert!(r.contains("<root/>"), "{r}");
+    }
+
+    /// `mddataset::encode` already terminates `<root>` with a newline. The
+    /// template must not add a second one, or every response carries a blank
+    /// line before `</return>` that eMondrian does not have (and that the
+    /// MDDataSet parity test sees as the only remaining difference).
+    #[test]
+    fn execute_response_does_not_double_the_root_newline() {
+        let r = soap::execute_response("    <root>\n    </root>\n", None);
+        assert!(
+            r.contains("    </root>\n  </return>"),
+            "blank line before </return>:\n{r}"
+        );
+        assert!(!r.contains("</root>\n\n"), "{r}");
+        // A root without a trailing newline still gets exactly one.
+        let bare = soap::execute_response("    <root/>", None);
+        assert!(bare.contains("    <root/>\n  </return>"), "{bare}");
     }
 
     #[test]
@@ -1119,9 +1203,8 @@ mod tests {
     /// type is a readable SOAP fault over 200, not a transport error. Excel
     /// probes several schema rowsets it does not know are unsupported
     /// (the wizard got "unknown Discover request type 'MDSCHEMA_CATALOGS'"
-    /// behind a 400 and aborted with "cannot obtain a list of databases"),
-    /// and MSOLAP can only fall back to another rowset if it can read the
-    /// fault. eMondrian answers its equivalent faults with 200 as well.
+    /// `MDSCHEMA_ACTIONS` is now in SUPPORTED and returns an empty rowset,
+    /// so use a truly unknown request type for this test.
     #[tokio::test]
     async fn unknown_discover_request_type_is_a_soap_fault_over_200() {
         let state = AppState::from_parts(
@@ -1135,7 +1218,7 @@ mod tests {
             .parse()
             .unwrap();
         headers.insert("SOAPAction", soap_action);
-        let body = r#"<Discover xmlns="urn:schemas-microsoft-com:xml-analysis"><RequestType>MDSCHEMA_ACTIONS</RequestType></Discover>"#;
+        let body = r#"<Discover xmlns="urn:schemas-microsoft-com:xml-analysis"><RequestType>MDSCHEMA_FOO_BAR</RequestType></Discover>"#;
         let resp = handle_xmla(State(state), headers, body.to_string()).await;
         assert_eq!(
             resp.status(),
@@ -1150,7 +1233,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            text.contains("<faultstring>unknown Discover request type 'MDSCHEMA_ACTIONS'"),
+            text.contains("<faultstring>unknown Discover request type 'MDSCHEMA_FOO_BAR'"),
             "{text}"
         );
     }
@@ -1394,6 +1477,83 @@ mod tests {
     #[test]
     fn extract_restrictions_empty_when_absent() {
         assert!(extract_restrictions("<Discover/>").is_empty());
+    }
+
+    /// MSOLAP does not send `<CUBE_NAME>Sales</CUBE_NAME>`; it sends
+    /// `<CUBE_NAME><Value>Sales</Value></CUBE_NAME>`. Reading only the bare
+    /// shape silently produced an *empty* restriction value, which is how the
+    /// Data Connection Wizard's database list came up empty: MSOLAP narrowed
+    /// `MDSCHEMA_CATALOGS` with `<CATALOG_NAME><Value>FoodMart</Value>…`, the
+    /// restriction matched nothing, and the dropdown showed nothing at all.
+    #[test]
+    fn extract_restrictions_reads_the_value_wrapped_shape() {
+        let xml = r#"<Restrictions><RestrictionList><CATALOG_NAME><Value>FoodMart</Value></CATALOG_NAME></RestrictionList></Restrictions>"#;
+        assert_eq!(extract_restrictions(xml), vec![("CATALOG_NAME", "FoodMart")]);
+    }
+
+    /// A repeated `<Value>` is how MSOLAP asks for several names at once (it
+    /// sends five `PropertyName`s on one `DISCOVER_PROPERTIES`), so each value
+    /// is its own restriction rather than a concatenation.
+    #[test]
+    fn extract_restrictions_reads_repeated_value_children() {
+        let xml = r#"<Restrictions><RestrictionList><PropertyName><Value>Catalog</Value><Value>Format</Value><Value>Roles</Value></PropertyName></RestrictionList></Restrictions>"#;
+        assert_eq!(
+            extract_restrictions(xml),
+            vec![
+                ("PropertyName", "Catalog"),
+                ("PropertyName", "Format"),
+                ("PropertyName", "Roles"),
+            ]
+        );
+    }
+
+    /// The bare shape is the one the XMLA spec spells out, so both must work:
+    /// the oracle and our own tests use it, and MSOLAP uses the wrapped one.
+    #[test]
+    fn extract_restrictions_reads_mixed_shapes() {
+        let xml = r#"<Restrictions><RestrictionList><CATALOG_NAME>FoodMart</CATALOG_NAME><CUBE_NAME><Value>Sales</Value></CUBE_NAME><LEVEL_NUMBER><Value>0</Value></LEVEL_NUMBER></RestrictionList></Restrictions>"#;
+        assert_eq!(
+            extract_restrictions(xml),
+            vec![
+                ("CATALOG_NAME", "FoodMart"),
+                ("CUBE_NAME", "Sales"),
+                ("LEVEL_NUMBER", "0"),
+            ]
+        );
+    }
+
+    /// The end-to-end symptom of reading only the bare shape: Excel's Data
+    /// Connection Wizard narrows `MDSCHEMA_CATALOGS` with the wrapped shape, the
+    /// restriction came back empty, the catalog matched nothing, and the
+    /// database dropdown was empty -- reported from a live Excel session as
+    /// "after connection, the modal in excel asked for database and the db list
+    /// was empty".
+    #[tokio::test]
+    async fn catalogs_answer_the_value_wrapped_restriction() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        let soap_action = "\"urn:schemas-microsoft-com:xml-analysis:Discover\""
+            .parse()
+            .unwrap();
+        headers.insert("SOAPAction", soap_action);
+        let body = r#"<Discover xmlns="urn:schemas-microsoft-com:xml-analysis"><RequestType>MDSCHEMA_CATALOGS</RequestType><Restrictions><RestrictionList><CATALOG_NAME><Value>FoodMart</Value></CATALOG_NAME></RestrictionList></Restrictions><Properties><PropertyList><Catalog>FoodMart</Catalog></PropertyList></Properties></Discover>"#;
+        let resp = handle_xmla(State(state), headers, body.to_string()).await;
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("<CATALOG_NAME>FoodMart</CATALOG_NAME>"),
+            "the wrapper must not empty the catalog row: {text}"
+        );
     }
 
     // ── Row security: the role an Execute runs under (SPEC §3 item 5) ──

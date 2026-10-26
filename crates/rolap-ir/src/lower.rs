@@ -46,7 +46,9 @@ use rolap_semantic::{
 };
 
 use super::olap::{Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr};
-use super::rel::{AggExpr, Aggregation, BinOp, Expr, RelNode, RelPlan, SortDir};
+use super::rel::{
+    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, SortDir,
+};
 
 /// Lowering failures. Every variant names what could not be lowered and why
 /// — lowering fails closed, never by silently dropping a predicate or set.
@@ -140,6 +142,8 @@ pub fn lower(
 
     let resolved = resolve_measures(&measure_refs, &ctx)?;
     let measure_columns: Vec<String> = resolved.outputs.iter().map(|o| o.alias.clone()).collect();
+    let measure_formats: Vec<Option<String>> =
+        resolved.outputs.iter().map(|o| o.format.clone()).collect();
 
     // Sort keys reference projected measure aliases (validated present).
     let mut sort_keys: Vec<(String, SortDir)> = Vec::new();
@@ -153,6 +157,13 @@ pub fn lower(
 
     let axis_columns: Vec<Vec<String>> =
         axes_branches.iter().map(|b| union_group_cols(b)).collect();
+
+    // Each axis column's MDX identity (hierarchy + level name), so the
+    // cellset can emit one eMondrian-shaped member per hierarchy.
+    let axis_column_meta: Vec<Vec<AxisColumnMeta>> = axis_columns
+        .iter()
+        .map(|cols| cols.iter().map(|c| column_meta(cube, c)).collect())
+        .collect();
 
     // Hierarchy (dimension) name per axis — from the axis sets' dimension.
     // Measures axes report "[Measures]" (eMondrian's hierarchy name).
@@ -180,10 +191,12 @@ pub fn lower(
     let security = q.security.map(|p| lower_predicate(p, &ctx)).transpose()?;
 
     let needed = needed_dims(cube, &combined, &slicer_filters, security.as_ref());
+    let base = build_base(cube, &needed);
     let parts = PlanParts {
+        cube,
         slicer: slicer_filters,
         security,
-        base: build_base(cube, &needed),
+        base,
         aggregates: resolved.aggregates,
         outputs: resolved
             .outputs
@@ -235,7 +248,9 @@ pub fn lower(
         root: top,
         cube_name: cube.name.clone(),
         axis_columns,
+        axis_column_meta,
         axis_hierarchies,
+        measure_formats,
         measure_columns,
         fact_table: cube.fact_table.clone(),
     })
@@ -692,6 +707,37 @@ fn qual(dim: &Dimension, column: &str) -> String {
     format!("{}.{column}", dim.table)
 }
 
+/// Map a qualified group column (`foodmart.time_by_day.the_year`) back to
+/// its MDX identity: the dimension (hierarchy) name plus the level name.
+///
+/// `qual` is the only producer of these names, so the reverse lookup is
+/// exact. An unmapped column (a measure alias, or a column no level
+/// claims) yields its bare table as the hierarchy and the column as the
+/// level — the cellset degrades to `[Table].[value]`, never a panic.
+fn column_meta(cube: &Cube, qualified: &str) -> AxisColumnMeta {
+    for dim in &cube.dimensions {
+        let prefix = format!("{}.", dim.table);
+        if let Some(column) = qualified.strip_prefix(&prefix) {
+            if let Some(hier) = dim.hierarchies.first() {
+                if let Some(level) = hier.levels.iter().find(|l| l.column == column) {
+                    return AxisColumnMeta {
+                        hierarchy: dim.name.clone(),
+                        level_name: level.name.clone(),
+                    };
+                }
+            }
+            return AxisColumnMeta {
+                hierarchy: dim.name.clone(),
+                level_name: column.to_string(),
+            };
+        }
+    }
+    AxisColumnMeta {
+        hierarchy: qualified.to_string(),
+        level_name: qualified.to_string(),
+    }
+}
+
 /// Split `[A].[B]` into segments.
 fn split_segments(unique_name: &str) -> Vec<String> {
     unique_name
@@ -856,6 +902,9 @@ struct MeasureOut {
     alias: String,
     /// `None` for plain measures (aggregate passthrough).
     expr: Option<Expr>,
+    /// The measure's Excel number format, inherited through calculated
+    /// members when the member declares none of its own.
+    format: Option<String>,
 }
 
 struct ResolvedMeasures {
@@ -907,8 +956,13 @@ fn resolve_measure_ref(
                 .cube
                 .measure(&alias)
                 .ok_or_else(|| LowerError::UnknownMeasure(unique_name.to_string()))?;
+            let format = m.format_string.clone();
             register_plain(ctx.cube, m, aggregates, seen);
-            Ok(MeasureOut { alias, expr: None })
+            Ok(MeasureOut {
+                alias,
+                expr: None,
+                format,
+            })
         }
         Some(text) => {
             if stack.contains(&unique_name.to_string()) {
@@ -924,13 +978,51 @@ fn resolve_measure_ref(
             stack.push(unique_name.to_string());
             let ast = rolap_mdx::expr::parse(&text)
                 .map_err(|e| LowerError::BadExpression(format!("{unique_name}: {e}")))?;
+            // Declared format wins (a `WITH MEMBER ... FORMAT_STRING="..."` or
+            // a schema `<CalculatedMember formatString>`), else Mondrian's
+            // rule: inherit the first measure the expression references, so
+            // `Profit = Store Sales - Store Cost` formats like Store Sales.
+            let format = ctx
+                .with_members
+                .get(unique_name)
+                .and_then(|w| w.format_string.clone())
+                .or_else(|| {
+                    ctx.cube
+                        .measure(&alias)
+                        .filter(|m| m.calculated)
+                        .and_then(|m| m.format_string.clone())
+                })
+                .or_else(|| inherited_format(&ast, ctx));
             let expr = build_calc_expr(&ast, ctx, stack, aggregates, seen)?;
             stack.pop();
             Ok(MeasureOut {
                 alias,
                 expr: Some(expr),
+                format,
             })
         }
+    }
+}
+
+/// Number format of the first measure a calculated expression references,
+/// so a calculated member with no declared format still formats its cells.
+fn inherited_format(ast: &rolap_mdx::expr::Expr, ctx: &LowerCtx) -> Option<String> {
+    match ast {
+        rolap_mdx::expr::Expr::Member { unique_name, .. } => {
+            let alias = last_segment(unique_name);
+            ctx.with_members
+                .get(unique_name)
+                .and_then(|w| w.format_string.clone())
+                .or_else(|| {
+                    ctx.cube
+                        .measure(&alias)
+                        .and_then(|m| m.format_string.clone())
+                })
+        }
+        rolap_mdx::expr::Expr::Bin { left, right, .. } => {
+            inherited_format(left, ctx).or_else(|| inherited_format(right, ctx))
+        }
+        rolap_mdx::expr::Expr::Num(_) => None,
     }
 }
 
@@ -1021,6 +1113,24 @@ fn expr_columns(e: &Expr) -> Vec<&str> {
     }
 }
 
+/// Find the dimension that owns `col` (qualified as `table.column`).
+fn dimension_for_col<'a>(cube: &'a Cube, col: &str) -> Option<&'a Dimension> {
+    cube.dimensions.iter().find(|d| col.starts_with(&format!("{}.", d.table)))
+}
+
+/// All group columns in `branch` belong to the same dimension? Return it.
+fn single_axis_dimension<'a>(cube: &'a Cube, branch: &Branch) -> Option<&'a Dimension> {
+    if branch.group_cols.is_empty() {
+        return None;
+    }
+    let first = dimension_for_col(cube, &branch.group_cols[0])?;
+    if branch.group_cols.iter().all(|c| dimension_for_col(cube, c) == Some(first)) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
 /// Dimensions referenced by any branch, slicer, or security predicate — in
 /// cube declaration order (deterministic join chain).
 fn needed_dims<'a>(
@@ -1061,6 +1171,7 @@ fn build_base(cube: &Cube, needed: &[&Dimension]) -> RelNode {
                 format!("{}.{}", cube.fact_table, d.join.fact_column),
                 format!("{}.{}", d.table, d.join.dim_column),
             )],
+            kind: JoinKind::Inner,
         };
     }
     node
@@ -1068,7 +1179,8 @@ fn build_base(cube: &Cube, needed: &[&Dimension]) -> RelNode {
 
 // ── Branch → tree ────────────────────────────────────────────────────
 
-struct PlanParts {
+struct PlanParts<'a> {
+    cube: &'a Cube,
     slicer: Vec<Expr>,
     security: Option<Expr>,
     base: RelNode,
@@ -1086,6 +1198,46 @@ enum Projection {
 }
 
 fn build_branch(branch: &Branch, parts: &PlanParts, projection: &Projection) -> RelNode {
+    // Members with no facts must still appear on the axis, so when the branch
+    // is driven by exactly one dimension we enumerate from that dimension's
+    // table and join the facts optionally.
+    if let Some(axis_dim) = spine_eligible(branch, parts) {
+        return build_branch_with_spine(branch, parts, projection, axis_dim);
+    }
+    // Otherwise: fact-driven GROUP BY (crossjoins, measures-only, security).
+    build_branch_fact_driven(branch, parts, projection)
+}
+
+/// The dimension table that can enumerate this branch's axis members, when the
+/// dimension-spine plan is sound for it.
+///
+/// Requirements:
+/// - the branch's grain is a single dimension `D` (not a crossjoin);
+/// - everything the branch filters on belongs to `D`, so the `WHERE` can sit
+///   above the `LEFT JOIN` without discarding the empty members;
+/// - there is no row-security predicate: its columns are fact- or
+///   other-dimension-scoped, and putting it in `WHERE` would silently turn
+///   the outer join into an inner one (ADR-0001 keeps security where it is —
+///   the fact-driven plan applies it below the aggregation).
+fn spine_eligible<'a>(branch: &Branch, parts: &'a PlanParts) -> Option<&'a Dimension> {
+    if parts.security.is_some() {
+        return None;
+    }
+    let dim = single_axis_dimension(parts.cube, branch)?;
+    let prefix = format!("{}.", dim.table);
+    let only_dim = |predicates: &[Expr]| {
+        predicates
+            .iter()
+            .flat_map(expr_columns)
+            .all(|c| c.starts_with(&prefix))
+    };
+    if !only_dim(&branch.filters) || !only_dim(&parts.slicer) {
+        return None;
+    }
+    Some(dim)
+}
+
+fn build_branch_fact_driven(branch: &Branch, parts: &PlanParts, projection: &Projection) -> RelNode {
     let mut node = parts.base.clone();
     let mut axis_filters = parts.slicer.clone();
     axis_filters.extend(branch.filters.iter().cloned());
@@ -1095,8 +1247,8 @@ fn build_branch(branch: &Branch, parts: &PlanParts, projection: &Projection) -> 
             predicate: f,
         };
     }
-    // ADR-0001 through lowering: security is the outermost filter, directly
-    // below the aggregation every calculated member is computed from.
+    // ADR-0001: security is the outermost filter, directly below the
+    // aggregation every calculated member is computed from.
     if let Some(sec) = &parts.security {
         node = RelNode::Filter {
             source: Box::new(node),
@@ -1108,42 +1260,106 @@ fn build_branch(branch: &Branch, parts: &PlanParts, projection: &Projection) -> 
         group_by: branch.group_cols.clone(),
         measures: parts.aggregates.clone(),
     };
+    project_above_aggregate(node, branch, parts, projection)
+}
+
+/// Build a branch whose axis members come from the **dimension table** rather
+/// than from the fact rows.
+///
+/// ```text
+/// Aggregate(group_by = axis cols, measures)
+///   ← Filter(axis + slicer)              -- all on the dimension table
+///     ← LeftJoin
+///         left:  Scan(dimension table)   -- every member: Q1, Q2, Q3
+///         right: Scan(fact table)        -- only purchased: Q1, Q2
+///         on:    dim.<key> = fact.<key>
+/// ```
+///
+/// A plain fact-driven `GROUP BY` cannot produce Q3: no fact row mentions a
+/// quarter with no sales, so the group does not exist and the member is
+/// missing from the axis entirely. eMondrian enumerates the axis from
+/// `time_by_day` and renders the missing cell as empty; so do we.
+fn build_branch_with_spine(
+    branch: &Branch,
+    parts: &PlanParts,
+    projection: &Projection,
+    axis_dim: &Dimension,
+) -> RelNode {
+    let mut node = RelNode::Join {
+        left: Box::new(RelNode::Scan {
+            table: axis_dim.table.clone(),
+        }),
+        right: Box::new(RelNode::Scan {
+            table: parts.cube.fact_table.clone(),
+        }),
+        keys: vec![(
+            format!("{}.{}", axis_dim.table, axis_dim.join.dim_column),
+            format!("{}.{}", parts.cube.fact_table, axis_dim.join.fact_column),
+        )],
+        kind: JoinKind::Left,
+    };
+
+    let mut axis_filters = parts.slicer.clone();
+    axis_filters.extend(branch.filters.iter().cloned());
+    if let Some(f) = and_all_opt(&axis_filters) {
+        node = RelNode::Filter {
+            source: Box::new(node),
+            predicate: f,
+        };
+    }
+
+    node = RelNode::Aggregate {
+        source: Box::new(node),
+        group_by: branch.group_cols.clone(),
+        measures: parts.aggregates.clone(),
+    };
+
+    project_above_aggregate(node, branch, parts, projection)
+}
+
+/// Calculated members (and union schema padding) are computed in a `Project`
+/// directly above the aggregation. A passthrough-only project would be a
+/// no-op node, so a single branch only gets one when a calculated member
+/// forces it.
+fn project_above_aggregate(
+    node: RelNode,
+    branch: &Branch,
+    parts: &PlanParts,
+    projection: &Projection,
+) -> RelNode {
     let has_calc = parts
         .outputs
         .iter()
         .any(|(_, e)| !matches!(e, Expr::Column(_)));
-    // Union branches always project (schema padding); single branches only
-    // when a calculated member needs computing — a passthrough-only project
-    // would be a no-op node.
     let project = match projection {
         Projection::Padded { .. } => true,
         Projection::Single => has_calc,
     };
-    if project {
-        let mut columns: Vec<(String, Expr)> = match projection {
-            Projection::Single => branch
-                .group_cols
-                .iter()
-                .map(|c| (c.clone(), Expr::Column(c.clone())))
-                .collect(),
-            Projection::Padded { common } => common
-                .iter()
-                .map(|c| {
-                    if branch.group_cols.contains(c) {
-                        (c.clone(), Expr::Column(c.clone()))
-                    } else {
-                        (c.clone(), Expr::Null)
-                    }
-                })
-                .collect(),
-        };
-        columns.extend(parts.outputs.iter().cloned());
-        node = RelNode::Project {
-            source: Box::new(node),
-            columns,
-        };
+    if !project {
+        return node;
     }
-    node
+    let mut columns: Vec<(String, Expr)> = match projection {
+        Projection::Single => branch
+            .group_cols
+            .iter()
+            .map(|c| (c.clone(), Expr::Column(c.clone())))
+            .collect(),
+        Projection::Padded { common } => common
+            .iter()
+            .map(|c| {
+                if branch.group_cols.contains(c) {
+                    (c.clone(), Expr::Column(c.clone()))
+                } else {
+                    (c.clone(), Expr::Null)
+                }
+            })
+            .collect(),
+    };
+    columns.extend(parts.outputs.iter().cloned());
+    RelNode::Project {
+        source: Box::new(node),
+        columns,
+    }
 }
 
 #[cfg(test)]
@@ -1206,5 +1422,164 @@ mod tests {
         let merged = merge_union(vec![a, b]);
         assert_eq!(merged.len(), 1);
         assert!(merged[0].filters.is_empty());
+    }
+
+    // ── Dimension-spine (empty axis members) ─────────────────────────
+
+    fn dim(name: &str, table: &str, key: &str) -> Dimension {
+        Dimension {
+            name: name.to_string(),
+            table: table.to_string(),
+            join: rolap_semantic::Join {
+                fact_column: key.to_string(),
+                dim_column: key.to_string(),
+                relationship: rolap_semantic::Relationship::ManyToOne,
+            },
+            hierarchies: vec![],
+        }
+    }
+
+    fn test_cube() -> Cube {
+        Cube {
+            name: "Sales".to_string(),
+            description: None,
+            datasource: "ch".to_string(),
+            fact_table: "foodmart.sales_fact_1997".to_string(),
+            grain: "one sale".to_string(),
+            measures: vec![],
+            dimensions: vec![
+                dim("Time", "foodmart.time_by_day", "time_id"),
+                dim("Product", "foodmart.product", "product_id"),
+            ],
+            roles: vec![],
+        }
+    }
+
+    fn time_branch() -> Branch {
+        Branch {
+            filters: vec![Expr::Binary {
+                left: Box::new(Expr::Column("foodmart.time_by_day.the_year".to_string())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Num(1997.0)),
+            }],
+            group_cols: vec!["foodmart.time_by_day.quarter".to_string()],
+        }
+    }
+
+    fn parts<'a>(cube: &'a Cube, slicer: Vec<Expr>, security: Option<Expr>) -> PlanParts<'a> {
+        PlanParts {
+            cube,
+            slicer,
+            security,
+            base: RelNode::Scan {
+                table: cube.fact_table.clone(),
+            },
+            aggregates: vec![AggExpr {
+                alias: "Unit Sales".to_string(),
+                aggregation: Aggregation::Sum,
+                column: Some("foodmart.sales_fact_1997.unit_sales".to_string()),
+            }],
+            outputs: vec![(
+                "Unit Sales".to_string(),
+                Expr::Column("Unit Sales".to_string()),
+            )],
+        }
+    }
+
+    /// A member with no facts (Q3 in the fixture) must still reach the axis,
+    /// so the dimension table drives `FROM` and the fact table is joined
+    /// optionally.
+    #[test]
+    fn single_dimension_branch_enumerates_from_the_dimension_table() {
+        let cube = test_cube();
+        let branch = time_branch();
+        let p = parts(&cube, Vec::new(), None);
+        let plan = build_branch(&branch, &p, &Projection::Single);
+
+        let RelNode::Aggregate { source, group_by, .. } = plan else {
+            panic!("expected Aggregate at the top, got {plan:#?}");
+        };
+        assert_eq!(group_by, vec!["foodmart.time_by_day.quarter".to_string()]);
+        // Filter(axis) sits above the join.
+        let RelNode::Filter { source: inner, .. } = *source else {
+            panic!("expected Filter above the join, got {source:#?}");
+        };
+        let RelNode::Join { left, right, keys, kind } = *inner else {
+            panic!("expected Join below the filter, got {inner:#?}");
+        };
+        assert_eq!(kind, JoinKind::Left);
+        assert_eq!(
+            *left,
+            RelNode::Scan {
+                table: "foodmart.time_by_day".to_string()
+            },
+            "the dimension table must be the preserved (left) side"
+        );
+        assert_eq!(
+            *right,
+            RelNode::Scan {
+                table: "foodmart.sales_fact_1997".to_string()
+            }
+        );
+        assert_eq!(
+            keys,
+            vec![(
+                "foodmart.time_by_day.time_id".to_string(),
+                "foodmart.sales_fact_1997.time_id".to_string()
+            )]
+        );
+    }
+
+    /// A slice on a *different* dimension cannot be pushed into the outer
+    /// join's `WHERE` (it would drop the very members the spine adds), so
+    /// that plan stays fact-driven.
+    #[test]
+    fn slice_on_another_dimension_stays_fact_driven() {
+        let cube = test_cube();
+        let branch = time_branch();
+        let slicer = vec![Expr::Binary {
+            left: Box::new(Expr::Column(
+                "foodmart.product.product_category".to_string(),
+            )),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Str("Drink".to_string())),
+        }];
+        let p = parts(&cube, slicer, None);
+        assert!(spine_eligible(&branch, &p).is_none());
+
+        let plan = build_branch(&branch, &p, &Projection::Single);
+        let mut node = &plan;
+        while let RelNode::Filter { source, .. } = node {
+            node = source;
+        }
+        let RelNode::Aggregate { source, .. } = node else {
+            panic!("expected Aggregate, got {plan:#?}");
+        };
+        let mut node = source.as_ref();
+        while let RelNode::Filter { source, .. } = node {
+            node = source;
+        }
+        assert_eq!(
+            *node,
+            RelNode::Scan {
+                table: "foodmart.sales_fact_1997".to_string()
+            },
+            "a cross-dimension slice must keep the fact table as the base"
+        );
+    }
+
+    /// Row security is fact-scoped, so the spine plan would silently turn the
+    /// outer join into an inner one. Security keeps the fact-driven plan.
+    #[test]
+    fn security_predicate_stays_fact_driven() {
+        let cube = test_cube();
+        let branch = time_branch();
+        let security = Some(Expr::Binary {
+            left: Box::new(Expr::Column("store_id".to_string())),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Num(7.0)),
+        });
+        let p = parts(&cube, Vec::new(), security);
+        assert!(spine_eligible(&branch, &p).is_none());
     }
 }

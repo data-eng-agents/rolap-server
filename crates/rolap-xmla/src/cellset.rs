@@ -19,7 +19,7 @@
 use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::DataType;
 
-use rolap_ir::RelPlan;
+use rolap_ir::{RelNode, RelPlan};
 
 /// One axis member as it appears in a tuple.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +29,10 @@ pub struct Member {
     pub caption: String,
     pub level_name: String,
     pub level_number: u32,
+    /// eMondrian's expand/collapse hint. Excel reads it for pivot UI state
+    /// only, never for values, so 0 is a safe default until the child-count
+    /// rule is pinned (docs/PHASE3-T4-MDXDATASET-PARITY.md item 4).
+    pub display_info: u32,
 }
 
 impl Member {
@@ -40,15 +44,61 @@ impl Member {
             caption: String::new(),
             level_name: String::new(),
             level_number: 0,
+            display_info: 0,
         }
     }
 }
 
-/// One axis: its hierarchy name + ordered tuples.
+/// Build the one member eMondrian emits for a hierarchy's columns in a row.
+///
+/// `path` is that hierarchy's level values for the row (skipping UNION-padded
+/// NULLs, exactly as eMondrian renders a truncated path), `level` the MDX
+/// level name the deepest populated column implements. `[Time]` +
+/// `["1997", "Q1"]` + `Quarter` becomes `UName [Time].[1997].[Q1]`,
+/// `Caption Q1`, `LName [Time].[Quarter]` and `LNum 2`.
+fn member_from_path(hierarchy: &str, path: &[String], level: Option<&str>) -> Member {
+    if path.is_empty() {
+        // Union-padded row: the (All)-style subtotal label is a client concern.
+        return Member::empty(hierarchy);
+    }
+    let hier = bracketed(hierarchy);
+    let unique_name = format!("{}.[{}]", hier, path.join("].["));
+    // The path length is the level the member sits at, so a padded row keeps
+    // the shallower level rather than the column count.
+    let level_number = path.len() as u32;
+    Member {
+        hierarchy: hier.clone(),
+        unique_name,
+        caption: path.last().cloned().unwrap_or_default(),
+        level_name: match level {
+            Some(l) => format!("{}.[{}]", hier, l),
+            None => format!("{}.Level{}", hier, level_number.saturating_sub(1)),
+        },
+        level_number,
+        display_info: 0,
+    }
+}
+
+/// `[Hierarchy]`, from either `[Hierarchy]` or a bare `Hierarchy`.
+fn bracketed(name: &str) -> String {
+    if name.starts_with('[') && name.ends_with(']') {
+        name.to_string()
+    } else {
+        format!("[{name}]")
+    }
+}
+
+/// One axis: the hierarchies it spans + ordered tuples.
+///
+/// A plain axis (`{[Time].[1997].Children} ON ROWS`) spans one hierarchy, but
+/// a crossjoin axis spans one per crossjoined set
+/// (`CrossJoin({[Product].Members}, {[Time].Members})` → `[Product]` and
+/// `[Time]`). eMondrian emits one `<HierarchyInfo>` per hierarchy, so this is
+/// a list rather than the single name the pre-T4e shape assumed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Axis {
     pub name: String,
-    pub hierarchy: String,
+    pub hierarchies: Vec<String>,
     pub tuples: Vec<Vec<Member>>,
 }
 
@@ -61,6 +111,9 @@ pub struct Cellset {
     /// Row-major over the axis cross product (axis 0 fastest), after
     /// `NON EMPTY` filtering. Each entry is one row's measure values.
     pub cells: Vec<Vec<Option<f64>>>,
+    /// Parallel to each cell's measure values: the measure's Excel number
+    /// format (`#,###`, `#,###.00`), or `None` for a calculated member.
+    pub measure_formats: Vec<Option<String>>,
 }
 
 /// Materialize a query result into a [`Cellset`].
@@ -74,18 +127,39 @@ pub fn materialize(plan: &RelPlan, batches: &[RecordBatch]) -> Result<Cellset, C
     // Sort by axis values (axis0 first) so axis0 varies fastest — the
     // row-major cell ordinal layout depends on this. NULLs sort first
     // (matching SQL ASC behavior).
-    rows.sort_by(|a, b| {
-        let a_key: Vec<&Option<String>> = a.axis_values.iter().flatten().collect();
-        let b_key: Vec<&Option<String>> = b.axis_values.iter().flatten().collect();
-        a_key.cmp(&b_key)
-    });
+    //
+    // Unless the plan orders its own rows: a top-level `Sort` becomes the
+    // query's `ORDER BY`, and that order *is* the axis order (`TopCount`,
+    // `Order(...)`). Re-sorting by axis values would silently undo it — a
+    // TopCount would come back in member order with the right members.
+    if !plan_orders_rows(plan) {
+        rows.sort_by(|a, b| {
+            let a_key: Vec<&Option<String>> = a.axis_values.iter().flatten().collect();
+            let b_key: Vec<&Option<String>> = b.axis_values.iter().flatten().collect();
+            a_key.cmp(&b_key)
+        });
+    }
     let axes = build_axes(plan, &rows)?;
     let cells = build_cells(plan, &rows);
     Ok(Cellset {
         cube_name: plan.cube_name.clone(),
         axes,
         cells,
+        measure_formats: plan.measure_formats.clone(),
     })
+}
+
+/// Does the plan order its own rows? `rolap-sql::compile_top` folds a
+/// top-level `Sort` (and the `Limit` around it) into `ORDER BY`/`LIMIT`.
+fn plan_orders_rows(plan: &RelPlan) -> bool {
+    let mut node = &plan.root;
+    loop {
+        match node {
+            RelNode::Sort { .. } => return true,
+            RelNode::Limit { source, .. } => node = source,
+            _ => return false,
+        }
+    }
 }
 
 /// One result row: axis column values (strings; NULL → empty member) +
@@ -302,6 +376,26 @@ fn build_axes(plan: &RelPlan, rows: &[Row]) -> Result<Vec<Axis>, CellsetError> {
     let mut axes = Vec::with_capacity(plan.axis_columns.len());
     for (i, cols) in plan.axis_columns.iter().enumerate() {
         let hierarchy = plan.axis_hierarchies.get(i).cloned().unwrap_or_default();
+        // Per-column MDX identity; absent when a caller builds a plan by
+        // hand (tests) or the plan predates the metadata.
+        let meta = plan
+            .axis_column_meta
+            .get(i)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // One `<HierarchyInfo>` per hierarchy on the axis, in tuple order.
+        // A crossjoin contributes several; dedup keeps a hierarchy's
+        // contiguous level columns from declaring it twice.
+        let mut hierarchies: Vec<String> = Vec::new();
+        for m in meta {
+            if !hierarchies.contains(&m.hierarchy) {
+                hierarchies.push(m.hierarchy.clone());
+            }
+        }
+        if hierarchies.is_empty() {
+            // Measures axes (and hand-built plans) carry it per axis.
+            hierarchies.push(hierarchy.clone());
+        }
         // Measures axes carry no group columns (measures contribute output
         // columns, not grouping — see lower.rs `expand_set` Explicit). They
         // still need one tuple per measure or the axis renders empty
@@ -320,37 +414,57 @@ fn build_axes(plan: &RelPlan, rows: &[Row]) -> Result<Vec<Axis>, CellsetError> {
                         caption: alias.clone(),
                         level_name: format!("[{bare}].[MeasuresLevel]"),
                         level_number: 0,
+                        display_info: 0,
                     }]
                 })
                 .collect();
             axes.push(Axis {
                 name: format!("Axis{i}"),
-                hierarchy,
+                hierarchies,
                 tuples,
             });
             continue;
         }
         let mut tuples: Vec<Vec<Member>> = Vec::with_capacity(rows.len());
         for row in rows {
-            let mut members = Vec::with_capacity(cols.len());
-            for (lvl, _c) in cols.iter().enumerate() {
+            // One member per hierarchy: the columns of a hierarchy are
+            // contiguous (lower.rs appends level columns per dimension in
+            // order), so consecutive runs of the same hierarchy collapse
+            // into one member carrying the whole path — eMondrian's shape.
+            let mut members: Vec<Member> = Vec::new();
+            let mut path: Vec<String> = Vec::new();
+            let mut current: Option<String> = None;
+            let mut level: Option<String> = None;
+            for lvl in 0..cols.len() {
+                let col_meta = meta.get(lvl);
+                let hier = col_meta
+                    .map(|m| m.hierarchy.clone())
+                    .unwrap_or_else(|| hierarchy.clone());
+                if current.as_deref() != Some(hier.as_str()) {
+                    if let Some(prev) = current.take() {
+                        members.push(member_from_path(&prev, &path, level.as_deref()));
+                    }
+                    path.clear();
+                    level = None;
+                    current = Some(hier);
+                }
                 let value = row
                     .axis_values
                     .get(i)
                     .and_then(|v| v.get(lvl))
                     .cloned()
                     .flatten();
-                members.push(match value {
-                    Some(v) => Member {
-                        hierarchy: hierarchy.clone(),
-                        // Canonical MDX unique name: [Hierarchy].[Caption].
-                        unique_name: format!("[{hierarchy}].[{v}]"),
-                        caption: v.clone(),
-                        level_name: format!("[{hierarchy}].Level{lvl}"),
-                        level_number: lvl as u32,
-                    },
-                    None => Member::empty(&hierarchy),
-                });
+                if let Some(v) = value {
+                    path.push(v);
+                    // Only a populated column extends the member's level; a
+                    // union-padded NULL leaves the path at its true depth.
+                    if let Some(m) = col_meta {
+                        level = Some(m.level_name.clone());
+                    }
+                }
+            }
+            if let Some(prev) = current.take() {
+                members.push(member_from_path(&prev, &path, level.as_deref()));
             }
             // Deduplicate consecutive tuples (rows are sorted, so identical
             // tuples are adjacent). Each axis lists each distinct tuple once.
@@ -360,7 +474,7 @@ fn build_axes(plan: &RelPlan, rows: &[Row]) -> Result<Vec<Axis>, CellsetError> {
         }
         axes.push(Axis {
             name: format!("Axis{i}"),
-            hierarchy,
+            hierarchies,
             tuples,
         });
     }
@@ -396,11 +510,129 @@ mod tests {
                 table: "t".to_string(),
             },
             cube_name: "Sales".to_string(),
-            axis_columns: axis,
+            axis_columns: axis.clone(),
+            axis_column_meta: axis
+                .iter()
+                .map(|cols| {
+                    cols.iter()
+                        .map(|c| rolap_ir::AxisColumnMeta {
+                            hierarchy: c.rsplit('.').nth(1).unwrap_or("t").to_string(),
+                            level_name: c.rsplit('.').next().unwrap_or(c).to_string(),
+                        })
+                        .collect()
+                })
+                .collect(),
             axis_hierarchies: vec!["t".to_string()],
+            measure_formats: vec![None; measures.len()],
             measure_columns: measures,
             fact_table: "t".to_string(),
         }
+    }
+
+    #[test]
+    fn one_member_per_hierarchy_carries_the_full_path() {
+        // eMondrian emits ONE member per hierarchy per tuple, with the whole
+        // path ([Time].[1997].[Q1]), not one member per level column. This is
+        // the shape Excel's pivot cache reads for row/column labels.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("db.t.the_year", DataType::Utf8, true),
+            Field::new("db.t.quarter", DataType::Utf8, true),
+            Field::new("db.f.unit_sales", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["1997", "1997"])),
+                Arc::new(StringArray::from(vec!["Q1", "Q2"])),
+                Arc::new(Float64Array::from(vec![16.0, 15.0])),
+            ],
+        )
+        .unwrap();
+        let mut p = plan(
+            vec![vec!["db.t.the_year".into(), "db.t.quarter".into()]],
+            vec!["db.f.unit_sales".into()],
+        );
+        // As lower.rs now reports it: hierarchy Time, levels Year then Quarter.
+        p.axis_column_meta = vec![vec![
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Year".to_string(),
+            },
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Quarter".to_string(),
+            },
+        ]];
+        p.axis_hierarchies = vec!["[Time]".to_string()];
+        let cs = materialize(&p, &[batch]).unwrap();
+        assert_eq!(cs.axes.len(), 1);
+        let tuple0 = &cs.axes[0].tuples[0];
+        assert_eq!(tuple0.len(), 1, "one member per hierarchy, not per level");
+        let m = &tuple0[0];
+        assert_eq!(m.hierarchy, "[Time]");
+        assert_eq!(m.unique_name, "[Time].[1997].[Q1]");
+        assert_eq!(m.caption, "Q1");
+        assert_eq!(m.level_name, "[Time].[Quarter]");
+        assert_eq!(m.level_number, 2);
+        // Cells still follow the row order.
+        assert_eq!(cs.cells, vec![vec![Some(16.0)], vec![Some(15.0)]]);
+    }
+
+    #[test]
+    fn multiple_hierarchies_stay_separate_members() {
+        // CrossJoin keeps product and time as sibling members in one tuple.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("db.t.the_year", DataType::Utf8, true),
+            Field::new("db.t.quarter", DataType::Utf8, true),
+            Field::new("db.p.product_family", DataType::Utf8, true),
+            Field::new("db.f.unit_sales", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["1997"])),
+                Arc::new(StringArray::from(vec!["Q1"])),
+                Arc::new(StringArray::from(vec!["Drink"])),
+                Arc::new(Float64Array::from(vec![16.0])),
+            ],
+        )
+        .unwrap();
+        let mut p = plan(
+            vec![vec![
+                "db.t.the_year".into(),
+                "db.t.quarter".into(),
+                "db.p.product_family".into(),
+            ]],
+            vec!["db.f.unit_sales".into()],
+        );
+        p.axis_column_meta = vec![vec![
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Year".to_string(),
+            },
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Quarter".to_string(),
+            },
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Product]".to_string(),
+                level_name: "Product Family".to_string(),
+            },
+        ]];
+        let cs = materialize(&p, &[batch]).unwrap();
+        let tuple = &cs.axes[0].tuples[0];
+        assert_eq!(tuple.len(), 2, "two hierarchies → two members");
+        assert_eq!(tuple[0].unique_name, "[Time].[1997].[Q1]");
+        assert_eq!(tuple[1].unique_name, "[Product].[Drink]");
+        assert_eq!(tuple[1].level_name, "[Product].[Product Family]");
+        assert_eq!(tuple[1].level_number, 1);
+        // The axis itself has to name both, in tuple order — MDDataSet
+        // declares one `<HierarchyInfo>` per hierarchy on an axis, and a
+        // one-name-per-axis shape mislabels the crossjoined columns.
+        assert_eq!(
+            cs.axes[0].hierarchies,
+            vec!["[Time]".to_string(), "[Product]".to_string()]
+        );
     }
 
     #[test]
@@ -419,16 +651,73 @@ mod tests {
             ],
         )
         .unwrap();
-        let p = plan(
+        let mut p = plan(
             vec![vec!["db.t.the_year".into(), "db.t.quarter".into()]],
             vec!["db.f.unit_sales".into()],
         );
+        // Year then Quarter, one hierarchy.
+        p.axis_column_meta = vec![vec![
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Year".to_string(),
+            },
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Quarter".to_string(),
+            },
+        ]];
+        p.axis_hierarchies = vec!["[Time]".to_string()];
         let cs = materialize(&p, &[batch]).unwrap();
         assert_eq!(cs.axes.len(), 1);
         assert_eq!(cs.axes[0].tuples.len(), 2);
-        assert_eq!(cs.axes[0].tuples[0][1].caption, "Q1");
-        assert_eq!(cs.axes[0].tuples[1][1].caption, "Q2");
+        assert_eq!(cs.axes[0].tuples[0][0].caption, "Q1");
+        assert_eq!(cs.axes[0].tuples[1][0].caption, "Q2");
+        assert_eq!(cs.axes[0].tuples[0][0].unique_name, "[Time].[1997].[Q1]");
         assert_eq!(cs.cells, vec![vec![Some(16.0)], vec![Some(15.0)]]);
+    }
+
+    #[test]
+    fn an_ordered_plan_keeps_the_query_order_instead_of_re_sorting() {
+        // `TopCount(..., 2, [Measures].[Store Sales])` lowers to
+        // Limit → Sort(Store Sales DESC) → Aggregate, and rolap-sql turns
+        // that into ORDER BY ... DESC LIMIT 2. Re-sorting the rows by axis
+        // values here would hand back the *alphabetical* members with the
+        // right measures — a TopCount that is not a top anything.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("db.p.product_name", DataType::Utf8, true),
+            Field::new("db.f.store_sales", DataType::Float64, true),
+        ]));
+        // Rows arrive in ORDER BY store_sales DESC order.
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["TV", "Berries"])),
+                Arc::new(Float64Array::from(vec![1499.97, 49.9])),
+            ],
+        )
+        .unwrap();
+        let mut p = plan(
+            vec![vec!["db.p.product_name".into()]],
+            vec!["db.f.store_sales".into()],
+        );
+        p.root = RelNode::Limit {
+            n: 2,
+            source: Box::new(RelNode::Sort {
+                source: Box::new(p.root.clone()),
+                keys: vec![("Store Sales".to_string(), rolap_ir::SortDir::Desc)],
+            }),
+        };
+        let cs = materialize(&p, &[batch]).unwrap();
+        assert_eq!(
+            cs.axes[0]
+                .tuples
+                .iter()
+                .map(|t| t[0].caption.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TV", "Berries"],
+            "the query's ORDER BY must survive materialization"
+        );
+        assert_eq!(cs.cells, vec![vec![Some(1499.97)], vec![Some(49.9)]]);
     }
 
     #[test]
@@ -441,21 +730,40 @@ mod tests {
         let batch = RecordBatch::try_new(
             schema,
             vec![
-                Arc::new(StringArray::from(vec![Some("1997"), None])),
-                Arc::new(StringArray::from(vec![Some("Q1"), None])),
-                Arc::new(Float64Array::from(vec![16.0, 15.0])),
+                Arc::new(StringArray::from(vec!["1997", "1997"])),
+                Arc::new(StringArray::from(vec![None, Some("Q1")])),
+                Arc::new(Float64Array::from(vec![15.0, 16.0])),
             ],
         )
         .unwrap();
-        let p = plan(
+        let mut p = plan(
             vec![vec!["db.t.the_year".into(), "db.t.quarter".into()]],
             vec!["db.f.unit_sales".into()],
         );
+        p.axis_column_meta = vec![vec![
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Year".to_string(),
+            },
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Quarter".to_string(),
+            },
+        ]];
+        p.axis_hierarchies = vec!["[Time]".to_string()];
         let cs = materialize(&p, &[batch]).unwrap();
-        // NULLs sort first, so the empty tuple is at index 0.
-        assert_eq!(cs.axes[0].tuples[0][0].caption, "");
-        assert_eq!(cs.axes[0].tuples[0][0].unique_name, "");
-        assert_eq!(cs.axes[0].tuples[1][0].caption, "1997");
+        // A NULL sorts before a value, so the year-only (union-padded
+        // subtotal) row comes first: the path truncates at the level it
+        // actually reaches instead of guessing the quarter level.
+        assert_eq!(cs.axes[0].tuples[0][0].caption, "1997");
+        assert_eq!(cs.axes[0].tuples[0][0].unique_name, "[Time].[1997]");
+        assert_eq!(cs.axes[0].tuples[0][0].level_number, 1);
+        assert_eq!(cs.axes[0].tuples[0][0].level_name, "[Time].[Year]");
+        // The next row has the whole path and the deepest level.
+        assert_eq!(cs.axes[0].tuples[1][0].caption, "Q1");
+        assert_eq!(cs.axes[0].tuples[1][0].unique_name, "[Time].[1997].[Q1]");
+        assert_eq!(cs.axes[0].tuples[1][0].level_number, 2);
+        assert_eq!(cs.axes[0].tuples[1][0].level_name, "[Time].[Quarter]");
     }
 
     #[test]

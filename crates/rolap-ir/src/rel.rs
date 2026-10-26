@@ -7,16 +7,26 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Join kind for [`RelNode::Join`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
 /// A physical relational plan node (SPEC §1.1 item 1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RelNode {
     /// Base table scan: `SELECT * FROM <table>` (fact or dimension).
     Scan { table: String },
-    /// Inner join of two subplans on equality keys (qualified columns).
+    /// Join of two subplans on equality keys (qualified columns).
     Join {
         left: Box<RelNode>,
         right: Box<RelNode>,
         keys: Vec<(String, String)>,
+        /// Defaults to `Inner`. `Left` means all rows from `left` are
+        /// preserved; `right` columns are NULL when no match.
+        kind: JoinKind,
     },
     /// Row filter (member-equality, slicer, or security predicate).
     Filter {
@@ -119,6 +129,18 @@ pub enum Aggregation {
     Avg,
 }
 
+/// One axis column's MDX identity: the hierarchy it belongs to and the
+/// level (as the schema names it) that implements the column.
+///
+/// The cellset needs both to build the eMondrian member shape — a single
+/// `<Member>` per hierarchy carrying the *full* member path
+/// (`[Time].[1997].[Q1]`), not one per level column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxisColumnMeta {
+    pub hierarchy: String,
+    pub level_name: String,
+}
+
 /// A fully lowered relational plan plus its metadata: which cube, which
 /// axes (qualified output columns in axis order), and measures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,10 +150,19 @@ pub struct RelPlan {
     pub cube_name: String,
     /// Output columns per axis (axis 0 = columns), in tuple order.
     pub axis_columns: Vec<Vec<String>>,
+    /// Parallel to `axis_columns`: each column's hierarchy + level name.
+    /// Empty for measures axes (which carry no group columns).
+    pub axis_column_meta: Vec<Vec<AxisColumnMeta>>,
     /// Hierarchy (dimension) name per axis, for MDDataSet encoding.
     pub axis_hierarchies: Vec<String>,
     /// Measure output aliases in projection order.
     pub measure_columns: Vec<String>,
+    /// Parallel to `measure_columns`: the measure's Excel number format
+    /// (`#,###`, `#,###.00`), when the schema declares one. `None` for a
+    /// query-time calculated member and for a measure the schema does not
+    /// name — MDDataSet then uses Mondrian's default `#,###.00`.
+    #[serde(default)]
+    pub measure_formats: Vec<Option<String>>,
     /// Fact table (for EXPLAIN/debug).
     pub fact_table: String,
 }
@@ -147,7 +178,17 @@ impl RelPlan {
             if axis.is_empty() {
                 out.push_str(&format!("axis[{i}]: (none)\n"));
             } else {
-                out.push_str(&format!("axis[{i}]: {}\n", axis.join(", ")));
+                let labeled: Vec<String> = axis
+                    .iter()
+                    .zip(self.axis_column_meta.get(i).map(Vec::as_slice).unwrap_or(&[]))
+                    .map(|(c, m)| format!("{c} as [{}].[{}]", m.hierarchy, m.level_name))
+                    .collect();
+                let text = if labeled.len() == axis.len() {
+                    labeled.join(", ")
+                } else {
+                    axis.join(", ")
+                };
+                out.push_str(&format!("axis[{i}]: {text}\n"));
             }
         }
         for (i, h) in self.axis_hierarchies.iter().enumerate() {
@@ -163,14 +204,18 @@ fn render_node(node: &RelNode, depth: usize) -> String {
     let pad = "  ".repeat(depth);
     match node {
         RelNode::Scan { table } => format!("{pad}Scan {table}\n"),
-        RelNode::Join { left, right, keys } => {
+        RelNode::Join { left, right, keys, kind } => {
             let k = keys
                 .iter()
                 .map(|(l, r)| format!("{l}={r}"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let kind_str = match kind {
+                JoinKind::Inner => "Inner",
+                JoinKind::Left => "Left",
+            };
             format!(
-                "{pad}Join on {k}\n{}{}",
+                "{pad}{kind_str} Join on {k}\n{}{}",
                 render_node(left, depth + 1),
                 render_node(right, depth + 1)
             )

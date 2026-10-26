@@ -491,7 +491,61 @@ pub fn normalize_xmla_response(xml: &str) -> String {
     ] {
         redact_tag(&mut out, tag);
     }
+    // Engine-internal expand/collapse hint; see redact_display_info_values.
+    redact_display_info_values(&mut out);
     out
+}
+
+/// Canonicalize numeric cell payloads so two engines that agree to well
+/// within double precision compare equal.
+///
+/// eMondrian sums `store_sales` as a Java `double`
+/// (`1086.8399999999999 - 752` → `334.8399999999999`); ClickHouse sums the
+/// same column as an exact `Decimal` and we read it once (`334.84`). Both
+/// render `FORMATTED_VALUE` as `334.84` — which is the value a client shows —
+/// and the raw difference is ~1e-13, i.e. a decimal-vs-binary rounding
+/// artifact, not a semantic disagreement. Every other byte of the response
+/// still compares exactly.
+pub fn normalize_cell_values(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Value") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(open_end) = after.find('>') else {
+            out.push_str(after);
+            return out;
+        };
+        let open = &after[..=open_end];
+        let body = &after[open_end + 1..];
+        let Some(close_rel) = body.find("</Value>") else {
+            out.push_str(after);
+            return out;
+        };
+        let text = &body[..close_rel];
+        out.push_str(open);
+        match text.trim().parse::<f64>() {
+            Ok(v) => out.push_str(&trim_zeros(format!("{:.6}", v))),
+            Err(_) => out.push_str(text),
+        }
+        out.push_str("</Value>");
+        rest = &body[close_rel + "</Value>".len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `334.840000` → `334.84`, `16.000000` → `16`.
+fn trim_zeros(s: String) -> String {
+    if !s.contains('.') {
+        return s;
+    }
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Replaces every `<TAG>…</TAG>` span with `<TAG>REDACTED</TAG>`,
@@ -532,10 +586,103 @@ fn redact_tag(out: &mut String, tag: &str) {
     }
 }
 
+/// Redact `DisplayInfo` **member values** (`<DisplayInfo>3</DisplayInfo>`).
+///
+/// eMondrian's value is not a property of the data: the same member can be
+/// emitted as `3` in one tuple and `131075` in another tuple of the *same*
+/// response, because the high bit (0x20000) reflects whether Mondrian's
+/// member cache had been populated at the moment the tuple was written. The
+/// low bits are the member's child count. Reproducing it would mean
+/// reproducing Mondrian's evaluation order and internal cache state, and
+/// Excel reads it only to decide whether to draw an expand affordance —
+/// never to compute a value.
+///
+/// The `OlapInfo` declarations are self-closing
+/// (`<DisplayInfo name="[Time].[DISPLAY_INFO]" type="xsd:unsignedInt"/>`)
+/// and must survive untouched, so this redacts only the attribute-less
+/// element form.
+fn redact_display_info_values(out: &mut String) {
+    const OPEN: &str = "<DisplayInfo>";
+    const CLOSE: &str = "</DisplayInfo>";
+    let mut search_from = 0;
+    while let Some(rel_start) = out[search_from..].find(OPEN) {
+        let start = search_from + rel_start;
+        let content_start = start + OPEN.len();
+        let Some(rel_end) = out[content_start..].find(CLOSE) else {
+            break;
+        };
+        let end = content_start + rel_end;
+        out.replace_range(content_start..end, "REDACTED");
+        search_from = content_start + "REDACTED".len();
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `OlapInfo` declarations must survive redaction byte-for-byte while
+    /// the member values are masked — a blanket `<DisplayInfo>` scan would
+    /// swallow the declarations and every element between them.
+    #[test]
+    fn display_info_member_values_are_redacted_but_declarations_survive() {
+        let xml = "<HierarchyInfo name=\"[Time]\">\n  \
+                   <DisplayInfo name=\"[Time].[DISPLAY_INFO]\" type=\"xsd:unsignedInt\"/>\n\
+                   </HierarchyInfo>\n\
+                   <Member Hierarchy=\"[Time]\">\n  <DisplayInfo>3</DisplayInfo>\n</Member>\n\
+                   <Member Hierarchy=\"[Time]\">\n  <DisplayInfo>131075</DisplayInfo>\n</Member>";
+        let out = normalize_xmla_response(xml);
+        assert!(
+            out.contains(
+                "<DisplayInfo name=\"[Time].[DISPLAY_INFO]\" type=\"xsd:unsignedInt\"/>"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("<DisplayInfo>REDACTED</DisplayInfo>").count(), 2, "{out}");
+        assert!(!out.contains("<DisplayInfo>3</DisplayInfo>"), "{out}");
+    }
+
+    #[test]
+    fn display_info_redaction_does_not_touch_self_closing_tags_only() {
+        // A response with declarations but no members must be unchanged.
+        let xml = "<DisplayInfo name=\"[Measures].[DISPLAY_INFO]\" type=\"xsd:unsignedInt\"/>";
+        assert_eq!(normalize_xmla_response(xml), xml);
+    }
+
+    #[test]
+    fn cell_values_compare_within_double_precision() {
+        // Decimal (ClickHouse) vs Java double (Mondrian) accumulation: the
+        // formatted value agrees, the raw double differs in the 13th decimal.
+        assert_eq!(
+            normalize_cell_values(
+                "<Value xsi:type=\"xsd:double\">334.8399999999999</Value>"
+            ),
+            normalize_cell_values("<Value xsi:type=\"xsd:double\">334.84</Value>")
+        );
+        // Integers and exact decimals stay exact.
+        assert_eq!(
+            normalize_cell_values("<Value xsi:type=\"xsd:double\">16</Value>"),
+            "<Value xsi:type=\"xsd:double\">16</Value>"
+        );
+        assert_eq!(
+            normalize_cell_values("<Value xsi:type=\"xsd:double\">752</Value>"),
+            "<Value xsi:type=\"xsd:double\">752</Value>"
+        );
+        // A genuinely different value is still different.
+        assert_ne!(
+            normalize_cell_values("<Value>334.84</Value>"),
+            normalize_cell_values("<Value>334.85</Value>")
+        );
+        // Non-numeric and self-closing forms pass through untouched.
+        let other = "<Cell CellOrdinal=\"0\"><FmtValue/></Cell>";
+        assert_eq!(normalize_cell_values(other), other);
+    }
 }

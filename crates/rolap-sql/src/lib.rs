@@ -107,11 +107,17 @@ fn mark_used(used: &mut Vec<String>, cap: &str) {
 /// One flat SELECT under construction.
 #[derive(Default)]
 struct Select {
-    /// `(expr_sql, alias_sql)` from `Project` (absent → derived from
-    /// `Aggregate`, or `*` when neither exists).
-    select: Option<Vec<(String, String)>>,
+    /// `(expr, alias_sql)` from `Project` (absent → derived from
+    /// `Aggregate`, or `*` when neither exists). Kept as IR expressions
+    /// rather than SQL text because a `Project` above an `Aggregate`
+    /// legitimately references measure aliases (`Profit = Store Sales -
+    /// Store Cost`), and those have to be replaced with the aggregate
+    /// expressions before rendering — ClickHouse has no `HAVING`-style
+    /// SELECT-list alias scope to fall back on.
+    select: Option<Vec<(Expr, String)>>,
     from: Option<String>,
-    joins: Vec<(String, Vec<(String, String)>)>,
+    /// `(kind, table, on-keys)` joins, in plan order.
+    joins: Vec<(rolap_ir::JoinKind, String, Vec<(String, String)>)>,
     /// `(below_aggregation, predicate_sql)`: a filter visited before any
     /// `Aggregate` sits *above* it in the tree (`HAVING`) unless the plan
     /// has no aggregation at all — checked at render time.
@@ -120,6 +126,9 @@ struct Select {
     group_by: Vec<(String, String)>,
     /// `(agg_sql, alias_sql)` measures.
     aggs: Vec<(String, String)>,
+    /// Measure alias → rendered aggregate SQL, so a `Project` expression can
+    /// reference a measure the `Aggregate` below computes.
+    agg_exprs: Vec<(String, String)>,
     aggregated: bool,
 }
 
@@ -190,7 +199,32 @@ fn compile_top(
     if let Some(n) = limit {
         sql.push_str(&format!("\nLIMIT {n}"));
     }
+    // ClickHouse fills unmatched outer-join columns with *default* values
+    // (0, '') unless `join_use_nulls` is on — which would make a member with
+    // no facts indistinguishable from a measured zero. DuckDB already
+    // follows the standard and yields NULL.
+    if dialect == Dialect::ClickHouse && has_outer_join(rel) {
+        sql.push_str("\nSETTINGS join_use_nulls = 1");
+    }
     Ok(sql)
+}
+
+/// Does the plan contain an outer join anywhere?
+fn has_outer_join(node: &RelNode) -> bool {
+    match node {
+        RelNode::Join {
+            left, right, kind, ..
+        } => {
+            *kind == rolap_ir::JoinKind::Left || has_outer_join(left) || has_outer_join(right)
+        }
+        RelNode::Filter { source, .. }
+        | RelNode::Aggregate { source, .. }
+        | RelNode::Project { source, .. }
+        | RelNode::Sort { source, .. }
+        | RelNode::Limit { source, .. } => has_outer_join(source),
+        RelNode::Union { inputs } => inputs.iter().any(has_outer_join),
+        RelNode::Scan { .. } => false,
+    }
 }
 
 fn compile_select(
@@ -228,7 +262,7 @@ fn walk(
             sel.select = Some(
                 columns
                     .iter()
-                    .map(|(alias, e)| (render_expr(e), quote_alias(alias)))
+                    .map(|(alias, e)| (e.clone(), quote_alias(alias)))
                     .collect(),
             );
             walk(source, sel, dialect, caps, used)
@@ -247,9 +281,13 @@ fn walk(
                 .map(|c| (quote_ref(c), quote_alias(c)))
                 .collect();
             let mut aggs = Vec::with_capacity(measures.len());
+            let mut agg_exprs = Vec::with_capacity(measures.len());
             for m in measures {
-                aggs.push((dialect.render_agg(m, caps, used)?, quote_alias(&m.alias)));
+                let sql = dialect.render_agg(m, caps, used)?;
+                agg_exprs.push((m.alias.clone(), sql.clone()));
+                aggs.push((sql, quote_alias(&m.alias)));
             }
+            sel.agg_exprs = agg_exprs;
             sel.aggs = aggs;
             walk(source, sel, dialect, caps, used)
         }
@@ -264,9 +302,11 @@ fn walk(
     }
 }
 
-/// Fold the `Join* → Scan` chain into `FROM` + `INNER JOIN`s. The left spine
-/// must bottom out at the fact scan; join inputs must be scans (exactly what
-/// the lowering emits).
+/// Fold the `Join* → Scan` chain into `FROM` + `JOIN`s. The left spine must
+/// bottom out at a scan and every join input must be a scan — exactly the
+/// shapes the lowering emits. A `Left` join keeps every left row, so a
+/// dimension-table scan may drive `FROM` and bring the fact table in
+/// optionally (members with no facts still appear, with NULL measures).
 fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
     match node {
         RelNode::Scan { table } => {
@@ -278,7 +318,12 @@ fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
             sel.from = Some(quote_ref(table));
             Ok(())
         }
-        RelNode::Join { left, right, keys } => {
+        RelNode::Join {
+            left,
+            right,
+            keys,
+            kind,
+        } => {
             walk_factor(left, sel)?;
             let RelNode::Scan { table } = right.as_ref() else {
                 return Err(SqlError::UnsupportedShape(
@@ -286,6 +331,7 @@ fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
                 ));
             };
             sel.joins.push((
+                *kind,
                 quote_ref(table),
                 keys.iter()
                     .map(|(l, r)| (quote_ref(l), quote_ref(r)))
@@ -301,7 +347,15 @@ fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
 
 fn render_select(sel: &Select) -> Result<String, SqlError> {
     let items: Vec<String> = match (&sel.select, sel.aggregated) {
-        (Some(cols), _) => cols.iter().map(|(e, a)| format!("{e} AS {a}")).collect(),
+        (Some(cols), _) => cols
+            .iter()
+            .map(|(e, a)| {
+                format!(
+                    "{} AS {a}",
+                    render_project_expr(e, &sel.agg_exprs)
+                )
+            })
+            .collect(),
         (None, true) => {
             let mut items: Vec<String> = sel
                 .group_by
@@ -319,13 +373,17 @@ fn render_select(sel: &Select) -> Result<String, SqlError> {
         .ok_or_else(|| SqlError::UnsupportedShape("plan without Scan".to_string()))?;
     let mut sql = format!("SELECT {}", items.join(", "));
     sql.push_str(&format!("\nFROM {from}"));
-    for (table, keys) in &sel.joins {
+    for (kind, table, keys) in &sel.joins {
         let cond = keys
             .iter()
             .map(|(l, r)| format!("{l} = {r}"))
             .collect::<Vec<_>>()
             .join(" AND ");
-        sql.push_str(&format!("\nINNER JOIN {table} ON {cond}"));
+        let join_kw = match kind {
+            rolap_ir::JoinKind::Inner => "INNER JOIN",
+            rolap_ir::JoinKind::Left => "LEFT JOIN",
+        };
+        sql.push_str(&format!("\n{join_kw} {table} ON {cond}"));
     }
     if !sel.wheres.is_empty() {
         if sel.aggregated && sel.wheres.iter().any(|(below, _)| !below) {
@@ -393,6 +451,36 @@ fn render_expr(e: &Expr) -> String {
     }
 }
 
+/// Render a `Project` expression, expanding measure aliases to the aggregate
+/// SQL the `Aggregate` below it computes.
+///
+/// `Profit = [Measures].[Store Sales] - [Measures].[Store Cost]` lowers to
+/// `Project[(Store Sales - Store Cost) AS Profit]` above an `Aggregate` that
+/// outputs `Store Sales` / `Store Cost`. In one flat SELECT the aliases are
+/// not visible to a sibling expression in every engine (ClickHouse rejects
+/// them outright), so a `Column` naming a measure is substituted with its
+/// aggregate. Dimension columns pass through untouched.
+fn render_project_expr(e: &Expr, aggs: &[(String, String)]) -> String {
+    match e {
+        Expr::Column(c) => match aggs.iter().find(|(alias, _)| alias == c) {
+            Some((_, sql)) => sql.clone(),
+            None => quote_ref(c),
+        },
+        Expr::Binary { left, op, right } => {
+            let l = render_project_expr(left, aggs);
+            let r = render_project_expr(right, aggs);
+            if *op == BinOp::In {
+                format!("({l} IN {r})")
+            } else {
+                format!("({l} {} {r})", render_binop(*op))
+            }
+        }
+        Expr::Paren(inner) => format!("({})", render_project_expr(inner, aggs)),
+        // Scalars and lists carry no column references.
+        other => render_expr(other),
+    }
+}
+
 fn render_binop(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
@@ -414,7 +502,7 @@ fn render_binop(op: BinOp) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rolap_ir::{AggExpr, Aggregation, RelNode};
+    use rolap_ir::{AggExpr, Aggregation, JoinKind, RelNode};
 
     fn caps_exact() -> Capabilities {
         Capabilities {
@@ -458,6 +546,134 @@ mod tests {
         assert_eq!(quote_alias("a.b.c"), "\"a.b.c\"");
         assert_eq!(quote_alias("Store Sales"), "\"Store Sales\"");
         assert_eq!(quote_ref("we\"ird.x"), "\"we\"\"ird\".\"x\"");
+    }
+
+    #[test]
+    fn project_above_aggregate_inlines_measure_aliases() {
+        // `WITH MEMBER [Measures].[Profit] AS [Measures].[Store Sales] -
+        // [Measures].[Store Cost]` lowers to a Project over an Aggregate
+        // whose output aliases are the two measure names. A flat SELECT
+        // cannot reference those aliases from a sibling expression (ClickHouse
+        // rejects it with "Unknown expression identifier `Store Sales`"), so
+        // the project expression must inline the aggregate SQL.
+        let plan = RelNode::Project {
+            source: Box::new(RelNode::Aggregate {
+                source: Box::new(RelNode::Scan {
+                    table: "foodmart.sales_fact_1997".to_string(),
+                }),
+                group_by: vec!["foodmart.time_by_day.quarter".to_string()],
+                measures: vec![
+                    AggExpr {
+                        alias: "Store Sales".to_string(),
+                        aggregation: Aggregation::Sum,
+                        column: Some("foodmart.sales_fact_1997.store_sales".to_string()),
+                    },
+                    AggExpr {
+                        alias: "Store Cost".to_string(),
+                        aggregation: Aggregation::Sum,
+                        column: Some("foodmart.sales_fact_1997.store_cost".to_string()),
+                    },
+                ],
+            }),
+            columns: vec![
+                (
+                    "foodmart.time_by_day.quarter".to_string(),
+                    Expr::Column("foodmart.time_by_day.quarter".to_string()),
+                ),
+                (
+                    "Store Sales".to_string(),
+                    Expr::Column("Store Sales".to_string()),
+                ),
+                (
+                    "Profit".to_string(),
+                    Expr::Binary {
+                        left: Box::new(Expr::Column("Store Sales".to_string())),
+                        op: BinOp::Sub,
+                        right: Box::new(Expr::Column("Store Cost".to_string())),
+                    },
+                ),
+            ],
+        };
+        let sql = compile(&plan, "clickhouse", &caps_exact()).expect("calc-member plan must compile");
+        assert!(
+            sql.contains("sum(\"foodmart\".\"sales_fact_1997\".\"store_sales\") AS \"Store Sales\""),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "(sum(\"foodmart\".\"sales_fact_1997\".\"store_sales\") \
+                 - sum(\"foodmart\".\"sales_fact_1997\".\"store_cost\")) AS \"Profit\""
+            ),
+            "measure aliases must inline their aggregate SQL: {sql}"
+        );
+        assert!(
+            !sql.contains(" AS \"Store Sales\" - "),
+            "a bare measure-alias reference leaked into the projection: {sql}"
+        );
+        // The dimension column is a plain reference, not substituted.
+        assert!(
+            sql.contains("\"foodmart\".\"time_by_day\".\"quarter\" AS \"foodmart.time_by_day.quarter\""),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn left_join_keeps_the_dimension_as_the_driving_table() {
+        // Dimension-spine plan: the axis members are enumerated from the
+        // dimension table, and the fact table comes in optionally, so a
+        // member with no sales still yields a row (with a NULL measure).
+        let plan = RelNode::Aggregate {
+            source: Box::new(RelNode::Join {
+                left: Box::new(RelNode::Scan {
+                    table: "foodmart.time_by_day".to_string(),
+                }),
+                right: Box::new(RelNode::Scan {
+                    table: "foodmart.sales_fact_1997".to_string(),
+                }),
+                keys: vec![(
+                    "foodmart.time_by_day.time_id".to_string(),
+                    "foodmart.sales_fact_1997.time_id".to_string(),
+                )],
+                kind: JoinKind::Left,
+            }),
+            group_by: vec!["foodmart.time_by_day.quarter".to_string()],
+            measures: vec![AggExpr {
+                alias: "Unit Sales".to_string(),
+                aggregation: Aggregation::Sum,
+                column: Some("foodmart.sales_fact_1997.unit_sales".to_string()),
+            }],
+        };
+        let sql = compile(&plan, "clickhouse", &caps_exact()).unwrap();
+        assert!(
+            sql.contains("FROM \"foodmart\".\"time_by_day\""),
+            "dimension must drive FROM: {sql}"
+        );
+        assert!(
+            sql.contains(
+                "LEFT JOIN \"foodmart\".\"sales_fact_1997\" \
+                 ON \"foodmart\".\"time_by_day\".\"time_id\" = \
+                 \"foodmart\".\"sales_fact_1997\".\"time_id\""
+            ),
+            "{sql}"
+        );
+        assert!(!sql.contains("INNER JOIN"), "{sql}");
+        assert!(
+            sql.contains("GROUP BY \"foodmart\".\"time_by_day\".\"quarter\""),
+            "{sql}"
+        );
+        // ClickHouse defaults to filling unmatched outer-join columns with
+        // 0/'' instead of NULL, which would make "no sales" look like a
+        // measured zero. The query must ask for standard join semantics.
+        assert!(sql.ends_with("SETTINGS join_use_nulls = 1"), "{sql}");
+        // DuckDB is already standard here — no session setting needed.
+        let duck = compile(&plan, "duckdb", &caps_exact()).unwrap();
+        assert!(!duck.contains("SETTINGS"), "{duck}");
+    }
+
+    #[test]
+    fn inner_join_plans_do_not_set_join_use_nulls() {
+        let sql = compile(&scan_agg_plan(), "clickhouse", &caps_exact()).unwrap();
+        assert!(!sql.contains("join_use_nulls"), "{sql}");
     }
 
     #[test]
@@ -607,6 +823,7 @@ mod tests {
             left: Box::new(scan_agg_plan()),
             right: Box::new(scan_agg_plan()),
             keys: vec![],
+            kind: JoinKind::Inner,
         };
         assert!(compile(&bad_join, "clickhouse", &caps_exact()).is_err());
     }

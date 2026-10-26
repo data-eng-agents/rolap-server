@@ -20,6 +20,22 @@ members = [
 # test-workspace/ is a standalone companion crate (ADR-0004), not a member.
 exclude = ["test-workspace"]
 
+# Development build speed (this machine: 4 physical cores, and the dependency
+# graph includes C builds — aws-lc-sys, zstd-sys, psm — plus the very large
+# arrow/tauri/turso trees).
+#
+# Full debug info (`debug = 2`, the default) is the single biggest cost in both
+# codegen and link time for this workspace's binaries, and almost none of it is
+# ever looked at. Line tables keep `file:line` in panics and backtraces;
+# dependencies get no debug info at all, which also shrinks the link input a
+# lot. Override with `--profile dev` flags if you need to step into a crate:
+#   CARGO_PROFILE_DEV_DEBUG=2 cargo build -p rolap-server
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

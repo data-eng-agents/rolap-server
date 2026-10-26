@@ -1,11 +1,12 @@
 ---
 source: crates/rolap-ir/tests/lower_seed.rs
+assertion_line: 87
 expression: plan.render()
 ---
 cube: Sales
 fact: foodmart.sales_fact_1997
 axis[0]: (none)
-axis[1]: foodmart.time_by_day.the_year, foodmart.time_by_day.quarter
+axis[1]: foodmart.time_by_day.the_year as [Time].[Year], foodmart.time_by_day.quarter as [Time].[Quarter]
 hierarchy[0]: [Measures]
 hierarchy[1]: Time
 measures: Store Sales, Store Cost, Profit
@@ -13,8 +14,8 @@ Project [foodmart.time_by_day.the_year AS foodmart.time_by_day.the_year, foodmar
   Aggregate by [foodmart.time_by_day.the_year, foodmart.time_by_day.quarter] measures [Sum(foodmart.sales_fact_1997.store_sales) AS Store Sales, Sum(foodmart.sales_fact_1997.store_cost) AS Store Cost]
     Filter (foodmart.store.store_country Eq 'USA')
       Filter ((foodmart.time_by_day.the_year Eq 1997) And (foodmart.time_by_day.quarter Eq 'Q1'))
-        Join on foodmart.sales_fact_1997.store_id=foodmart.store.store_id
-          Join on foodmart.sales_fact_1997.time_id=foodmart.time_by_day.time_id
+        Inner Join on foodmart.sales_fact_1997.store_id=foodmart.store.store_id
+          Inner Join on foodmart.sales_fact_1997.time_id=foodmart.time_by_day.time_id
             Scan foodmart.sales_fact_1997
             Scan foodmart.time_by_day
           Scan foodmart.store

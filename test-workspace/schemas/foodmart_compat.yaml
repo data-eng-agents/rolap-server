@@ -1,0 +1,129 @@
+# Compat-schema for the eMondrian compatibility suite (Phase 3 T4).
+#
+# This is NOT the production cube schema (that stays
+# `schemas/examples/foodmart_cube.yaml`, whose cube is named FoodMartSales
+# and is baked into the desktop app and its e2e fixtures). eMondrian serves
+# the FoodMart sample as catalog `FoodMart` / cube `Sales`, and the corpus
+# MDX says `FROM [Sales]`, so the server under test must present the cube
+# under exactly that name for `compat_*` tests to resolve at all.
+#
+# Structure mirrors eMondrian's WEB-INF/schema/Foodmart.xml level-for-level,
+# order included — MDDataSet member records carry LName/LNum, and a missing
+# or reordered level changes those ordinals. Format strings mirror the
+# oracle's measure definitions.
+cube:
+  name: Sales
+  description: "FoodMart sample sales (compat mirror of eMondrian FoodMart)."
+  datasource: foodmart
+  fact_table: foodmart.sales_fact_1997
+  grain: "one row per store, product and day"
+
+  measures:
+    - name: Unit Sales
+      column: unit_sales
+      aggregation: sum
+      format_string: "#,###"
+    - name: Store Sales
+      column: store_sales
+      aggregation: sum
+      format_string: "#,###.00"
+    - name: Store Cost
+      column: store_cost
+      aggregation: sum
+      format_string: "#,###.00"
+    - name: Customer Count
+      column: customer_id
+      aggregation: count_distinct
+      format_string: "#,###"
+
+  dimensions:
+    - name: Time
+      table: foodmart.time_by_day
+      join:
+        fact_column: time_id
+        dim_column: time_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Time
+          levels:
+            - name: Year
+              column: the_year
+            - name: Quarter
+              column: quarter
+            - name: Month
+              column: month_of_year
+    - name: Product
+      table: foodmart.product
+      join:
+        fact_column: product_id
+        dim_column: product_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Product Family
+              column: product_family
+            - name: Product Department
+              column: product_department
+            - name: Product Category
+              column: product_category
+            - name: Product Subcategory
+              column: product_subcategory
+            - name: Brand Name
+              column: brand_name
+            - name: Product Name
+              column: product_name
+    - name: Store
+      table: foodmart.store
+      join:
+        fact_column: store_id
+        dim_column: store_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Store
+          levels:
+            - name: Store Country
+              column: store_country
+            - name: Store State
+              column: store_state
+            - name: Store City
+              column: store_city
+            - name: Store Name
+              column: store_name
+    - name: Customer
+      table: foodmart.customer
+      join:
+        fact_column: customer_id
+        dim_column: customer_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Customer
+          levels:
+            - name: Country
+              column: country
+            - name: State Province
+              column: state_province
+            - name: City
+              column: city
+            - name: Name
+              column: fullname
+    - name: Promotion
+      table: foodmart.promotion
+      join:
+        fact_column: promotion_id
+        dim_column: promotion_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Promotion
+          levels:
+            - name: Promotion Name
+              column: promotion_name
+            - name: Media Type
+              column: media_type
+
+  roles:
+    - name: RegionalManager
+      description: "Only their country's stores (same rule as the fixture)."
+      row_security:
+        dimension: Store
+        predicate: "store_country = $user.store_country"

@@ -2,14 +2,14 @@
 //!
 //! `MDSCHEMA_CUBES` / `MDSCHEMA_MEASURES` / `MDSCHEMA_DIMENSIONS` /
 //! `MDSCHEMA_HIERARCHIES` / `MDSCHEMA_LEVELS` / `MDSCHEMA_MEMBERS` rowsets
-//! served from [`SemanticModel`] â€” the catalog surface Excel browses before
+//! served from [`SemanticModel`] — the catalog surface Excel browses before
 //! it ever runs a query. Byte-shape follows the eMondrian oracle (see
 //! `test-workspace/tests/xmla_compat.rs` Discover goldens): rowset XSD with
 //! `sql:field` attributes, then `<row>` elements.
 //!
-//! Restrictions (`CUBE_NAME`, â€¦) filter rows; unknown request types are
+//! Restrictions (`CUBE_NAME`, …) filter rows; unknown request types are
 //! [`DiscoverError::UnknownRequestType`]. Cardinalities and timestamps are
-//! not statically known from the schema â€” they are reported as 0 / omitted
+//! not statically known from the schema — they are reported as 0 / omitted
 //! (Excel does not depend on them for pivot construction; the live values
 //! are eMondrian/Mondrian-internal state, not schema facts).
 
@@ -33,6 +33,11 @@ pub const SUPPORTED: &[&str] = &[
     "MDSCHEMA_HIERARCHIES",
     "MDSCHEMA_LEVELS",
     "MDSCHEMA_MEMBERS",
+    "MDSCHEMA_PROPERTIES",
+    "MDSCHEMA_SETS",
+    "MDSCHEMA_MEASUREGROUPS",
+    "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
+    "DISCOVER_LITERALS",
     // Excel's first call on every connection. Not cube-scoped, so it is answered
     // without consulting `cube`.
     "DISCOVER_PROPERTIES",
@@ -45,6 +50,30 @@ pub const SUPPORTED: &[&str] = &[
     // wizard to decide which schema calls to make next, and a fault here
     // reads as "this server supports nothing".
     "DISCOVER_SCHEMA_ROWSETS",
+    // The rest of the oracle's catalogue: MSOLAP reads the list
+    // `DISCOVER_SCHEMA_ROWSETS` returns, decides from it which schema calls a
+    // PivotTable build needs, and sends each of those by name. Advertising a
+    // rowset we then fault on ends the connection, so every name here is
+    // answered -- with data where we have it, with an honestly empty rowset
+    // where we do not. The `DBSCHEMA_*`, `MDSCHEMA_ACTIONS`, `MDSCHEMA_KPIS`,
+    // `MDSCHEMA_FUNCTIONS`, `DISCOVER_ENUMERATORS`, `DISCOVER_KEYWORDS` and
+    // `DISCOVER_XML_METADATA` rowsets describe database objects, actions and
+    // provider libraries this server does not have, so they are the empty ones.
+    // See `advertised_rowsets_are_exactly_answerable_rowsets` for the test that
+    // keeps the two halves in step.
+    "DBSCHEMA_CATALOGS",
+    "DBSCHEMA_COLUMNS",
+    "DBSCHEMA_PROVIDER_TYPES",
+    "DBSCHEMA_SCHEMATA",
+    "DBSCHEMA_SOURCE_TABLES",
+    "DBSCHEMA_TABLES",
+    "DBSCHEMA_TABLES_INFO",
+    "DISCOVER_ENUMERATORS",
+    "DISCOVER_KEYWORDS",
+    "DISCOVER_XML_METADATA",
+    "MDSCHEMA_ACTIONS",
+    "MDSCHEMA_FUNCTIONS",
+    "MDSCHEMA_KPIS",
 ];
 
 /// The one catalog this server serves. It has to agree everywhere the name
@@ -64,6 +93,9 @@ fn schema_only(request_type: &str) -> Option<&'static str> {
         "MDSCHEMA_HIERARCHIES" => HIERARCHIES_XSD,
         "MDSCHEMA_LEVELS" => LEVELS_XSD,
         "MDSCHEMA_MEMBERS" => MEMBERS_XSD,
+        "MDSCHEMA_PROPERTIES" => PROPERTIES_MDS_XSD,
+        "MDSCHEMA_SETS" => SETS_XSD,
+        "MDSCHEMA_MEASUREGROUPS" => MEASUREGROUPS_XSD,
         _ => return None,
     })
 }
@@ -79,17 +111,35 @@ pub fn rowset(
     // cube is resolved. Excel sends DISCOVER_PROPERTIES first on every
     // connection; rejecting it there aborted the whole connection.
     if request_type == "DISCOVER_PROPERTIES" {
-        // Zero property rows, using the schema shape MSOLAP accepts.
+        // MSOLAP uses this rowset to confirm a connection string's `Catalog`
+        // exists: right after `BeginSession` it asks for `Catalog` by name and
+        // tears the session down unless a row comes back. Answering with an
+        // empty rowset -- the previous behaviour -- made every Excel connection
+        // fail with "Either the user does not have access to the 'FoodMart'
+        // catalog, or the catalog does not exist", even though nothing was
+        // wrong with the catalog or the credentials.
         //
-        // The schema had to be settled first: a named `type="PropertyList"`
-        // reference is rejected outright as "Unrecognized XSD type", and a
-        // stray closing tag made the document malformed. With that fixed,
-        // MSOLAP parses the response and then fails on the *content*, so the
-        // remaining variable is what we put in the rows. This server has no
-        // session-scoped properties to report, so an empty rowset is the honest
-        // answer: a client that genuinely needs a property will say which one,
-        // rather than failing inside a parser.
-        return Ok(root(PROPERTIES_XSD, String::new()));
+        // The shape follows the eMondrian oracle exactly (captured from
+        // `test-workspace/scripts/discover-probe.ps1`): a flat row of
+        // `PropertyName` / `PropertyDescription` / `PropertyType` /
+        // `PropertyAccessType` / `IsRequired` / `Value`. The earlier nested
+        // `PropertyList`/`Property` shape was invented, and MSOLAP rejected it
+        // as "Unrecognized XSD type".
+        // MSOLAP asks for several properties in one call -- a captured Excel
+        // handshake requests `DbpropMsmdSubqueries`, `DbpropMsmdOptimizeResponse`,
+        // `DbpropMsmdActivityID`, `DbpropMsmdCurrentActivityID` and
+        // `ApplicationContext` together. Every one of those restrictions is now
+        // read (see `extract_restrictions`), so the answer must cover all of
+        // them: answering with only the first leaves the client without the
+        // `Catalog` row it uses to decide the catalog exists, and the connection
+        // dies before the schema walk starts.
+        let wanted: Vec<&str> = restrictions
+            .iter()
+            .filter(|(k, _)| *k == "PropertyName")
+            .map(|(_, v)| *v)
+            .filter(|v| !v.is_empty())
+            .collect();
+        return Ok(root(PROPERTIES_XSD, properties_rows(&wanted)));
     }
     if request_type == "DISCOVER_DATASOURCES" {
         // The catalog name is a fixed part of this deployment, matching what
@@ -101,15 +151,20 @@ pub fn rowset(
         // per deployment, same name the MDSCHEMA_* rowsets report; a
         // CATALOG_NAME restriction that names a different catalog correctly
         // yields an empty rowset rather than the name being ignored.
-        if let Some((_, wanted)) = restrictions
-            .iter()
-            .find(|(k, _)| *k == "CATALOG_NAME")
-            .filter(|(_, v)| *v != CATALOG_NAME)
-        {
-            let _ = wanted;
+        if restrictions.iter().any(|(k, v)| *k == "CATALOG_NAME" && *v != CATALOG_NAME) {
             return Ok(root(CATALOGS_XSD, String::new()));
         }
         return Ok(root(CATALOGS_XSD, catalogs_rows(CATALOG_NAME)));
+    }
+    if request_type == "DBSCHEMA_CATALOGS" {
+        // The OLE DB name for the same list, and the one `DISCOVER_SCHEMA_ROWSETS`
+        // actually advertises. The oracle answers it with the catalog row, so an
+        // empty answer here is a difference a client can see: it is what leaves a
+        // database dropdown blank even after `MDSCHEMA_CATALOGS` is right.
+        if restrictions.iter().any(|(k, v)| *k == "CATALOG_NAME" && *v != CATALOG_NAME) {
+            return Ok(root(&db_schema_catalogs_xsd(), String::new()));
+        }
+        return Ok(root(&db_schema_catalogs_xsd(), db_schema_catalogs_rows()));
     }
     if request_type == "DISCOVER_SCHEMA_ROWSETS" {
         // The spec's "what rowsets do you support" rowset. Excel sends it
@@ -117,6 +172,20 @@ pub fn rowset(
         // a fault here reads as "this server supports nothing" and the
         // wizard stops right after the database list.
         return Ok(root(SCHEMA_ROWSETS_XSD, schema_rowsets_rows()));
+    }
+    if request_type == "DISCOVER_LITERALS" {
+        // Identifier quoting rules. Not cube-scoped: they describe how this
+        // server reads MDX, which does not change per cube.
+        return Ok(root(LITERALS_XSD, literals_rows()));
+    }
+    // The rowsets this server serves without cube data. Answered *before* the
+    // restriction gate below, because a client sends them with the restriction
+    // names it read off `DISCOVER_SCHEMA_ROWSETS` (TABLE_NAME, Keyword,
+    // COORDINATE, ...), and an empty rowset is empty whatever narrows it --
+    // refusing the restriction would answer a rowset we just advertised with a
+    // fault, which is what ends the connection.
+    if let Some(xsd) = empty_rowset_schema(request_type) {
+        return Ok(root(&xsd, String::new()));
     }
     let cube_name = restrictions
         .iter()
@@ -144,11 +213,64 @@ pub fn rowset(
             *k,
             "CUBE_NAME"
                 | "CATALOG_NAME"
+                | "SCHEMA_NAME"
                 | "DIMENSION_NAME"
+                | "DIMENSION_UNIQUE_NAME"
                 | "HIERARCHY_NAME"
+                | "HIERARCHY_UNIQUE_NAME"
+                | "LEVEL_NAME"
                 | "LEVEL_UNIQUE_NAME"
+                | "LEVEL_NUMBER"
+                | "MEMBER_NAME"
                 | "MEMBER_UNIQUE_NAME"
+                | "MEMBER_CAPTION"
                 | "TREE_OP"
+                | "MEASURE_NAME"
+                | "MEASURE_UNIQUE_NAME"
+                | "MEASUREGROUP_NAME"
+                | "SET_NAME"
+                | "SCOPE"
+                | "SET_CAPTION"
+                | "PROPERTY_NAME"
+                | "PROPERTY_TYPE"
+                | "PROPERTY_CONTENT_TYPE"
+                | "PROPERTY_ORIGIN"
+                | "PROPERTY_VISIBILITY"
+                | "CUBE_SOURCE"
+                | "HIERARCHY_ORIGIN"
+                | "HIERARCHY_VISIBILITY"
+                | "LEVEL_ORIGIN"
+                | "LEVEL_VISIBILITY"
+                | "MEASURE_VISIBILITY"
+                // The rest of what `DISCOVER_SCHEMA_ROWSETS` advertises. A
+                // restriction the oracle advertises must be accepted rather than
+                // refused: refusing one answers a rowset we just advertised with
+                // a fault, and MSOLAP treats that as "this provider is unusable".
+                | "CUBE_TYPE"
+                | "BASE_CUBE_NAME"
+                | "ORIGIN"
+                | "MEMBER_TYPE"
+                | "ACTION_NAME"
+                | "COORDINATE"
+                | "COORDINATE_TYPE"
+                | "KPI_NAME"
+                | "FUNCTION_NAME"
+                | "INTERFACE_NAME"
+                | "LIBRARY_NAME"
+                | "DATA_TYPE"
+                | "BEST_MATCH"
+                | "TABLE_CATALOG"
+                | "TABLE_SCHEMA"
+                | "TABLE_NAME"
+                | "TABLE_TYPE"
+                | "COLUMN_NAME"
+                | "SCHEMA_OWNER"
+                | "PropertyName"
+                | "EnumName"
+                | "Keyword"
+                | "LiteralName"
+                | "SchemaName"
+                | "DataSourceName"
         );
         if !known {
             return Err(DiscoverError::UnsupportedRestriction(k.to_string()));
@@ -172,6 +294,10 @@ pub fn rowset(
         "MDSCHEMA_HIERARCHIES" => hierarchies(&mut out, cube),
         "MDSCHEMA_LEVELS" => levels(&mut out, cube),
         "MDSCHEMA_MEMBERS" => members(&mut out, cube),
+        "MDSCHEMA_PROPERTIES" => member_properties(&mut out, cube),
+        "MDSCHEMA_SETS" => sets(&mut out, cube),
+        "MDSCHEMA_MEASUREGROUPS" => measure_groups(&mut out, cube),
+        "MDSCHEMA_MEASUREGROUP_DIMENSIONS" => measure_group_dimensions(&mut out, cube),
         other => return Err(DiscoverError::UnknownRequestType(other.to_string())),
     }
     out.push_str("</root>");
@@ -190,13 +316,10 @@ xmlns:EX=\"urn:schemas-microsoft-com:xml-analysis:exception\">\n{schema}{rows}</
 
 /// Schema for the `DISCOVER_PROPERTIES` rowset.
 ///
-/// `PropertyList` and `Property` are declared as *inline* anonymous complex
-/// types. Referencing them by name - `<xsd:element name="PropertyList"
-/// type="PropertyList"/>` - makes MSOLAP fail the whole response with
-/// "Unrecognized XSD type of 'PropertyList' found on the element", pointing at
-/// `root/schema/complexType/sequence`. Its XSD walker resolves the named `row`
-/// type but has no entry for the other two, so the nesting is spelled out where
-/// it is used instead.
+/// Copied field-for-field from the eMondrian oracle's answer, because MSOLAP
+/// validates this rowset strictly: every `sql:field` must equal its element
+/// name, and `IsRequired` has to be declared `xsd:boolean` rather than the
+/// `xsd:string` the other columns use.
 const PROPERTIES_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
     <xsd:element name="root">
     <xsd:complexType>
@@ -207,25 +330,132 @@ const PROPERTIES_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XM
     </xsd:element>
     <xsd:complexType name="row">
     <xsd:sequence>
-    <xsd:element name="PropertyList">
-    <xsd:complexType>
-    <xsd:sequence>
-    <xsd:element name="Property" minOccurs="0" maxOccurs="unbounded">
-    <xsd:complexType>
-    <xsd:sequence>
-    <xsd:element sql:field="PROPERTY_NAME" name="PROPERTY_NAME" type="xsd:string" minOccurs="0"/>
-    <xsd:element sql:field="PROPERTY_VALUE" name="PROPERTY_VALUE" type="xsd:string" minOccurs="0"/>
-    <xsd:element sql:field="PROPERTY_DESCRIPTION" name="PROPERTY_DESCRIPTION" type="xsd:string" minOccurs="0"/>
-    </xsd:sequence>
-    </xsd:complexType>
-    </xsd:element>
-    </xsd:sequence>
-    </xsd:complexType>
-    </xsd:element>
+    <xsd:element sql:field="PropertyName" name="PropertyName" type="xsd:string"/>
+    <xsd:element sql:field="PropertyDescription" name="PropertyDescription" type="xsd:string"/>
+    <xsd:element sql:field="PropertyType" name="PropertyType" type="xsd:string"/>
+    <xsd:element sql:field="PropertyAccessType" name="PropertyAccessType" type="xsd:string"/>
+    <xsd:element sql:field="IsRequired" name="IsRequired" type="xsd:boolean"/>
+    <xsd:element sql:field="Value" name="Value" type="xsd:string"/>
     </xsd:sequence>
     </xsd:complexType>
 </xsd:schema>
 "#;
+
+/// One `DISCOVER_PROPERTIES` row: name, type, access, required, value.
+type PropertyRow = (&'static str, &'static str, &'static str, bool, &'static str);
+
+/// The session properties this server reports, in the oracle's order.
+///
+/// Deliberately *not* eMondrian's full list: it advertises
+/// `ProviderName="Mondrian XML for Analysis Provider"`, its own version, and
+/// a `Password` property. Reporting those would be a lie about this server,
+/// and a client that trusts them would be relying on a Mondrian internal. What
+/// a client actually needs to proceed is here: the catalog name, the formats
+/// the server emits, and its MDX/subquery capability.
+///
+/// `DbpropMsmdSubqueries = 1` is the one value that is *not* ours to choose:
+/// MSOLAP asks for it by name and the oracle answers `1`, so anything else
+/// makes the provider think subqueries are unsupported.
+fn properties_rows(wanted: &[&str]) -> String {
+    let rows: &[PropertyRow] = &[
+        (
+            "Catalog",
+            "The catalog (Analysis Services database) this session queries.",
+            "string",
+            false,
+            CATALOG_NAME,
+        ),
+        (
+            "DataSourceInfo",
+            "Provider-specific connection information for the data source.",
+            "string",
+            false,
+            "",
+        ),
+        (
+            "ProviderName",
+            "The name of the provider serving this connection.",
+            "string",
+            false,
+            "ROLAP XML for Analysis Provider",
+        ),
+        (
+            "ProviderVersion",
+            "The version of the provider serving this connection.",
+            "string",
+            false,
+            env!("CARGO_PKG_VERSION"),
+        ),
+        (
+            "MDXSupport",
+            "The level of MDX support the provider offers.",
+            "EnumString",
+            false,
+            "Core",
+        ),
+        (
+            "Format",
+            "The format of the result set the provider returns.",
+            "EnumString",
+            false,
+            "Multidimensional",
+        ),
+        (
+            "AxisFormat",
+            "The axis format the provider uses.",
+            "Enumeration",
+            false,
+            "TupleFormat",
+        ),
+        (
+            "LocaleIdentifier",
+            "The locale the provider formats values with.",
+            "UnsignedInteger",
+            false,
+            "1033",
+        ),
+        (
+            "Timeout",
+            "The time limit for a query, in seconds.",
+            "UnsignedInteger",
+            false,
+            "Undefined",
+        ),
+        (
+            "UserName",
+            "The user name the connection authenticated as.",
+            "string",
+            false,
+            "",
+        ),
+        (
+            "DbpropMsmdSubqueries",
+            "An enumeration value that determines the behavior of subqueries.",
+            "Integer",
+            false,
+            "1",
+        ),
+    ];
+    let mut out = String::new();
+    for (name, description, ty, required, value) in rows {
+        // No restriction: report everything. A restriction naming one property
+        // reports that one; a restriction naming several (what MSOLAP actually
+        // sends) reports each of them, because the spec's restriction list is
+        // "narrow to these names", not "narrow to the first name".
+        if !wanted.is_empty() && !wanted.contains(name) {
+            continue;
+        }
+        row_open(&mut out);
+        field(&mut out, "PropertyName", name);
+        field(&mut out, "PropertyDescription", description);
+        field(&mut out, "PropertyType", ty);
+        field(&mut out, "PropertyAccessType", "ReadWrite");
+        field(&mut out, "IsRequired", if *required { "true" } else { "false" });
+        field(&mut out, "Value", value);
+        out.push_str("</row>\n");
+    }
+    out
+}
 
 /// Schema for the `DISCOVER_DATASOURCES` rowset.
 const DATASOURCES_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
@@ -294,9 +524,454 @@ fn catalogs_rows(catalog: &str) -> String {
     out
 }
 
-/// Schema for the `DISCOVER_SCHEMA_ROWSETS` rowset (the spec's three
-/// columns).
+/// `DBSCHEMA_CATALOGS` fields, in the oracle's order, generated so every
+/// `sql:field` equals its element name (the invariant MSOLAP validates).
+fn db_schema_catalogs_xsd() -> String {
+    // First column required, rest optional: the oracle declares
+    // `DATE_MODIFIED` optional and this server omits it rather than inventing a
+    // modification time it does not track.
+    let mut columns = vec![
+        ("CATALOG_NAME", "string"),
+        ("DESCRIPTION", "string"),
+        ("ROLES", "string"),
+    ];
+    columns.push(("DATE_MODIFIED", "dateTime"));
+    build_xsd(&columns)
+}
+
+/// `DBSCHEMA_CATALOGS` rows: the one catalog this deployment serves.
+///
+/// `ROLES` is required by the oracle's schema and is emitted empty rather than
+/// omitted -- an empty string is a legal `xsd:string`, where an absent required
+/// column would make the rowset unparseable.
+fn db_schema_catalogs_rows() -> String {
+    let mut out = String::new();
+    row_open(&mut out);
+    field(&mut out, "CATALOG_NAME", CATALOG_NAME);
+    field(&mut out, "DESCRIPTION", "rolap-server catalog");
+    field_opt(&mut out, "ROLES", Some(""));
+    out.push_str("</row>\n");
+    out
+}
+
+/// Schema for the `DISCOVER_SCHEMA_ROWSETS` rowset.
+///
+/// Copied from the eMondrian oracle's answer. MSOLAP's parser depends on this
+/// exact shape: `SchemaGuid` typed by the registered `uuid` simple type, and
+/// `Restrictions` as a *repeating* element with inline `Name`/`Type` children.
+/// The previous version declared a flat `RestrictionsName` string plus a
+/// `Restrictions` column typed `xsd:any`, which MSOLAP silently failed to read
+/// -- so it never issued a single `MDSCHEMA_*` request afterwards.
 const SCHEMA_ROWSETS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
+    <xsd:element name="root">
+    <xsd:complexType>
+    <xsd:sequence>
+    <xsd:element name="row" type="row" minOccurs="0" maxOccurs="unbounded"/>
+    </xsd:sequence>
+    </xsd:complexType>
+    </xsd:element>
+    <xsd:simpleType name="uuid">
+    <xsd:restriction base="xsd:string">
+    <xsd:pattern value="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"/>
+    </xsd:restriction>
+    </xsd:simpleType>
+    <xsd:complexType name="row">
+    <xsd:sequence>
+    <xsd:element sql:field="SchemaName" name="SchemaName" type="xsd:string"/>
+    <xsd:element sql:field="SchemaGuid" name="SchemaGuid" type="uuid" minOccurs="0"/>
+    <xsd:element sql:field="Restrictions" name="Restrictions" minOccurs="0" maxOccurs="unbounded">
+    <xsd:complexType>
+    <xsd:sequence>
+    <xsd:element name="Name" type="xsd:string" sql:field="Name"/>
+    <xsd:element name="Type" type="xsd:string" sql:field="Type"/>
+    </xsd:sequence>
+    </xsd:complexType>
+    </xsd:element>
+    <xsd:element sql:field="Description" name="Description" type="xsd:string"/>
+    <xsd:element sql:field="RestrictionsMask" name="RestrictionsMask" type="xsd:unsignedLong" minOccurs="0"/>
+    </xsd:sequence>
+    </xsd:complexType>
+</xsd:schema>
+"#;
+
+/// One advertised rowset: name, its registered OLE DB schema GUID, the
+/// restrictions it honours, and a description.
+/// (rowset name, SchemaGuid, [(restriction, `xsd:` type)], Description).
+///
+/// The type is carried per restriction, not looked up by name, because the
+/// oracle types `CUBE_SOURCE` differently per rowset: `xsd:int` on
+/// `MDSCHEMA_CUBES`, `xsd:unsignedShort` on `MDSCHEMA_HIERARCHIES` /
+/// `MDSCHEMA_LEVELS` / `MDSCHEMA_MEASURES` / `MDSCHEMA_PROPERTIES`. A single
+/// restriction-to-type map cannot express that, and an untyped (or wrongly
+/// typed) restriction is enough for MSOLAP to stop walking the schema.
+type SchemaRowset = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);
+
+/// The rowsets this server actually serves, in the oracle's order, with its
+/// registered GUIDs, its full restriction lists and each restriction's `xsd:`
+/// type.
+///
+/// `MDSCHEMA_CATALOGS` is deliberately absent: the oracle does not advertise a
+/// rowset by that name (`DBSCHEMA_CATALOGS` is the standard one, for the same
+/// information). Our `MDSCHEMA_CATALOGS` handler stays because Excel's Data
+/// Connection Wizard asks for it by name regardless of what this rowset says.
+///
+/// The list is the contract: `advertised_rowsets_are_exactly_answerable_rowsets`
+/// asserts it matches `SUPPORTED` exactly, in both directions. That test exists
+/// because a shorter list is what broke the Excel pivot path -- MSOLAP read this
+/// rowset once and, finding 13 of the 27 names it walks, ended the session
+/// before asking for any cube metadata.
+///
+/// Source of truth for every entry below is
+/// `docs/EMONDRIAN-XMLA-ROWSET-REFERENCE.md`, regenerated by
+/// `scripts/oracle-rowset-capture.py`.
+const SCHEMA_ROWSETS: &[SchemaRowset] = &[
+    (
+        "DBSCHEMA_CATALOGS",
+        "C8B52211-5CF3-11CE-ADE5-00AA0044773D",
+        &[("CATALOG_NAME", "string")],
+        "Returns a list of the catalogs in the database.",
+    ),
+    (
+        "DBSCHEMA_COLUMNS",
+        "C8B52214-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("TABLE_CATALOG", "string"),
+            ("TABLE_SCHEMA", "string"),
+            ("TABLE_NAME", "string"),
+            ("COLUMN_NAME", "string"),
+        ],
+        "Returns a list of the columns in the tables of the database.",
+    ),
+    (
+        "DBSCHEMA_PROVIDER_TYPES",
+        "C8B5222C-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("DATA_TYPE", "unsignedShort"),
+            ("BEST_MATCH", "boolean"),
+        ],
+        "Returns a list of the provider data types.",
+    ),
+    (
+        "DBSCHEMA_SCHEMATA",
+        "c8b52225-5cf3-11ce-ade5-00aa0044773d",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("SCHEMA_OWNER", "string"),
+        ],
+        "Returns a list of the schemas in the database.",
+    ),
+    (
+        "DBSCHEMA_SOURCE_TABLES",
+        "8c3f5858-2742-4976-9d65-eb4d493c693e",
+        &[
+            ("TABLE_CATALOG", "string"),
+            ("TABLE_SCHEMA", "string"),
+            ("TABLE_NAME", "string"),
+            ("TABLE_TYPE", "string"),
+        ],
+        "Returns a list of the tables in the data source.",
+    ),
+    (
+        "DBSCHEMA_TABLES",
+        "C8B52229-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("TABLE_CATALOG", "string"),
+            ("TABLE_SCHEMA", "string"),
+            ("TABLE_NAME", "string"),
+            ("TABLE_TYPE", "string"),
+        ],
+        "Returns a list of the tables in a catalog.",
+    ),
+    (
+        "DBSCHEMA_TABLES_INFO",
+        "c8b522e0-5cf3-11ce-ade5-00aa0044773d",
+        &[
+            ("TABLE_CATALOG", "string"),
+            ("TABLE_SCHEMA", "string"),
+            ("TABLE_NAME", "string"),
+            ("TABLE_TYPE", "string"),
+        ],
+        "Returns information about the tables in a catalog.",
+    ),
+    (
+        "DISCOVER_DATASOURCES",
+        "06C03D41-F66D-49F3-B1B8-987F7AF4CF18",
+        &[
+            ("DataSourceName", "string"),
+            ("URL", "string"),
+            ("ProviderName", "string"),
+            ("ProviderType", "string"),
+            ("AuthenticationMode", "string"),
+        ],
+        "Returns a list of XML for Analysis data sources available on the server or Web Service.",
+    ),
+    (
+        "DISCOVER_ENUMERATORS",
+        "55A9E78B-ACCB-45B4-95A6-94C5065617A7",
+        &[("EnumName", "string")],
+        "Returns a list of the enumerators supported by the provider.",
+    ),
+    (
+        "DISCOVER_KEYWORDS",
+        "1426C443-4CDD-4A40-8F45-572FAB9BBAA1",
+        &[("Keyword", "string")],
+        "Returns a list of the keywords reserved by the provider.",
+    ),
+    (
+        "DISCOVER_LITERALS",
+        "C3EF5ECB-0A07-4665-A140-B075722DBDC2",
+        &[("LiteralName", "string")],
+        "Returns information about literals supported by the provider.",
+    ),
+    (
+        "DISCOVER_PROPERTIES",
+        "4B40ADFB-8B09-4758-97BB-636E8AE97BCF",
+        &[("PropertyName", "string")],
+        "Returns a list of information and values about the requested properties that are supported by the specified data source provider.",
+    ),
+    (
+        "DISCOVER_SCHEMA_ROWSETS",
+        "EEA0302B-7922-4992-8991-0E605D0E5593",
+        &[("SchemaName", "string")],
+        "Returns the names, values, and other information of all supported RequestType enumeration values.",
+    ),
+    (
+        "DISCOVER_XML_METADATA",
+        "3444B255-171E-4CB9-AD98-19E57888A75F",
+        &[
+            ("ObjectType", "string"),
+            ("DatabaseID", "string"),
+        ],
+        "Returns metadata about the XML for Analysis provider.",
+    ),
+    (
+        "MDSCHEMA_ACTIONS",
+        "A07CCD08-8148-11D0-87BB-00C04FC33942",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("ACTION_NAME", "string"),
+            ("COORDINATE", "string"),
+            ("COORDINATE_TYPE", "int"),
+        ],
+        "Returns information about the actions defined on a cube.",
+    ),
+    (
+        "MDSCHEMA_CUBES",
+        "C8B522D8-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("CUBE_TYPE", "string"),
+            ("BASE_CUBE_NAME", "string"),
+            ("CUBE_SOURCE", "int"),
+        ],
+        "Returns information about the cubes in a database.",
+    ),
+    (
+        "MDSCHEMA_DIMENSIONS",
+        "C8B522D9-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("DIMENSION_NAME", "string"),
+            ("DIMENSION_UNIQUE_NAME", "string"),
+        ],
+        "Returns information about the dimensions of a cube.",
+    ),
+    (
+        "MDSCHEMA_FUNCTIONS",
+        "A07CCD07-8148-11D0-87BB-00C04FC33942",
+        &[
+            ("FUNCTION_NAME", "string"),
+            ("ORIGIN", "int"),
+            ("INTERFACE_NAME", "string"),
+            ("LIBRARY_NAME", "string"),
+        ],
+        "Returns information about the functions available to a cube.",
+    ),
+    (
+        "MDSCHEMA_HIERARCHIES",
+        "C8B522DA-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("DIMENSION_UNIQUE_NAME", "string"),
+            ("HIERARCHY_NAME", "string"),
+            ("HIERARCHY_UNIQUE_NAME", "string"),
+            ("HIERARCHY_ORIGIN", "unsignedShort"),
+            ("CUBE_SOURCE", "unsignedShort"),
+            ("HIERARCHY_VISIBILITY", "unsignedShort"),
+        ],
+        "Returns information about the hierarchies of a dimension.",
+    ),
+    (
+        "MDSCHEMA_KPIS",
+        "2AE44109-ED3D-4842-B16F-B694D1CB0E3F",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("KPI_NAME", "string"),
+        ],
+        "Returns information about the KPI's defined in a cube.",
+    ),
+    (
+        "MDSCHEMA_LEVELS",
+        "C8B522DB-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("DIMENSION_UNIQUE_NAME", "string"),
+            ("HIERARCHY_UNIQUE_NAME", "string"),
+            ("LEVEL_NAME", "string"),
+            ("LEVEL_UNIQUE_NAME", "string"),
+            ("LEVEL_ORIGIN", "unsignedShort"),
+            ("CUBE_SOURCE", "unsignedShort"),
+            ("LEVEL_VISIBILITY", "unsignedShort"),
+        ],
+        "Returns information about the levels of a hierarchy.",
+    ),
+    (
+        "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
+        "a07ccd33-8148-11d0-87bb-00c04fc33942",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("MEASUREGROUP_NAME", "string"),
+            ("DIMENSION_UNIQUE_NAME", "string"),
+        ],
+        "Returns information about the dimensions of a measure group.",
+    ),
+    (
+        "MDSCHEMA_MEASUREGROUPS",
+        "E1625EBF-FA96-42FD-BEA6-DB90ADAFD96B",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("MEASUREGROUP_NAME", "string"),
+        ],
+        "Returns information about the measure groups of a cube.",
+    ),
+    (
+        "MDSCHEMA_MEASURES",
+        "C8B522DC-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("MEASURE_NAME", "string"),
+            ("MEASURE_UNIQUE_NAME", "string"),
+            ("MEASUREGROUP_NAME", "string"),
+            ("CUBE_SOURCE", "unsignedShort"),
+            ("MEASURE_VISIBILITY", "unsignedShort"),
+        ],
+        "Returns information about the measures of a cube.",
+    ),
+    (
+        "MDSCHEMA_MEMBERS",
+        "C8B522DE-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("DIMENSION_UNIQUE_NAME", "string"),
+            ("HIERARCHY_UNIQUE_NAME", "string"),
+            ("LEVEL_UNIQUE_NAME", "string"),
+            ("LEVEL_NUMBER", "unsignedInt"),
+            ("MEMBER_NAME", "string"),
+            ("MEMBER_UNIQUE_NAME", "string"),
+            ("MEMBER_TYPE", "int"),
+            ("MEMBER_CAPTION", "string"),
+            ("TREE_OP", "int"),
+        ],
+        "Returns information about the members of a dimension.",
+    ),
+    (
+        "MDSCHEMA_PROPERTIES",
+        "C8B522DD-5CF3-11CE-ADE5-00AA0044773D",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("DIMENSION_UNIQUE_NAME", "string"),
+            ("HIERARCHY_UNIQUE_NAME", "string"),
+            ("LEVEL_UNIQUE_NAME", "string"),
+            ("MEMBER_UNIQUE_NAME", "string"),
+            ("PROPERTY_NAME", "string"),
+            ("PROPERTY_TYPE", "short"),
+            ("PROPERTY_CONTENT_TYPE", "short"),
+            ("PROPERTY_ORIGIN", "unsignedShort"),
+            ("CUBE_SOURCE", "unsignedShort"),
+            ("PROPERTY_VISIBILITY", "unsignedShort"),
+        ],
+        "Returns information about the member properties of a level.",
+    ),
+    (
+        "MDSCHEMA_SETS",
+        "A07CCD0B-8148-11D0-87BB-00C04FC33942",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("SET_NAME", "string"),
+            ("SCOPE", "int"),
+            ("SET_CAPTION", "string"),
+        ],
+        "Returns information about the named sets defined in a cube.",
+    ),
+];
+
+/// One row per rowset this server serves, advertising each restriction with
+/// the oracle's `xsd:` type.
+///
+/// The type is not decoration: MSOLAP reads `DISCOVER_SCHEMA_ROWSETS` to decide
+/// which schema calls to make and what it may narrow them with. When this list
+/// said `xsd:string` for everything and advertised a third of the restrictions
+/// the oracle does, MSOLAP stopped walking the schema right after this rowset
+/// and the pivot cache was created with no fields at all -- which Excel
+/// reported as `0x800A03EC` from `CreatePivotTable`, naming nothing.
+fn schema_rowsets_rows() -> String {
+    let mut out = String::new();
+    for (name, guid, restrictions, description) in SCHEMA_ROWSETS {
+        out.push_str("<row>\n");
+        field(&mut out, "SchemaName", name);
+        field(&mut out, "SchemaGuid", guid);
+        for (restriction, restriction_type) in *restrictions {
+            out.push_str("<Restrictions>");
+            out.push_str(&format!(
+                "<Name>{}</Name><Type>xsd:{}</Type>",
+                esc(restriction),
+                restriction_type
+            ));
+            out.push_str("</Restrictions>\n");
+        }
+        field(&mut out, "Description", description);
+        out.push_str("</row>\n");
+    }
+    out
+}
+
+/// `MDSCHEMA_PROPERTIES`: the intrinsic member/cell property vocabulary.
+///
+/// These are OLE DB standard properties every provider reports, not cube
+/// facts, so the list is fixed. Values are the oracle's: `PROPERTY_TYPE` 2 is
+/// `MD_PROPERTY_TYPE_MEMBER`, and `DATA_TYPE` uses the OLE DB type codes
+/// (`12` variant, `19` unsigned int, `3` int, `130` string, `1009` string).
+const PROPERTIES_MDS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
     <xsd:element name="root">
     <xsd:complexType>
     <xsd:sequence>
@@ -306,41 +981,387 @@ const SCHEMA_ROWSETS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/200
     </xsd:element>
     <xsd:complexType name="row">
     <xsd:sequence>
-    <xsd:element sql:field="RestrictionsName" name="RestrictionsName" type="xsd:string" minOccurs="0"/>
-    <xsd:element sql:field="SchemaName" name="SchemaName" type="xsd:string" minOccurs="0"/>
-    <xsd:element sql:field="Restrictions" name="Restrictions" type="xsd:any" minOccurs="0"/>
+    <xsd:element sql:field="CATALOG_NAME" name="CATALOG_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="SCHEMA_NAME" name="SCHEMA_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="CUBE_NAME" name="CUBE_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="DIMENSION_UNIQUE_NAME" name="DIMENSION_UNIQUE_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="HIERARCHY_UNIQUE_NAME" name="HIERARCHY_UNIQUE_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="LEVEL_UNIQUE_NAME" name="LEVEL_UNIQUE_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="MEMBER_UNIQUE_NAME" name="MEMBER_UNIQUE_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="PROPERTY_TYPE" name="PROPERTY_TYPE" type="xsd:short"/>
+    <xsd:element sql:field="PROPERTY_NAME" name="PROPERTY_NAME" type="xsd:string"/>
+    <xsd:element sql:field="PROPERTY_CAPTION" name="PROPERTY_CAPTION" type="xsd:string"/>
+    <xsd:element sql:field="DATA_TYPE" name="DATA_TYPE" type="xsd:unsignedShort"/>
+    <xsd:element sql:field="PROPERTY_CONTENT_TYPE" name="PROPERTY_CONTENT_TYPE" type="xsd:short" minOccurs="0"/>
+    <xsd:element sql:field="DESCRIPTION" name="DESCRIPTION" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="PROPERTY_ORIGIN" name="PROPERTY_ORIGIN" type="xsd:unsignedShort" minOccurs="0"/>
+    <xsd:element sql:field="CUBE_SOURCE" name="CUBE_SOURCE" type="xsd:unsignedShort" minOccurs="0"/>
+    <xsd:element sql:field="PROPERTY_VISIBILITY" name="PROPERTY_VISIBILITY" type="xsd:unsignedShort" minOccurs="0"/>
     </xsd:sequence>
     </xsd:complexType>
 </xsd:schema>
 "#;
 
-/// One row per rowset this server serves. The restriction list per rowset is
-/// what lets Excel decide it may send `CATALOG_NAME`/`CUBE_NAME` (and the
-/// dimension/hierarchy ones for the member list).
-fn schema_rowsets_rows() -> String {
-    let cube_scoped = "<Restrictions>CATALOG_NAME,CUBE_NAME,DIMENSION_NAME,HIERARCHY_NAME,LEVEL_UNIQUE_NAME,MEMBER_UNIQUE_NAME,TREE_OP</Restrictions>";
-    let mut out = String::new();
-    for name in [
-        "DISCOVER_PROPERTIES",
-        "DISCOVER_DATASOURCES",
-        "DISCOVER_SCHEMA_ROWSETS",
-    ] {
+/// `(property name, OLE DB data type)` for the intrinsic properties.
+const MEMBER_PROPERTIES: &[(&str, &str)] = &[
+    ("BACK_COLOR", "130"),
+    ("CELL_EVALUATION_LIST", "130"),
+    ("CELL_ORDINAL", "19"),
+    ("FORE_COLOR", "130"),
+    ("FONT_NAME", "130"),
+    ("FONT_SIZE", "130"),
+    ("FONT_FLAGS", "19"),
+    ("FORMATTED_VALUE", "130"),
+    ("FORMAT_STRING", "130"),
+    ("NON_EMPTY_BEHAVIOR", "130"),
+    ("SOLVE_ORDER", "3"),
+    ("VALUE", "12"),
+    ("DATATYPE", "130"),
+    ("LANGUAGE", "19"),
+    ("ACTION_TYPE", "1009"),
+    ("UPDATEABLE", "19"),
+];
+
+fn member_properties(out: &mut String, _cube: &Cube) {
+    out.push_str(PROPERTIES_MDS_XSD);
+    for (name, data_type) in MEMBER_PROPERTIES {
+        row_open(out);
+        field(out, "PROPERTY_TYPE", "2");
+        field(out, "PROPERTY_NAME", name);
+        field(out, "PROPERTY_CAPTION", name);
+        field(out, "DATA_TYPE", data_type);
+        out.push_str("</row>\n");
+    }
+}
+
+/// `MDSCHEMA_SETS`: named sets. This engine has none, so the rowset is empty;
+/// it still has to exist and parse, because MSOLAP asks for it by name.
+const SETS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
+    <xsd:element name="root">
+    <xsd:complexType>
+    <xsd:sequence>
+    <xsd:element name="row" type="row" minOccurs="0" maxOccurs="unbounded"/>
+    </xsd:sequence>
+    </xsd:complexType>
+    </xsd:element>
+    <xsd:complexType name="row">
+    <xsd:sequence>
+    <xsd:element sql:field="CATALOG_NAME" name="CATALOG_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="SCHEMA_NAME" name="SCHEMA_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="CUBE_NAME" name="CUBE_NAME" type="xsd:string"/>
+    <xsd:element sql:field="SET_NAME" name="SET_NAME" type="xsd:string"/>
+    <xsd:element sql:field="SCOPE" name="SCOPE" type="xsd:int"/>
+    <xsd:element sql:field="DESCRIPTION" name="DESCRIPTION" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="EXPRESSION" name="EXPRESSION" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="DIMENSIONS" name="DIMENSIONS" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="SET_CAPTION" name="SET_CAPTION" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="SET_DISPLAY_FOLDER" name="SET_DISPLAY_FOLDER" type="xsd:string" minOccurs="0"/>
+    </xsd:sequence>
+    </xsd:complexType>
+</xsd:schema>
+"#;
+
+fn sets(out: &mut String, _cube: &Cube) {
+    out.push_str(SETS_XSD);
+}
+
+/// `MDSCHEMA_MEASUREGROUPS`: every measure in this engine reads the cube's
+/// fact table, so each cube has exactly one measure group, named after it.
+const MEASUREGROUPS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
+    <xsd:element name="root">
+    <xsd:complexType>
+    <xsd:sequence>
+    <xsd:element name="row" type="row" minOccurs="0" maxOccurs="unbounded"/>
+    </xsd:sequence>
+    </xsd:complexType>
+    </xsd:element>
+    <xsd:complexType name="row">
+    <xsd:sequence>
+    <xsd:element sql:field="CATALOG_NAME" name="CATALOG_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="SCHEMA_NAME" name="SCHEMA_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="CUBE_NAME" name="CUBE_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="MEASUREGROUP_NAME" name="MEASUREGROUP_NAME" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="DESCRIPTION" name="DESCRIPTION" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="IS_WRITE_ENABLED" name="IS_WRITE_ENABLED" type="xsd:boolean" minOccurs="0"/>
+    <xsd:element sql:field="MEASUREGROUP_CAPTION" name="MEASUREGROUP_CAPTION" type="xsd:string" minOccurs="0"/>
+    </xsd:sequence>
+    </xsd:complexType>
+</xsd:schema>
+"#;
+
+fn measure_groups(out: &mut String, cube: &Cube) {
+    out.push_str(MEASUREGROUPS_XSD);
+    row_open(out);
+    field(out, "CATALOG_NAME", CATALOG_NAME);
+    field(out, "SCHEMA_NAME", CATALOG_NAME);
+    field(out, "CUBE_NAME", &cube.name);
+    field(out, "MEASUREGROUP_NAME", &cube.name);
+    field_opt(out, "DESCRIPTION", None);
+    field(out, "IS_WRITE_ENABLED", "false");
+    field(out, "MEASUREGROUP_CAPTION", &cube.name);
+    out.push_str("</row>\n");
+}
+
+/// `MDSCHEMA_MEASUREGROUP_DIMENSIONS`: which dimensions this cube's measure
+/// group relates to.
+///
+/// This is the one rowset on the Excel pivot path that we can answer with real
+/// content without a live query: a dimension's membership of the measure group
+/// is schema, not data. The `*_CARDINALITY` values are the OLE DB vocabulary
+/// (not counts): `ONE` is the measure group's relationship to the dimension
+/// (many fact rows per dimension member), `MANY` is the dimension's own
+/// cardinality class, which for these shared user dimensions is "many".
+fn measure_group_dimensions(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(&[
+        ("CATALOG_NAME", "string"),
+        ("SCHEMA_NAME", "string"),
+        ("CUBE_NAME", "string"),
+        ("MEASUREGROUP_NAME", "string"),
+        ("MEASUREGROUP_CARDINALITY", "string"),
+        ("DIMENSION_UNIQUE_NAME", "string"),
+        ("DIMENSION_CARDINALITY", "string"),
+        ("DIMENSION_IS_VISIBLE", "boolean"),
+        ("DIMENSION_IS_FACT_DIMENSION", "int"),
+        ("DIMENSION_IS_DEGENERATE", "boolean"),
+        ("DIMENSION_PATH", "string"),
+        ("DIMENSION_GRANULARITY", "string"),
+    ]));
+    let dimension = |out: &mut String, unique_name: &str, fact: bool| {
+        row_open(out);
+        field(out, "CATALOG_NAME", CATALOG_NAME);
+        field(out, "SCHEMA_NAME", CATALOG_NAME);
+        field(out, "CUBE_NAME", &cube.name);
+        field(out, "MEASUREGROUP_NAME", &cube.name);
+        field(out, "MEASUREGROUP_CARDINALITY", "ONE");
+        field(out, "DIMENSION_UNIQUE_NAME", unique_name);
+        field(out, "DIMENSION_CARDINALITY", "MANY");
+        field(out, "DIMENSION_IS_VISIBLE", "true");
+        field(out, "DIMENSION_IS_FACT_DIMENSION", if fact { "1" } else { "0" });
+        field(out, "DIMENSION_IS_DEGENERATE", "false");
+        field(out, "DIMENSION_PATH", "");
+        field(out, "DIMENSION_GRANULARITY", "");
+        out.push_str("</row>\n");
+    };
+    // Measures first, the same order `MDSCHEMA_DIMENSIONS` reports.
+    dimension(&mut *out, "[Measures]", false);
+    for d in &cube.dimensions {
+        dimension(&mut *out, &format!("[{}]", d.name), false);
+    }
+}
+
+/// Build a rowset `<xsd:schema>` from a column table.
+///
+/// The first column is required and the rest optional, so a rowset can gain
+/// columns later without breaking a client that only reads the ones it knows.
+/// Every `sql:field` is equal to the element name, which is the invariant MSOLAP
+/// validates (see `PROPERTIES_XSD`'s note) -- the earlier invented
+/// `RestrictionsName`/`xsd:any` shape is why it never sent a single
+/// `MDSCHEMA_*` request.
+fn build_xsd(columns: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str(
+        "<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns=\"urn:schemas-microsoft-com:xml-analysis:rowset\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+xmlns:sql=\"urn:schemas-microsoft-com:xml-sql\" \
+targetNamespace=\"urn:schemas-microsoft-com:xml-analysis:rowset\" \
+elementFormDefault=\"qualified\">\n",
+    );
+    out.push_str(
+        "<xsd:element name=\"root\">\n<xsd:complexType>\n<xsd:sequence>\n\
+<xsd:element name=\"row\" type=\"row\" minOccurs=\"0\" maxOccurs=\"unbounded\"/>\n\
+</xsd:sequence>\n</xsd:complexType>\n</xsd:element>\n",
+    );
+    out.push_str("<xsd:complexType name=\"row\">\n<xsd:sequence>\n");
+    for (index, (name, ty)) in columns.iter().enumerate() {
+        let min = if index == 0 { "" } else { " minOccurs=\"0\"" };
         out.push_str(&format!(
-            "<row><RestrictionsName/><SchemaName>{name}</SchemaName></row>\n"
+            "<xsd:element sql:field=\"{name}\" name=\"{name}\" type=\"xsd:{ty}\"{min}/>\n"
         ));
     }
-    for name in [
-        "MDSCHEMA_CATALOGS",
-        "MDSCHEMA_CUBES",
-        "MDSCHEMA_MEASURES",
-        "MDSCHEMA_DIMENSIONS",
-        "MDSCHEMA_HIERARCHIES",
-        "MDSCHEMA_LEVELS",
-        "MDSCHEMA_MEMBERS",
-    ] {
-        out.push_str(&format!(
-            "<row><RestrictionsName>CATALOG_NAME,CUBE_NAME</RestrictionsName><SchemaName>{name}</SchemaName><Restrictions>{cube_scoped}</Restrictions></row>\n"
-        ));
+    out.push_str("</xsd:sequence>\n</xsd:complexType>\n</xsd:schema>\n");
+    out
+}
+
+/// Schema (or "supported, not answerable here") for each server-side rowset.
+///
+/// The distinction matters and is deliberate: a rowset this server *has* is
+/// advertised elsewhere and answers with rows; a rowset in this table is
+/// advertised, answered, and empty, because the information it would carry —
+/// database tables, provider function libraries, actions, KPIs — does not exist
+/// in this server. Returning "unknown Discover request type" for a rowset we
+/// advertise is what ends an Excel connection.
+fn empty_rowset_schema(request_type: &str) -> Option<String> {
+    let columns: Vec<(&str, &str)> = match request_type {
+        "DBSCHEMA_COLUMNS" => vec![
+            ("TABLE_CATALOG", "string"),
+            ("TABLE_SCHEMA", "string"),
+            ("TABLE_NAME", "string"),
+            ("COLUMN_NAME", "string"),
+            ("COLUMN_GUID", "string"),
+            ("COLUMN_PROPID", "unsignedInt"),
+            ("ORDINAL_POSITION", "unsignedInt"),
+            ("COLUMN_HASDEFAULT", "boolean"),
+            ("COLUMN_DEFAULT", "string"),
+            ("COLUMN_FLAGS", "unsignedInt"),
+            ("IS_NULLABLE", "boolean"),
+            ("DATA_TYPE", "unsignedShort"),
+            ("TYPE_GUID", "string"),
+            ("CHARACTER_MAXIMUM_LENGTH", "unsignedInt"),
+            ("CHARACTER_OCTET_LENGTH", "unsignedInt"),
+            ("NUMERIC_PRECISION", "unsignedShort"),
+            ("NUMERIC_SCALE", "short"),
+            ("DATETIME_PRECISION", "unsignedInt"),
+            ("CHARACTER_SET_CATALOG", "string"),
+            ("CHARACTER_SET_SCHEMA", "string"),
+            ("CHARACTER_SET_NAME", "string"),
+            ("COLLATION_CATALOG", "string"),
+            ("COLLATION_SCHEMA", "string"),
+            ("COLLATION_NAME", "string"),
+            ("DOMAIN_CATALOG", "string"),
+            ("DOMAIN_SCHEMA", "string"),
+            ("DOMAIN_NAME", "string"),
+            ("DESCRIPTION", "string"),
+        ],
+        "DBSCHEMA_PROVIDER_TYPES" => vec![
+            ("DATA_TYPE", "unsignedShort"),
+            ("BEST_MATCH", "boolean"),
+            ("TYPE_NAME", "string"),
+            ("IS_LONG", "boolean"),
+            ("IS_NULLABLE", "boolean"),
+            ("TYPE_GUID", "string"),
+        ],
+        "DBSCHEMA_SCHEMATA" => vec![
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("SCHEMA_OWNER", "string"),
+        ],
+        "DBSCHEMA_SOURCE_TABLES" => vec![
+            ("TABLE_CATALOG", "string"),
+            ("TABLE_SCHEMA", "string"),
+            ("TABLE_NAME", "string"),
+            ("TABLE_TYPE", "string"),
+        ],
+        "DBSCHEMA_TABLES" => vec![
+            ("TABLE_CATALOG", "string"),
+            ("TABLE_SCHEMA", "string"),
+            ("TABLE_NAME", "string"),
+            ("TABLE_TYPE", "string"),
+            ("TABLE_GUID", "string"),
+            ("DESCRIPTION", "string"),
+        ],
+        "DBSCHEMA_TABLES_INFO" => vec![
+            ("TABLE_CATALOG", "string"),
+            ("TABLE_SCHEMA", "string"),
+            ("TABLE_NAME", "string"),
+            ("TABLE_TYPE", "string"),
+            ("TABLE_OLAP_TYPE", "unsignedInt"),
+        ],
+        "DISCOVER_ENUMERATORS" => vec![("EnumName", "string")],
+        "DISCOVER_KEYWORDS" => vec![("Keyword", "string")],
+        "DISCOVER_XML_METADATA" => vec![
+            ("METADATA_TYPE", "string"),
+            ("METADATA", "string"),
+        ],
+        "MDSCHEMA_ACTIONS" => vec![
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("ACTION_NAME", "string"),
+            ("ACTION_CAPTION", "string"),
+            ("COORDINATE", "string"),
+            ("COORDINATE_TYPE", "string"),
+        ],
+        "MDSCHEMA_FUNCTIONS" => vec![
+            ("FUNCTION_NAME", "string"),
+            ("DESCRIPTION", "string"),
+            ("PARAMETER_LIST", "string"),
+        ],
+        "MDSCHEMA_KPIS" => vec![
+            ("CATALOG_NAME", "string"),
+            ("SCHEMA_NAME", "string"),
+            ("CUBE_NAME", "string"),
+            ("KPI_NAME", "string"),
+        ],
+        _ => return None,
+    };
+    Some(build_xsd(&columns))
+}
+
+/// `DISCOVER_LITERALS`: how this server quotes identifiers. The values are the
+/// OLE DB `DBLITERAL_*` set, which is what MSOLAP uses to decide where to put
+/// brackets when it builds an MDX statement.
+const LITERALS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
+    <xsd:element name="root">
+    <xsd:complexType>
+    <xsd:sequence>
+    <xsd:element name="row" type="row" minOccurs="0" maxOccurs="unbounded"/>
+    </xsd:sequence>
+    </xsd:complexType>
+    </xsd:element>
+    <xsd:complexType name="row">
+    <xsd:sequence>
+    <xsd:element sql:field="LiteralName" name="LiteralName" type="xsd:string"/>
+    <xsd:element sql:field="LiteralValue" name="LiteralValue" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="LiteralInvalidChars" name="LiteralInvalidChars" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="LiteralInvalidStartingChars" name="LiteralInvalidStartingChars" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="LiteralMaxLength" name="LiteralMaxLength" type="xsd:int" minOccurs="0"/>
+    <xsd:element sql:field="LiteralNameEnumValue" name="LiteralNameEnumValue" type="xsd:int" minOccurs="0"/>
+    </xsd:sequence>
+    </xsd:complexType>
+</xsd:schema>
+"#;
+
+/// `(name, value, invalid chars, invalid starting chars, max length, enum)`.
+/// `None` means the element is omitted, as the oracle does.
+type Literal = (
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<i32>,
+    i32,
+);
+
+const LITERALS: &[Literal] = &[
+    ("DBLITERAL_CATALOG_NAME", None, Some("."), Some("0123456789"), Some(24), 2),
+    ("DBLITERAL_CATALOG_SEPARATOR", Some("."), None, None, Some(0), 3),
+    ("DBLITERAL_COLUMN_ALIAS", None, Some("'\"[]"), Some("0123456789"), Some(-1), 5),
+    ("DBLITERAL_COLUMN_NAME", None, Some("."), Some("0123456789"), Some(-1), 6),
+    ("DBLITERAL_CORRELATION_NAME", None, Some("'\"[]"), Some("0123456789"), Some(-1), 7),
+    ("DBLITERAL_CUBE_NAME", None, Some("."), Some("0123456789"), Some(-1), 21),
+    ("DBLITERAL_DIMENSION_NAME", None, Some("."), Some("0123456789"), Some(-1), 22),
+    ("DBLITERAL_HIERARCHY_NAME", None, Some("."), Some("0123456789"), Some(-1), 23),
+    ("DBLITERAL_LEVEL_NAME", None, Some("."), Some("0123456789"), Some(-1), 24),
+    ("DBLITERAL_MEMBER_NAME", None, Some("."), Some("0123456789"), Some(-1), 25),
+    ("DBLITERAL_PROCEDURE_NAME", None, Some("."), Some("0123456789"), Some(-1), 14),
+    ("DBLITERAL_PROPERTY_NAME", None, Some("."), Some("0123456789"), Some(-1), 26),
+    ("DBLITERAL_QUOTE", Some("["), None, None, Some(-1), 15),
+    ("DBLITERAL_QUOTE_SUFFIX", Some("]"), None, None, Some(-1), 28),
+    ("DBLITERAL_TABLE_NAME", None, Some("."), Some("0123456789"), Some(-1), 17),
+    ("DBLITERAL_TEXT_COMMAND", None, None, None, Some(-1), 18),
+    ("DBLITERAL_USER_NAME", None, None, None, Some(0), 19),
+];
+
+fn literals_rows() -> String {
+    let mut out = String::new();
+    for (name, value, invalid, invalid_start, max_len, enum_value) in LITERALS {
+        row_open(&mut out);
+        field(&mut out, "LiteralName", name);
+        if let Some(v) = value {
+            field(&mut out, "LiteralValue", v);
+        }
+        if let Some(v) = invalid {
+            field(&mut out, "LiteralInvalidChars", v);
+        }
+        if let Some(v) = invalid_start {
+            field(&mut out, "LiteralInvalidStartingChars", v);
+        }
+        if let Some(v) = max_len {
+            field(&mut out, "LiteralMaxLength", &v.to_string());
+        }
+        field(&mut out, "LiteralNameEnumValue", &enum_value.to_string());
+        out.push_str("</row>\n");
     }
     out
 }
@@ -408,7 +1429,7 @@ fn measures(out: &mut String, cube: &Cube) {
         field(out, "MEASURE_IS_VISIBLE", "true");
         field(out, "MEASUREGROUP_NAME", &cube.name);
         field(out, "MEASURE_DISPLAY_FOLDER", "");
-        field_opt(out, "DEFAULT_FORMAT_STRING", None);
+        field_opt(out, "DEFAULT_FORMAT_STRING", m.format_string.as_deref());
         field(out, "CUBE_SOURCE", "1");
         field(out, "MEASURE_VISIBILITY", "1");
         out.push_str("</row>\n");
@@ -434,9 +1455,11 @@ fn dimensions(out: &mut String, cube: &Cube) {
     field(out, "IS_VIRTUAL", "false");
     field(out, "IS_READWRITE", "false");
     field(out, "DIMENSION_UNIQUE_SETTINGS", "0");
-    field_opt(out, "DIMENSION_MASTER_UNIQUE_NAME", None);
-    field_opt(out, "DIMENSION_IS_VISIBLE", None);
-    field_opt(out, "HIERARCHIES", None);
+    // `DIMENSION_IS_VISIBLE` is `xsd:boolean`: `<DIMENSION_IS_VISIBLE/>` is
+    // schema-invalid, and MSOLAP aborts the metadata read there. The two
+    // remaining optional elements are omitted rather than emitted empty, which
+    // is what the eMondrian oracle does.
+    field(out, "DIMENSION_IS_VISIBLE", "true");
     out.push_str("</row>\n");
     for d in &cube.dimensions {
         ordinal += 1;
@@ -455,9 +1478,7 @@ fn dimensions(out: &mut String, cube: &Cube) {
         field(out, "IS_VIRTUAL", "false");
         field(out, "IS_READWRITE", "false");
         field(out, "DIMENSION_UNIQUE_SETTINGS", "0");
-        field_opt(out, "DIMENSION_MASTER_UNIQUE_NAME", None);
-        field_opt(out, "DIMENSION_IS_VISIBLE", None);
-        field_opt(out, "HIERARCHIES", None);
+        field(out, "DIMENSION_IS_VISIBLE", "true");
         out.push_str("</row>\n");
     }
 }
@@ -537,7 +1558,7 @@ fn levels(out: &mut String, cube: &Cube) {
 fn members(out: &mut String, cube: &Cube) {
     out.push_str(MEMBERS_XSD);
     // Member enumeration needs a live query (cardinality is data, not
-    // schema). v1 serves the measure members only â€” the set Excel needs
+    // schema). v1 serves the measure members only — the set Excel needs
     // to populate the Measures area without a query.
     for m in &cube.measures {
         row_open(out);
@@ -569,7 +1590,7 @@ fn members(out: &mut String, cube: &Cube) {
     }
 }
 
-// â”€â”€ Rowset XSDs (field order mirrors eMondrian's; Excel validates) â”€â”€
+// ── Rowset XSDs (field order mirrors eMondrian's; Excel validates) ──
 
 const CUBES_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
 <xsd:element name="root">
@@ -830,6 +1851,54 @@ mod tests {
     /// request type 'MDSCHEMA_CATALOGS'" - a 400 transport fault MSOLAP never
     /// falls back from.
     #[test]
+    /// `DBSCHEMA_CATALOGS` is the rowset the spec (and `DISCOVER_SCHEMA_ROWSETS`)
+    /// names for "list my databases", and it is what a wizard-driven client reads
+    /// to fill its database dropdown. The oracle answers it with the catalog row;
+    /// answering it empty left the dropdown blank in a live Excel session even
+    /// though `MDSCHEMA_CATALOGS` was correct -- two rowset names, one list.
+    ///
+    /// Shape follows the oracle's captured answer (`docs/
+    /// EMONDRIAN-XMLA-ROWSET-REFERENCE.md`): `CATALOG_NAME`, `DESCRIPTION`,
+    /// `ROLES`, then an optional `DATE_MODIFIED` we omit, because a "last
+    /// modified" is deployment state this server does not track and a fake
+    /// timestamp would be a lie a client could act on.
+    #[test]
+    fn dbschema_catalogs_rowset_lists_the_catalog() {
+        let xml = rowset(&model(), "DBSCHEMA_CATALOGS", &[]).unwrap();
+        assert!(xml.starts_with("<root"), "{xml}");
+        assert!(xml.ends_with("</root>"), "{xml}");
+        assert_eq!(xml.matches("<row>").count(), 1, "{xml}");
+        assert!(
+            xml.contains("<CATALOG_NAME>FoodMart</CATALOG_NAME>"),
+            "{xml}"
+        );
+        // Every column the oracle declares must be present with a matching
+        // sql:field, or MSOLAP parses the rowset as malformed.
+        for column in ["CATALOG_NAME", "DESCRIPTION", "ROLES", "DATE_MODIFIED"] {
+            assert!(
+                xml.contains(&format!(
+                    r#"<xsd:element sql:field="{column}" name="{column}""#
+                )),
+                "column {column} is missing from the schema: {xml}"
+            );
+        }
+        // The optional timestamp is omitted, not emitted empty.
+        assert!(!xml.contains("<DATE_MODIFIED>"), "{xml}");
+        // The same restriction that broke the MDSCHEMA_ path must not empty
+        // this one either: MSOLAP sends `<CATALOG_NAME><Value>FoodMart</Value>`.
+        let wrapped = rowset(
+            &model(),
+            "DBSCHEMA_CATALOGS",
+            &[("CATALOG_NAME", "FoodMart")],
+        )
+        .unwrap();
+        assert_eq!(wrapped.matches("<row>").count(), 1, "{wrapped}");
+        // A restriction naming some other catalog matches nothing.
+        let other = rowset(&model(), "DBSCHEMA_CATALOGS", &[("CATALOG_NAME", "Nope")])
+            .unwrap();
+        assert!(!other.contains("<row>"), "{other}");
+    }
+
     fn mdschema_catalogs_rowset_lists_the_catalog() {
         let xml = rowset(&model(), "MDSCHEMA_CATALOGS", &[]).unwrap();
         assert!(xml.starts_with("<root"), "{xml}");
@@ -892,18 +1961,326 @@ mod tests {
     }
 
     /// `DISCOVER_SCHEMA_ROWSETS` is the spec's way for a client to learn
-    /// which rowsets a provider supports. Excel sends it during the wizard,
-    /// and a fault here reads as "this server supports nothing", which stops
-    /// the wizard right after the database list.
+    /// which rowsets a provider supports, and MSOLAP asks it before *any*
+    /// `MDSCHEMA_*` call. The previous answer used invented column names
+    /// (`RestrictionsName`, a `Restrictions` column typed `xsd:any`), which
+    /// MSOLAP could not parse: it then never asked for a single `MDSCHEMA_*`
+    /// rowset, so the pivot field list stayed empty and
+    /// `PivotCache.CreatePivotTable` failed with 1004 in real Excel.
+    ///
+    /// The shape here is the eMondrian oracle's, captured with
+    /// `test-workspace/scripts/discover-probe.ps1 -RequestType
+    /// DISCOVER_SCHEMA_ROWSETS`: `SchemaName`, `SchemaGuid`, a *repeating*
+    /// `Restrictions` element carrying `Name`/`Type`, `Description`, and an
+    /// optional `RestrictionsMask`.
     #[test]
     fn discover_schema_rowsets_lists_the_supported_rowsets() {
         let xml = rowset(&model(), "DISCOVER_SCHEMA_ROWSETS", &[]).unwrap();
-        assert!(xml.contains("DISCOVER_DATASOURCES"), "{xml}");
-        assert!(xml.contains("MDSCHEMA_CATALOGS"), "{xml}");
-        assert!(xml.contains("MDSCHEMA_MEMBERS"), "{xml}");
-        // It also declares which restrictions each rowset accepts, which is
-        // what tells Excel that CATALOG_NAME/CUBE_NAME are safe to send.
-        assert!(xml.contains("RestrictionsName"), "{xml}");
+        assert!(xml.contains("<SchemaName>DISCOVER_DATASOURCES</SchemaName>"), "{xml}");
+        assert!(xml.contains("<SchemaName>MDSCHEMA_CUBES</SchemaName>"), "{xml}");
+        assert!(xml.contains("<SchemaName>MDSCHEMA_MEASURES</SchemaName>"), "{xml}");
+        assert!(xml.contains("<SchemaName>MDSCHEMA_MEMBERS</SchemaName>"), "{xml}");
+        // MSOLAP asks each of these by name on the pivot path (captured through
+        // the logging proxy: eMondrian receives MDSCHEMA_PROPERTIES,
+        // DISCOVER_LITERALS, MDSCHEMA_SETS and MDSCHEMA_MEASUREGROUPS after
+        // this rowset). Leaving them out of the advertised list made MSOLAP
+        // stop before asking for any cube metadata at all.
+        assert!(xml.contains("<SchemaName>MDSCHEMA_PROPERTIES</SchemaName>"), "{xml}");
+        assert!(xml.contains("<SchemaName>MDSCHEMA_SETS</SchemaName>"), "{xml}");
+        assert!(xml.contains("<SchemaName>MDSCHEMA_MEASUREGROUPS</SchemaName>"), "{xml}");
+        assert!(xml.contains("<SchemaName>DISCOVER_LITERALS</SchemaName>"), "{xml}");
+
+        // The restriction list is what tells MSOLAP that CATALOG_NAME and
+        // CUBE_NAME are safe to send. It is a nested Name/Type pair, repeated
+        // once per restriction -- not a comma-separated string.
+        assert!(
+            xml.contains("<Restrictions><Name>CUBE_NAME</Name><Type>xsd:string</Type></Restrictions>"),
+            "{xml}"
+        );
+        // A stable GUID per rowset; MSOLAP matches rowsets by name but the
+        // column must exist and be well formed.
+        assert!(
+            xml.contains("<SchemaGuid>C8B522DC-5CF3-11CE-ADE5-00AA0044773D</SchemaGuid>"),
+            "MEASURES keeps its registered OLE DB schema GUID: {xml}"
+        );
+        assert!(xml.contains("<Description>"), "{xml}");
+
+        // The invented column names are gone, and the schema declares the
+        // nested restriction shape rather than `xsd:any`.
+        assert!(!xml.contains("RestrictionsName"), "{xml}");
+        assert!(!xml.contains("xsd:any"), "{xml}");
+        assert!(
+            xml.contains(r#"<xsd:element sql:field="Restrictions" name="Restrictions" minOccurs="0" maxOccurs="unbounded">"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<xsd:element sql:field="SchemaGuid" name="SchemaGuid" type="uuid" minOccurs="0"/>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<xsd:element name="Name" type="xsd:string" sql:field="Name"/>"#),
+            "{xml}"
+        );
+    }
+
+    /// The advertised list and the answerable set are the same 27 rowsets, in
+    /// both directions.
+    ///
+    /// This is the invariant whose absence broke the Excel pivot path: our list
+    /// had 13 of the 27 rows the eMondrian oracle advertises, MSOLAP answered
+    /// that by ending the session immediately after `DISCOVER_SCHEMA_ROWSETS`,
+    /// and the pivot cache was created with no fields at all — which Excel
+    /// reported as `0x800A03EC` from `CreatePivotTable`, naming nothing.
+    ///
+    /// The list alone is not enough, so the second half asserts the reverse:
+    /// every name that is advertised must also be answerable. A rowset we
+    /// advertise and then fault on is strictly worse than one we hide, because
+    /// MSOLAP asks for it by name and treats the fault as "this provider is
+    /// unusable".
+    #[test]
+    fn advertised_rowsets_are_exactly_answerable_rowsets() {
+        // The 27 rowsets our pivot cache must survive, in the oracle's order.
+        const WALKED: &[&str] = &[
+            "DBSCHEMA_CATALOGS",
+            "DBSCHEMA_COLUMNS",
+            "DBSCHEMA_PROVIDER_TYPES",
+            "DBSCHEMA_SCHEMATA",
+            "DBSCHEMA_SOURCE_TABLES",
+            "DBSCHEMA_TABLES",
+            "DBSCHEMA_TABLES_INFO",
+            "DISCOVER_DATASOURCES",
+            "DISCOVER_ENUMERATORS",
+            "DISCOVER_KEYWORDS",
+            "DISCOVER_LITERALS",
+            "DISCOVER_PROPERTIES",
+            "DISCOVER_SCHEMA_ROWSETS",
+            "DISCOVER_XML_METADATA",
+            "MDSCHEMA_ACTIONS",
+            "MDSCHEMA_CUBES",
+            "MDSCHEMA_DIMENSIONS",
+            "MDSCHEMA_FUNCTIONS",
+            "MDSCHEMA_HIERARCHIES",
+            "MDSCHEMA_KPIS",
+            "MDSCHEMA_LEVELS",
+            "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
+            "MDSCHEMA_MEASUREGROUPS",
+            "MDSCHEMA_MEASURES",
+            "MDSCHEMA_MEMBERS",
+            "MDSCHEMA_PROPERTIES",
+            "MDSCHEMA_SETS",
+        ];
+
+        let list = rowset(&model(), "DISCOVER_SCHEMA_ROWSETS", &[]).unwrap();
+        for name in WALKED {
+            assert!(
+                list.contains(&format!("<SchemaName>{name}</SchemaName>")),
+                "{name} is not advertised: {list}"
+            );
+        }
+        // Nothing extra, or the list stops being a contract: a client that
+        // trusts it would ask for a rowset we cannot answer.
+        let advertised: Vec<&str> = list
+            .split("<SchemaName>")
+            .skip(1)
+            .take_while(|part| part.contains("</SchemaName>"))
+            .map(|part| &part[..part.find("</SchemaName>").unwrap()])
+            .collect();
+        assert_eq!(
+            WALKED.len(),
+            advertised.len(),
+            "advertised more than the answerable set: {advertised:#?}"
+        );
+
+        for name in WALKED {
+            let xml = rowset(&model(), name, &[("CUBE_NAME", "Sales")])
+                .unwrap_or_else(|error| panic!("{name} is advertised but faulted: {error}"));
+            assert!(
+                xml.contains("<root"),
+                "{name} answered with something unparseable: {xml}"
+            );
+        }
+    }
+
+    /// The `DBSCHEMA_*` / `MDSCHEMA_ACTIONS` / `MDSCHEMA_KPIS` /
+    /// `MDSCHEMA_FUNCTIONS` rowsets exist to be asked for: this server has no
+    /// database-side objects, actions, KPIs or MDX function library to report,
+    /// so each is honestly empty — but it must still parse as a rowset with a
+    /// schema, because MSOLAP asks for it by name after reading the list and a
+    /// fault ends the connection.
+    #[test]
+    fn empty_rowsets_are_present_and_parse() {
+        for name in [
+            "DBSCHEMA_COLUMNS",
+            "DBSCHEMA_PROVIDER_TYPES",
+            "DBSCHEMA_SCHEMATA",
+            "DBSCHEMA_SOURCE_TABLES",
+            "DBSCHEMA_TABLES",
+            "DBSCHEMA_TABLES_INFO",
+            "DISCOVER_ENUMERATORS",
+            "DISCOVER_KEYWORDS",
+            "DISCOVER_XML_METADATA",
+            "MDSCHEMA_ACTIONS",
+            "MDSCHEMA_FUNCTIONS",
+            "MDSCHEMA_KPIS",
+        ] {
+            // Sent with no restriction: a client may ask for one of these with
+            // the restrictions it read off the advertised list (TABLE_NAME,
+            // Keyword, COORDINATE, ...), and every one of those must be
+            // accepted rather than refused as an unsupported restriction,
+            // because the rowset is empty regardless of what narrows it.
+            for restrictions in [
+                &[][..],
+                &[("CUBE_NAME", "Sales")][..],
+                &[("TABLE_NAME", "sales_fact")][..],
+                &[("DATA_TYPE", "130")][..],
+                &[("EnumName", "something")][..],
+                &[("Keyword", "select")][..],
+                &[("ACTION_NAME", "Drillthrough")][..],
+                &[("COORDINATE", "[Measures].[Unit Sales]")][..],
+                &[("KPI_NAME", "Growth")][..],
+                &[("FUNCTION_NAME", "TopCount")][..],
+            ] {
+                let xml = rowset(&model(), name, restrictions)
+                    .unwrap_or_else(|error| panic!("{name} {restrictions:?} faulted: {error}"));
+                assert!(
+                    !xml.contains("<row>"),
+                    "{name} {restrictions:?} unexpectedly has rows: {xml}"
+                );
+                assert!(
+                    xml.contains("xsd:element sql:field=\""),
+                    "{name} answered without a schema: {xml}"
+                );
+            }
+        }
+    }
+
+    /// `MDSCHEMA_MEASUREGROUP_DIMENSIONS` is the one new rowset with real
+    /// content: each dimension this cube's measure group relates to. Excel
+    /// walks it to learn which hierarchies back the measure group, and the
+    /// cardinality words are the ones the OLE DB spec defines (`ONE`/`MANY`
+    /// for the measure group's relationship cardinality).
+    #[test]
+    fn measuregroup_dimensions_lists_every_dimension() {
+        let xml = rowset(
+            &model(),
+            "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
+            &[("CUBE_NAME", "Sales")],
+        )
+        .unwrap();
+        // The measures dimension plus the cube's three real ones (fixture has Time, Product, Store).
+        assert_eq!(xml.matches("<row>").count(), 4, "{xml}");
+        for dimension in ["Measures", "Time", "Product", "Store"] {
+            assert!(
+                xml.contains(&format!(
+                    "<DIMENSION_UNIQUE_NAME>[{dimension}]</DIMENSION_UNIQUE_NAME>"
+                )),
+                "missing dimension {dimension}: {xml}"
+            );
+        }
+        assert!(
+            xml.contains("<MEASUREGROUP_CARDINALITY>ONE</MEASUREGROUP_CARDINALITY>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<DIMENSION_CARDINALITY>MANY</DIMENSION_CARDINALITY>"),
+            "{xml}"
+        );
+        // A typed boolean, not an empty element: this is the same class of
+        // defect that once stopped the metadata read at MDSCHEMA_DIMENSIONS.
+        assert!(!xml.contains("<DIMENSION_IS_VISIBLE/>"), "{xml}");
+    }
+
+    /// `MDSCHEMA_PROPERTIES` carries the intrinsic member/cell property
+    /// vocabulary (`VALUE`, `FORMATTED_VALUE`, `BACK_COLOR`, …), which MSOLAP
+    /// asks for immediately after `DISCOVER_SCHEMA_ROWSETS`. They are OLE DB
+    /// standard properties, not cube facts, so the same set applies to every
+    /// deployment.
+    #[test]
+    fn mdschema_properties_reports_the_intrinsic_properties() {
+        let xml = rowset(&model(), "MDSCHEMA_PROPERTIES", &[("CUBE_NAME", "Sales")]).unwrap();
+        for name in [
+            "VALUE",
+            "FORMATTED_VALUE",
+            "FORMAT_STRING",
+            "BACK_COLOR",
+            "FORE_COLOR",
+            "FONT_NAME",
+            "SOLVE_ORDER",
+        ] {
+            assert!(
+                xml.contains(&format!("<PROPERTY_NAME>{name}</PROPERTY_NAME>")),
+                "{name} is missing: {xml}"
+            );
+        }
+        // PROPERTY_TYPE 2 = member property; DATA_TYPE 130 = string,
+        // 12 = variant, 19 = unsigned int, 3 = int.
+        assert!(
+            xml.contains("<PROPERTY_TYPE>2</PROPERTY_TYPE>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                r#"<xsd:element sql:field="PROPERTY_NAME" name="PROPERTY_NAME" type="xsd:string"/>"#
+            ),
+            "{xml}"
+        );
+        // No member properties beyond the intrinsic set, so no row may claim a
+        // cube-scoped one.
+        assert!(!xml.contains("<MEMBER_UNIQUE_NAME>"), "{xml}");
+    }
+
+    /// `DISCOVER_LITERALS` tells a client how to quote identifiers. MSOLAP
+    /// asks for it before it builds the pivot field list; a fault here is one
+    /// more reason to abandon the connection.
+    #[test]
+    fn discover_literals_reports_mdx_quoting() {
+        let xml = rowset(&model(), "DISCOVER_LITERALS", &[]).unwrap();
+        assert!(
+            xml.contains("<LiteralName>DBLITERAL_QUOTE</LiteralName>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<LiteralValue>[</LiteralValue>"), "{xml}");
+        assert!(
+            xml.contains("<LiteralName>DBLITERAL_QUOTE_SUFFIX</LiteralName>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<LiteralValue>]</LiteralValue>"), "{xml}");
+        assert!(
+            xml.contains("<LiteralNameEnumValue>15</LiteralNameEnumValue>"),
+            "{xml}"
+        );
+        // An identifier may not start with a digit: `[1997]` is a member, not a
+        // name, and the quoting rule is what tells MSOLAP to bracket it.
+        assert!(
+            xml.contains("<LiteralInvalidStartingChars>0123456789</LiteralInvalidStartingChars>"),
+            "{xml}"
+        );
+    }
+
+    /// The semantic model has no named sets, so this rowset is honestly empty —
+    /// but it must still exist, with a parseable schema, because MSOLAP asks
+    /// for it and treats a fault as "provider is not usable".
+    #[test]
+    fn mdschema_sets_is_empty_but_well_formed() {
+        let xml = rowset(&model(), "MDSCHEMA_SETS", &[("CUBE_NAME", "Sales")]).unwrap();
+        assert!(xml.contains("<root"), "{xml}");
+        assert!(!xml.contains("<row>"), "{xml}");
+        assert!(xml.contains(r#"name="SET_NAME""#), "{xml}");
+        assert!(xml.contains(r#"name="EXPRESSION""#), "{xml}");
+    }
+
+    /// One measure group per cube: every measure in this engine reads from the
+    /// cube's fact table, so there is exactly one group and it is named after
+    /// the cube.
+    #[test]
+    fn mdschema_measuregroups_reports_the_cube() {
+        let xml = rowset(&model(), "MDSCHEMA_MEASUREGROUPS", &[("CUBE_NAME", "Sales")]).unwrap();
+        assert!(
+            xml.contains("<MEASUREGROUP_NAME>Sales</MEASUREGROUP_NAME>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<CUBE_NAME>Sales</CUBE_NAME>"), "{xml}");
+        assert!(xml.contains("<IS_WRITE_ENABLED>false</IS_WRITE_ENABLED>"), "{xml}");
     }
 
     /// Excel restricts `MDSCHEMA_MEMBERS` by dimension and hierarchy (one
@@ -969,64 +2346,123 @@ mod tests {
         }
     }
 
-    // MSOLAP now parses the response and schema correctly and fails on the
-    // content, so report no properties. This is also the honest answer: the
-    // server has no session-scoped properties to expose.
+    // `DISCOVER_PROPERTIES` is not decorative: it is how MSOLAP checks that the
+    // catalog a connection string names actually exists. Excel's own sequence,
+    // captured live (see docs/EXCEL-PROVIDER-0xC1030001.md), is BeginSession ->
+    // `DISCOVER_PROPERTIES` restricted to `Catalog` -> EndSession, and the whole
+    // connection fails with "Either the user does not have access to the
+    // 'FoodMart' catalog, or the catalog does not exist" when that request
+    // returns no rows. An empty rowset was the previous answer here.
     #[test]
-    fn discover_properties_returns_no_rows() {
-        let xml = rowset(&model(), "DISCOVER_PROPERTIES", &[]).unwrap();
+    fn discover_properties_reports_the_catalog() {
+        let xml = rowset(&model(), "DISCOVER_PROPERTIES", &[("PropertyName", "Catalog")]).unwrap();
+        assert!(
+            xml.contains("<PropertyName>Catalog</PropertyName>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<Value>FoodMart</Value>"), "{xml}");
+        // `PropertyType` is what MSOLAP uses to interpret the value; `string`
+        // for the catalog, `Integer` for the msmd properties, exactly as the
+        // eMondrian oracle reports them.
+        assert!(xml.contains("<PropertyType>string</PropertyType>"), "{xml}");
+        // The schema's field names must equal the row element names, or MSOLAP
+        // parses the rowset as malformed.
+        assert!(
+            xml.contains(r#"<xsd:element sql:field="PropertyName" name="PropertyName" type="xsd:string"/>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<xsd:element sql:field="IsRequired" name="IsRequired" type="xsd:boolean"/>"#),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn discover_properties_filters_by_property_name() {
+        // A restriction naming one property must not return the others, or a
+        // client matching on the first row picks the wrong property.
+        let xml = rowset(
+            &model(),
+            "DISCOVER_PROPERTIES",
+            &[("PropertyName", "DbpropMsmdSubqueries")],
+        )
+        .unwrap();
+        assert!(
+            xml.contains("<PropertyName>DbpropMsmdSubqueries</PropertyName>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<Value>1</Value>"),
+            "subquery support must be advertised as 1 (the oracle's value): {xml}"
+        );
+        assert!(
+            !xml.contains("<PropertyName>Catalog</PropertyName>"),
+            "an unrelated property leaked past the restriction: {xml}"
+        );
+    }
+
+    /// A restriction naming several properties (the shape MSOLAP actually
+    /// sends, now that `<Value>` wrappers are read) reports each of them.
+    ///
+    /// Answering only the first is fatal in a way no unit test sees: the client
+    /// asks for several properties together, and dropping the rest -- `Catalog`
+    /// in particular -- makes the connection die before the schema walk starts.
+    /// A name we do not implement stays unadvertised rather than being invented,
+    /// so only the properties this server has can appear.
+    #[test]
+    fn discover_properties_reports_every_restricted_name() {
+        let xml = rowset(
+            &model(),
+            "DISCOVER_PROPERTIES",
+            &[
+                ("PropertyName", "DbpropMsmdSubqueries"),
+                ("PropertyName", "Catalog"),
+                ("PropertyName", "Format"),
+            ],
+        )
+        .unwrap();
+        for name in ["DbpropMsmdSubqueries", "Catalog", "Format"] {
+            assert!(
+                xml.contains(&format!("<PropertyName>{name}</PropertyName>")),
+                "{name} was asked for and is missing: {xml}"
+            );
+        }
+        assert!(
+            !xml.contains("<PropertyName>ProviderName</PropertyName>"),
+            "a property nobody asked for leaked in: {xml}"
+        );
+    }
+
+    /// MSOLAP sends the multi-property form
+    /// `<PropertyName><Value>…</Value><Value>…</Value></PropertyName>`, which
+    /// `extract_restrictions` reduces to an empty value. Treating that as "no
+    /// filter" (rather than "no such property") keeps the catalog visible and
+    /// lets the client pick the properties it asked for by name.
+    #[test]
+    fn discover_properties_empty_restriction_reports_everything() {
+        let xml = rowset(&model(), "DISCOVER_PROPERTIES", &[("PropertyName", "")]).unwrap();
+        assert!(
+            xml.contains("<PropertyName>Catalog</PropertyName>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<PropertyName>DbpropMsmdSubqueries</PropertyName>"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn discover_properties_unknown_property_yields_no_rows() {
+        let xml = rowset(
+            &model(),
+            "DISCOVER_PROPERTIES",
+            &[("PropertyName", "NoSuchProperty")],
+        )
+        .unwrap();
         assert!(xml.contains("<root"), "{xml}");
-        assert!(
-            !xml.contains("<row>"),
-            "no property rows are reported: {xml}"
-        );
-        // The schema stays, and keeps the shape MSOLAP accepts.
-        assert!(
-            !xml.contains("type=\"PropertyList\""),
-            "a named PropertyList type is rejected outright: {xml}"
-        );
-        assert!(
-            xml.contains("<xsd:element name=\"PropertyList\">"),
-            "PropertyList must still be declared inline: {xml}"
-        );
-    }
-
-    #[test]
-    fn properties_nesting_is_declared_inline_not_by_name() {
-        // The schema literal is indented for readability, so compare against a
-        // whitespace-collapsed copy rather than depending on the layout.
-        let xml = rowset(&model(), "DISCOVER_PROPERTIES", &[]).unwrap();
-        let flat = xml.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            !xml.contains("type=\"PropertyList\""),
-            "a named PropertyList type makes MSOLAP reject the response: {xml}"
-        );
-        assert!(
-            !xml.contains("type=\"Property\""),
-            "a named Property type makes MSOLAP reject the response: {xml}"
-        );
-        assert!(
-            flat.contains("<xsd:element name=\"PropertyList\"> <xsd:complexType> <xsd:sequence>"),
-            "PropertyList must carry an inline complexType: {xml}"
-        );
-        assert!(
-            flat.contains(
-                "<xsd:element name=\"Property\" minOccurs=\"0\" maxOccurs=\"unbounded\"> \
-                 <xsd:complexType> <xsd:sequence>"
-            ),
-            "Property must carry an inline complexType: {xml}"
-        );
-    }
-
-    #[test]
-    fn properties_nesting_stays_declared_inline() {
-        let xml = rowset(&model(), "DISCOVER_PROPERTIES", &[]).unwrap();
-        // With no rows, the nesting survives only in the schema, as an inline
-        // element declaration.
-        assert!(
-            xml.contains("name=\"PropertyList\""),
-            "schema keeps the inline PropertyList: {xml}"
-        );
+        assert!(!xml.contains("<row>"), "no such property must match nothing: {xml}");
+        // The schema survives, so the rowset is still parseable.
+        assert!(xml.contains("name=\"PropertyName\""), "{xml}");
     }
 
     #[test]
@@ -1071,6 +2507,65 @@ mod tests {
             xml.contains("<DIMENSION_NAME>Time</DIMENSION_NAME>"),
             "{xml}"
         );
+        // Every dimension row must carry a real boolean. An empty
+        // `<DIMENSION_IS_VISIBLE/>` is not a valid `xsd:boolean`, and MSOLAP
+        // validates the rowset against the inline schema: that one element is
+        // what aborted the metadata read right after MDSCHEMA_DIMENSIONS on
+        // the Excel pivot path (the client then skipped hierarchies, levels and
+        // measure groups and created an empty pivot cache).
+        let rows = xml.matches("<DIMENSION_NAME>").count();
+        assert_eq!(
+            xml.matches("<DIMENSION_IS_VISIBLE>true</DIMENSION_IS_VISIBLE>")
+                .count(),
+            rows,
+            "{xml}"
+        );
+        assert!(!xml.contains("<DIMENSION_IS_VISIBLE/>"), "{xml}");
+    }
+
+    /// A field declared with a non-string type must not be emitted empty.
+    /// `<DIMENSION_IS_VISIBLE/>` broke the Excel pivot path exactly this way,
+    /// and the same mistake is invisible in every other test because the XML is
+    /// still well-formed — only schema-validating clients notice.
+    #[test]
+    fn no_typed_field_is_emitted_empty() {
+        for request_type in [
+            "MDSCHEMA_CUBES",
+            "MDSCHEMA_MEASURES",
+            "MDSCHEMA_DIMENSIONS",
+            "MDSCHEMA_HIERARCHIES",
+            "MDSCHEMA_LEVELS",
+            "MDSCHEMA_MEMBERS",
+            "MDSCHEMA_PROPERTIES",
+            "MDSCHEMA_SETS",
+            "MDSCHEMA_MEASUREGROUPS",
+        ] {
+            let xml = rowset(&model(), request_type, &[("CUBE_NAME", "Sales")]).unwrap();
+            for decl in xml.split("<xsd:element ").skip(1) {
+                let Some(end) = decl.find('>') else { continue };
+                let decl = &decl[..end];
+                let name = decl
+                    .split("sql:field=\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next());
+                let kind = decl
+                    .split("type=\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next());
+                let (Some(name), Some(kind)) = (name, kind) else {
+                    continue;
+                };
+                // An empty string is a valid xsd:string; every other declared
+                // type rejects it.
+                if kind == "xsd:string" {
+                    continue;
+                }
+                assert!(
+                    !xml.contains(&format!("<{name}/>")),
+                    "{request_type}: <{name}/> is empty but declared {kind}"
+                );
+            }
+        }
     }
 
     #[test]

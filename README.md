@@ -146,16 +146,31 @@ See [`HOW-To-Guides.md`](HOW-To-Guides.md) for the full guide.
   (required only to connect an Excel client — the server itself has no such
   dependency; see [MSOLAP provider requirement](#msolap-provider-requirement))
 
-### MSOLAP provider requirement
+### Excel / Client Requirements
 
 `/xmla` speaks the Analysis Services XMLA protocol, but the **client** needs
-an OLE DB provider to speak it. Excel ships one (`MSOLAP`); Power BI and most
+a provider to speak it. Excel ships one (`MSOLAP`); Power BI and most
 other third-party OLAP clients need a provider installed separately. Without
 it, the server works perfectly and every client fails, which is why the Excel
 panel in **Settings → Excel connection** shows the provider string and a
 credential status rather than assuming a working connection.
 
-Verify the provider is registered (Windows):
+#### Two Excel connection paths (important)
+
+Excel exposes **two different** ways to connect to Analysis Services, and they
+use different client components. Only one is reliably supported with OlapAssist
+on most Office installations:
+
+| Path | Status | Notes |
+|---|---|---|
+| **Classic PivotTable via OLE DB (`Provider=MSOLAP`)** | ✅ **Recommended & working** | Use `Data → From Other Sources → From Analysis Services` in older Excel, or create a PivotTable connected via `Workbook.Connections.Add2` with `OLEDB;Provider=MSOLAP;...`. This uses the classic MSOLAP OLE DB provider. |
+| **Power Query: `Data → Get Data → From Database → From Analysis Services`** | ⚠️ **Often broken on LTSC/Click-to-Run** | This goes through Power Query's Mashup/Analysis Services connector, which is a separate COM component. Many LTSC 2021/2024 Volume installations lack the required Power Query Mashup registrations, causing `"The specified class was not found"` (COM `REGDB_E_CLASSNOTREG`) **before any XMLA request reaches the server**. See [diagnosis notes](docs/EXCEL-PROVIDER-0xC1030001.md). |
+
+**If you hit "The specified class was not found" in the Data Connection Wizard, use the classic MSOLAP PivotTable path instead.** The server is fine — check the logs; if no `Discover`/`Execute` appears, it's a client component activation issue.
+
+#### Verify MSOLAP provider is registered (required for PivotTable path)
+
+The classic PivotTable path requires the MSOLAP OLE DB provider. Verify it's registered (Windows):
 
 ```powershell
 # Must print a CLSID, e.g. {DBC724B0-...}. An empty result means the
@@ -186,8 +201,7 @@ bug if you do not check the registry first:
 - **No request reaches `/xmla`.** A logging proxy in front of the endpoint
   records zero entries. If you see zero requests, stop debugging the server.
 
-Fix it by registering the existing DLL (no download involved), from an
-**elevated** PowerShell — the 64-bit path matches a 64-bit Office:
+**Fix (elevated PowerShell, 64-bit Office):**
 
 ```powershell
 regsvr32 "C:\Program Files\Microsoft Office\root\vfs\ProgramFilesX64\Microsoft Analysis Services\AS OLEDB\140\msolap.dll"
@@ -196,6 +210,25 @@ regsvr32 "C:\Program Files\Microsoft Office\root\vfs\ProgramFilesX64\Microsoft A
 If `msolap.dll` is absent entirely, add the Analysis Services client to the
 Office installation (Change → Online repair, or the Office Deployment Tool)
 rather than copying DLLs around by hand.
+
+#### Troubleshooting Power Query "From Analysis Services" failures
+
+If you prefer the Power Query wizard and hit `"The specified class was not found"`:
+
+1. **Confirm it's client-side.** Check OlapAssist server logs — if there are no `Discover`/`Execute` entries during the failed attempt, the wizard never contacted the server.
+2. **Verify MSOLAP is fine.** Run the checks above — if MSOLAP is registered and the PivotTable path works, the issue is the separate Power Query connector.
+3. **Check for missing Mashup registrations (read-only):**
+
+```powershell
+$paths = @("HKCR:\Microsoft.Mashup.OleDbProvider","HKCR:\Microsoft.Mashup","HKCR:\Microsoft.Data.Mashup")
+foreach ($p in $paths) { if (Test-Path $p) { "OK   $p" } else { "MISS $p" } }
+```
+
+On affected LTSC Volume installs these are often missing. Fixing requires Office repair/reinstall with Power Query/Mashup components included, or using the working MSOLAP PivotTable path. See [`docs/EXCEL-PROVIDER-0xC1030001.md`](docs/EXCEL-PROVIDER-0xC1030001.md) for the full diagnosis.
+
+#### Quick verification
+
+Use [`scripts/test-excel-compat.ps1`](test-workspace/README.md#diagnostics-xmla--excel-interop) to run MSOLAP preflight and a real Excel pivot test against your server. It checks provider registration/activation and exercises the end-to-end path.
 
 ### Utilities
 

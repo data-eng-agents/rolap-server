@@ -164,7 +164,7 @@ on most Office installations:
 | Path | Status | Notes |
 |---|---|---|
 | **Classic PivotTable via OLE DB (`Provider=MSOLAP`)** | ✅ **Recommended & working** | Use `Data → From Other Sources → From Analysis Services` in older Excel, or create a PivotTable connected via `Workbook.Connections.Add2` with `OLEDB;Provider=MSOLAP;...`. This uses the classic MSOLAP OLE DB provider. |
-| **Power Query: `Data → Get Data → From Database → From Analysis Services`** | ⚠️ **Often broken on LTSC/Click-to-Run** | This goes through Power Query's Mashup/Analysis Services connector, which is a separate COM component. Many LTSC 2021/2024 Volume installations lack the required Power Query Mashup registrations, causing `"The specified class was not found"` (COM `REGDB_E_CLASSNOTREG`) **before any XMLA request reaches the server**. See [diagnosis notes](docs/EXCEL-PROVIDER-0xC1030001.md). |
+| **Power Query: `Data → Get Data → From Database → From Analysis Services`** | ⚠️ **Fails on this test machine — use instead only if repaired** | This goes through Power Query's Analysis Services connector, which is a separate component from `msolap.dll`. On the project's Excel machine it fails with **"The specified class was not found"** (COM `REGDB_E_CLASSNOTREG`) **before any XMLA request reaches the server**. Root cause was **never captured** and is still open; the failure is client-side, so use the MSOLAP path meanwhile. See [diagnosis notes](docs/EXCEL-PROVIDER-0xC1030001.md). |
 
 **If you hit "The specified class was not found" in the Data Connection Wizard, use the classic MSOLAP PivotTable path instead.** The server is fine — check the logs; if no `Discover`/`Execute` appears, it's a client component activation issue.
 
@@ -215,16 +215,13 @@ rather than copying DLLs around by hand.
 
 If you prefer the Power Query wizard and hit `"The specified class was not found"`:
 
-1. **Confirm it's client-side.** Check OlapAssist server logs — if there are no `Discover`/`Execute` entries during the failed attempt, the wizard never contacted the server.
+1. **Confirm it's client-side.** Check OlapAssist server logs — if there are no `Discover`/`Execute` entries during the failed attempt, the wizard never contacted the server. (This is the solid test; everything else below is unverified.)
 2. **Verify MSOLAP is fine.** Run the checks above — if MSOLAP is registered and the PivotTable path works, the issue is the separate Power Query connector.
-3. **Check for missing Mashup registrations (read-only):**
+3. **Do not test for "missing Mashup registrations" — the probe is invalid.** The commonly cited checks (`HKCR:\Microsoft.Mashup.OleDbProvider`, `Microsoft.Mashup`, `Microsoft.Data.Mashup`) are absent **even on a fresh, working Office install**: verified 2026-10-27 after a complete ODT reinstall of Microsoft 365 Apps for enterprise, with Power Query functioning normally. Those ProgID names are internal M-engine identifiers, not COM registrations, so `Test-Path` returning `False` proves nothing and must not be used to blame an Office install.
+4. **Root cause is still open.** No CLSID was ever captured for this failure (a Procmon attempt was abandoned). If you need the PQ path, re-run the failing attempt under Process Monitor and filter the Excel process for `RegOpenKey`/`NAME NOT FOUND` on CLSID paths — that produces the exact class, which is the only replacement for guessing.
+5. **Meanwhile, use the MSOLAP path.** The PivotTable recipe above is verified working against ClickHouse-backed OlapAssist.
 
-```powershell
-$paths = @("HKCR:\Microsoft.Mashup.OleDbProvider","HKCR:\Microsoft.Mashup","HKCR:\Microsoft.Data.Mashup")
-foreach ($p in $paths) { if (Test-Path $p) { "OK   $p" } else { "MISS $p" } }
-```
-
-On affected LTSC Volume installs these are often missing. Fixing requires Office repair/reinstall with Power Query/Mashup components included, or using the working MSOLAP PivotTable path. See [`docs/EXCEL-PROVIDER-0xC1030001.md`](docs/EXCEL-PROVIDER-0xC1030001.md) for the full diagnosis.
+A repair or reinstall of Office is a recovery step for a *broken or missing* Office install (see `scripts/reinstall-office.ps1`); it is **not** a documented fix for this wizard error. See [`docs/EXCEL-PROVIDER-0xC1030001.md`](docs/EXCEL-PROVIDER-0xC1030001.md) for the full history, including the disproven theory.
 
 #### Quick verification
 
@@ -242,6 +239,7 @@ Use [`scripts/test-excel-compat.ps1`](test-workspace/README.md#diagnostics-xmla-
 | `scripts/oracle-rowset-capture.py` | root | Regenerate `docs/EMONDRIAN-XMLA-ROWSET-REFERENCE.md` from the live eMondrian control server: every advertised rowset with its `SchemaGuid`, restriction list and per-restriction `xsd:` type, and every `xsd:schema` field in order. Read that doc before changing `crates/rolap-xmla/src/discover.rs`. |
 | `scripts/fix-mojibake.ps1` | root | Reverse the PowerShell 5.1 console-encoding damage on UTF-8 docs and source. `AGENTS.md` § Helper scripts and non-ASCII files documents why it exists. |
 | `scripts/fix-mojibake.test.ps1` | root | Regression test for `fix-mojibake.ps1`: corrupts four damaged characters and requires them back, plus an untouched file and a single character left alone. |
+| `scripts/reinstall-office.ps1` | root | Restores the local Excel test client from the official ODT (`setup.exe /configure`, `O365ProPlusRetail`, 64-bit, `Current`) when Office is broken or removed — e.g. after an interrupted Click-to-Run repair. Verified 2026-10-27. |
 | `test-workspace/scripts/*.ps1` | test-workspace | Per-tool diagnostics; see `test-workspace/README.md § Diagnostics` (updated now) for each. `excel-pivot-e2e.ps1` is the acceptance gate. |
 | `test-workspace/scripts/dump-rowsets.ps1` | test-workspace | Dump cube-scoped rowsets from either server into files for structural inspection. |
 | `docs/PHASE3-T4-MDXDATASET-PARITY.md` | docs | Decision record for the Phase 3 T4 table-vs-disk parity. Committed once the implementation lands.

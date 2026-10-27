@@ -214,3 +214,39 @@ form), which is verified working against ClickHouse-backed rolap-server. Do not
 route through `Get Data → From Analysis Services`. If Power Query's AS connector
 is ever needed, that is a client/Office install concern (the connector
 component), not a rowset fix.
+
+## Update (2026-10-27): the "missing Mashup registration" theory is DISPROVEN — root cause remains open
+
+An earlier version of this note (and of `README.md`) claimed the wizard failed
+because "LTSC Volume installs lack the Power Query Mashup COM registrations"
+(`HKCR:\Microsoft.Mashup.OleDbProvider`, `Microsoft.Mashup`,
+`Microsoft.Data.Mashup`), and that an Office repair would restore them.
+
+**That claim is disproven.** On 2026-10-27 the machine's Office install was
+removed (a repair was interrupted) and fully **reinstalled from the official
+Office Deployment Tool** (`setup.exe /configure`, `O365ProPlusRetail`, 64-bit,
+`Current` channel — see `scripts/reinstall-office.ps1`). On that fresh, working
+install:
+
+```
+Microsoft.Mashup.OleDbProvider   -> UNRESOLVED   (GetTypeFromProgID)
+Microsoft.Mashup.Engine          -> UNRESOLVED
+Microsoft.Data.Mashup            -> UNRESOLVED
+HKCR:\Microsoft.Mashup.OleDbProvider -> False (Test-Path)
+MSOLAP                           -> OK
+```
+
+Power Query functions normally on that install. Those strings are **internal
+M-engine type identifiers, not COM ProgIDs**; their absence from `HKCR` occurs
+on healthy installs too, so the registry probe proves nothing. Do not use it to
+diagnose this (or any) failure, and do not promise users that repairing Office
+fixes the "specified class not found" wizard error.
+
+**What still stands:** the failure is client-side (zero `Discover`/`Execute`
+requests in the logging proxy during failed attempts) and the rowset/MSOLAP
+findings in the earlier sections. **What is unproven:** which COM class Excel's PQ connector
+actually attempts and fails to activate — the Process Monitor capture that
+would have identified it was abandoned before it recorded the failing click.
+That capture remains the first step for anyone who genuinely needs this wizard
+path: reproduce the failure with Excel focused, then filter Procmon to the
+Excel process for `RegOpenKey`/`NAME NOT FOUND` on CLSID and ProgID paths.

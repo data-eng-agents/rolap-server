@@ -47,7 +47,15 @@ below (no `rolap` WSL distro exists on this machine yet).
 - **Test cluster** lives in `test-workspace/` (compose stack + harness +
   Excel workbook). Bring-up and Excel guide:
   [`test-workspace/README.md`](test-workspace/README.md).
-- **Excel** (Office 16) is installed. Regenerate the test workbook with
+- **Excel** (Office 16) is installed. On 2026-10-27 the previous
+  `ProPlus2024Volume` build was replaced by a **fresh ODT install of
+  Microsoft 365 Apps for enterprise** (64-bit, `Current` channel) after an
+  interrupted repair removed the old one; `scripts/reinstall-office.ps1`
+  documents and reproduces that recovery. **Never kill an
+  `OfficeClickToRun`/`setup.exe` repair or install process mid-run** (not even
+  with `Stop-Process -Force`): an interrupted repair gutted
+  `C:\Program Files\Microsoft Office` and required a full ODT reinstall.
+  Regenerate the test workbook with
   `powershell -ExecutionPolicy Bypass -File test-workspace/scripts/refresh-excel.ps1`
   (data via `scripts/build-excel-data.py`/openpyxl; pivot/queries via COM —
   never write cells through COM, see `test-workspace/README.md`).

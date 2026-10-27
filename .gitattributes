@@ -1,0 +1,34 @@
+# Keep formatter-sensitive source files consistent across platforms.
+# On Windows (core.autocrlf=true), checkout converts LF->CRLF, which corrupts
+# non-ASCII bytes handled by scripts/fix-mojibake.ps1 and breaks
+# cargo fmt --check / vue-tsc -b on re-checkout. Explicit eol=lf overrides
+# autocrlf for these paths so every contributor sees identical bytes.
+
+# Frontend (Vue 3 + shadcn-vue + Tauri v2, lives in crates/rolap-desktop/)
+crates/rolap-desktop/apps/desktop/src/**/*.vue text eol=lf
+crates/rolap-desktop/apps/desktop/src/**/*.ts text eol=lf
+crates/rolap-desktop/apps/desktop/src/**/*.tsx text eol=lf
+crates/rolap-desktop/apps/desktop/src/**/*.js text eol=lf
+crates/rolap-desktop/apps/desktop/src/**/*.css text eol=lf
+crates/rolap-desktop/apps/desktop/e2e/**/*.ts text eol=lf
+crates/rolap-desktop/apps/desktop/tsconfig*.json text eol=lf
+crates/rolap-desktop/apps/desktop/vite.config.ts text eol=lf
+crates/rolap-desktop/apps/desktop/playwright.config.ts text eol=lf
+crates/rolap-desktop/tauri.conf.json text eol=lf
+
+# Rust source
+crates/**/*.rs text eol=lf
+
+# Build/config metadata
+Cargo.toml text eol=lf
+**/Cargo.toml text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+
+# PowerShell scripts (encoding-sensitive on Windows)
+scripts/**/*.ps1 text eol=lf
+
+# Git metadata
+.gitattributes text eol=lf
+.gitignore text eol=lf

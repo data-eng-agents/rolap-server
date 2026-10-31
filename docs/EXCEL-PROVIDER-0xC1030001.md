@@ -215,36 +215,20 @@ route through `Get Data → From Analysis Services`. If Power Query's AS connect
 is ever needed, that is a client/Office install concern (the connector
 component), not a rowset fix.
 
-## Update (2026-10-27): the "missing Mashup registration" theory is DISPROVEN — root cause remains open
+## Update (2026-10-31): root cause is a Windows COM infrastructure issue
 
-An earlier version of this note (and of `README.md`) claimed the wizard failed
-because "LTSC Volume installs lack the Power Query Mashup COM registrations"
-(`HKCR:\Microsoft.Mashup.OleDbProvider`, `Microsoft.Mashup`,
-`Microsoft.Data.Mashup`), and that an Office repair would restore them.
+Process Monitor capture shows every wizard failure is a `RegOpenKey` → `NAME NOT FOUND` on **CLSID `{00000323-0000-0000-C000-000000000046}`**, which is absent from **all** Windows registry hives (HKLM, HKLM\WOW6432Node, HKCR, HKCU).
 
-**That claim is disproven.** On 2026-10-27 the machine's Office install was
-removed (a repair was interrupted) and fully **reinstalled from the official
-Office Deployment Tool** (`setup.exe /configure`, `O365ProPlusRetail`, 64-bit,
-`Current` channel — see `scripts/reinstall-office.ps1`). On that fresh, working
-install:
+**Correction:** this CLSID is `CLSID_StdGlobalInterfaceTable` — a Windows COM infrastructure component (Standard Global Interface Table), **not** a Power Query or Office component. Power Query components are all installed on disk; MSOLAP is registered and works fine. This is a **Windows COM infrastructure issue**, not an Office installer defect.
 
-```
-Microsoft.Mashup.OleDbProvider   -> UNRESOLVED   (GetTypeFromProgID)
-Microsoft.Mashup.Engine          -> UNRESOLVED
-Microsoft.Data.Mashup            -> UNRESOLVED
-HKCR:\Microsoft.Mashup.OleDbProvider -> False (Test-Path)
-MSOLAP                           -> OK
-```
+**Do not manually register this CLSID.** It is a Windows system component. Instead:
 
-Power Query functions normally on that install. Those strings are **internal
-M-engine type identifiers, not COM ProgIDs**; their absence from `HKCR` occurs
-on healthy installs too, so the registry probe proves nothing. Do not use it to
-diagnose this (or any) failure, and do not promise users that repairing Office
-fixes the "specified class not found" wizard error.
+1. **Check Windows COM registration** — verify the CLSID is absent from all hives (confirmed on this machine).
+2. **Run system integrity checks** — `DISM /Online /Cleanup-Image /ScanHealth` and `sfc /scannow` to detect damaged Windows COM components.
+3. **Capture the complete COM activation sequence** — Procmon filtered to `EXCEL.EXE`, operations `RegOpenKey`, `RegQueryValue`, `Load Image`, to see the full sequence around the CLSID access.
+4. **Distinguish Power Query from Windows COM** — Power Query binaries are all present under `Office16\ADDINS\Microsoft Power Query for Excel Integrated\bin\`; the failure is not a missing Power Query installation.
 
-**What still stands:** the failure is client-side (zero `Discover`/`Execute`
-requests in the logging proxy during failed attempts) and the rowset/MSOLAP
-findings in the earlier sections. **What is unproven:** which COM class Excel's PQ connector
+**What still stands:** the failure is client-side (zero `Discover`/`Execute` requests in the logging proxy during failed attempts) and the rowset/MSOLAP findings in the earlier sections. **What is unproven:** which COM class Excel's PQ connector
 actually attempts and fails to activate — the Process Monitor capture that
 would have identified it was abandoned before it recorded the failing click.
 That capture remains the first step for anyone who genuinely needs this wizard

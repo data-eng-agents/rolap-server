@@ -49,7 +49,7 @@ This uses `Provider=MSOLAP` (not `MSOLAP.2`) and reads real members against Clic
 | COM activation generally broken | `[Type]::GetTypeFromProgID` and `[Activator]::CreateInstance` succeed for MSOLAP and MSOLAP.2 | **Ruled out** |
 | Third-party add-ins | Crash reproduced in Safe Mode (`excel /safe`) | **Ruled out** |
 | Office build | Updated `20088` → `20112`; crash reproduces | **Ruled out** |
-| Malformed/unsupported rolap-server XMLA response | Proxy capture (`scripts/xmla-proxy.py` on :8082) recorded **zero traffic** across a reproduced crash — no request is ever sent | **Ruled out for this crash** |
+| Malformed/unsupported server XMLA response | Proxy captures (two runs: rolap-server :8082, eMondrian :8083) recorded **zero traffic** across reproduced crashes — no request is ever sent; crash reproduces against an unrelated server implementation | **Ruled out** |
 
 ## Diagnostic Commands Run
 
@@ -124,11 +124,13 @@ Get-Content "$dir\Report.wer"   # Access denied — requires elevation
 
 ## Captured Evidence
 
-### XMLA Proxy Capture (2026-11-01)
-- `scripts/xmla-proxy.py` started on :8082 → :8081; wizard pointed at the proxy.
-- **Zero request/response pairs recorded** across a reproduced crash. The crash
-  happens before any XMLA request leaves the client. This is the experiment
-  that eliminates server-response incompatibility as the crash trigger.
+### XMLA Proxy Capture (2026-11-01, two runs)
+- Run 1: `scripts/xmla-proxy.py` on :8082 → rolap-server :8081; wizard pointed at the proxy.
+- Run 2: same setup on :8083 → **eMondrian** (`127.0.0.1:8080/emondrian/xmla`).
+- **Zero request/response pairs in both runs** across reproduced crashes. The
+  crash happens before any XMLA request leaves the client, and it does so
+  against two unrelated XMLA implementations — the experiment that proves the
+  crash is server-independent.
 
 ### Procmon Captures (files deleted; findings retained here)
 - `Logfile.CSV` (~189 MB, 1,069,344 events) — Excel-only capture showing all
@@ -143,7 +145,7 @@ Get-Content "$dir\Report.wer"   # Access denied — requires elevation
 - **Fault bucket:** `APPCRASH`
 - **Exception code:** `0xC0000005` (access violation)
 - **Faulting module:** `ntdll.dll` (version `10.0.26100.9711`)
-- **Fault offsets:** `0x000000000004f22f` (12:12 AM) and `0x000000000004f309` (12:15 AM)
+- **Fault offsets:** `0x000000000004f22f` (12:12 AM, vs rolap-server direct), `0x000000000004f309` (12:15 AM), `0x000000000004f309` (12:16 AM, Safe Mode), `0x000000000004f309` (12:39 AM dump capture), `0x00000000000508a0` (12:03 PM, vs eMondrian via proxy) — same bucket, slightly different offsets within the resource-loader vicinity
 - **Loaded modules:** `msolap.dll` **is loaded** (version `17.0.69.18`, path `...\AS OLEDB\140\msolap.dll`), `oledb32.dll`, `XMLRW.dll`, `XMLRWBIN.dll` — provider loads successfully.
 - **Excel version:** `16.0.20527.20112` (updated from `20088`; crash reproduces on both builds), Office update channel `CC` (Current Channel)
 - **Safe Mode test:** Excel launched via `excel /safe` (PID 24772). Crashed again at 12:16 AM with same `0xC0000005` in `ntdll.dll` at offset `0x000000000004f309` — **rules out third-party add-ins**.
@@ -251,12 +253,18 @@ response from rolap-server cannot be the trigger, because there was no response.
 (The server's XMLA surface may still have gaps Power Query would hit *if* the
 crash were fixed — that remains untested — but it is not what kills this wizard.)
 
-**Residual open experiment (optional, strengthens the diagnosis):** run the same
-wizard against a genuine SSAS instance on this same Excel install. Wizard fails
-there too → general Office/Power Query defect. Wizard succeeds there → provider
-compatibility issue specific to rolap-server's advertisement (e.g. something in
-the pre-connection handshake MSOLAP evaluates before any POST — but note this
-handshake may itself be local-only).
+**Residual open experiment (done):** the comparator was run against the
+project's eMondrian oracle rather than genuine SSAS — the same experiment with a
+*completely different, non-Microsoft XMLA server*. On 2026-11-01 the wizard,
+pointed at `127.0.0.1:8083/xmla` (proxy → `.../emondrian/xmla`), **crashed
+identically** (Event 1000, `ntdll.dll` offset `0x508a0`, 12:03 PM), and the
+proxy again recorded **zero traffic**.
+
+**Conclusion:** the crash is **server-independent**. It occurs against any XMLA
+endpoint (rolap-server, eMondrian) and happens before any network request. This
+is a generic client-side MSOLAP/Office Power Query defect on this machine — no
+XMLA response change can prevent it. Reporting to Microsoft is the only
+provider-side path; see §Recommended Actions.
 
 ## Resolution Status
 
@@ -334,12 +342,14 @@ KERNELBASE!FormatMessageW+0x37
 msolap!DllUnregisterServer+0x96ea4             ← MSOLAP internal call
 ```
 
-- **No XMLA request is involved.** A `scripts/xmla-proxy.py` experiment
-  (wizard pointed at the logging proxy on :8082, forwarding to :8081) captured
-  **zero traffic** across a reproduced crash. The failure occurs during
-  client-side provider activation, before any HTTP POST is sent. This
-  eliminates "rolap-server answered something MSOLAP can't handle" as the
-  trigger for *this* crash.
+- **No XMLA request is involved, and the server identity doesn't matter.** Two
+  `scripts/xmla-proxy.py` runs (wizard behind the logging proxy targeting
+  rolap-server, then targeting the eMondrian oracle) each captured **zero
+  traffic** across reproduced crashes. The failure occurs during client-side
+  provider activation, before any HTTP POST is sent, against completely
+  different server implementations. This eliminates rolap-server's XMLA
+  responses as the trigger, and eliminates "server-specific" explanations
+  entirely.
 - The accurate root-cause statement is a **client-side MSOLAP
   activation/error-handling failure**. The stack gives the crash location and
   path, not the underlying reason MSOLAP entered its error path — that cause is
@@ -349,7 +359,9 @@ msolap!DllUnregisterServer+0x96ea4             ← MSOLAP internal call
 class factory activates), COM registration (Procmon showed successful HKCR
 lookups), ProgID alias (MSOLAP.2 registered, no effect), Windows integrity
 (DISM/sfc clean), third-party add-ins (Safe Mode crash), Office build (updated
-`20088` → `20112`, crash persists), and — via the proxy — server XMLA responses.
+`20088` → `20112`, crash persists), and — via the dual proxy experiments —
+server XMLA responses and server identity (rolap-server *and* eMondrian both:
+crash, zero traffic).
 
 **Final verdict:** rolap-server requires no changes. The classic MSOLAP
 PivotTable path works end-to-end against ClickHouse-backed rolap-server and is

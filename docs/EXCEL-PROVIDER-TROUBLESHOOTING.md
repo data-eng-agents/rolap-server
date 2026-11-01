@@ -272,9 +272,9 @@ provider-side path; see §Recommended Actions.
 |-----------|--------|--------|
 | rolap-server XMLA endpoint | Working | None — keep server implementation unchanged |
 | ClickHouse integration | Working | None |
-| MSOLAP classic OLE DB (`Provider=MSOLAP`) | Working | Use this |
+| MSOLAP classic OLE DB (`Provider=MSOLAP`) | Working | Use this — now resolves to standalone 17.0.96.20 |
 | Excel classic PivotTable | Working | Recommended path |
-| Power Query Analysis Services wizard | Crashing | Client-side MSOLAP failure — Microsoft investigation |
+| Power Query Analysis Services wizard | Crashing | Standalone provider installed; crashes identically on error paths (ntdll 0x4f225). Wizard with valid creds + standalone provider: retest pending — expected to crash since activation itself enters the same error path. |
 | XMLA proxy diagnostics (`scripts/xmla-proxy.py`) | Available; unused by this crash | Use only if a wizard build ever reaches the server |
 
 ## Recommended Actions
@@ -289,13 +289,46 @@ provider-side path; see §Recommended Actions.
    fails" without WER LocalDumps configured — the crash is deterministic and
    each dump is ~864 MB.
 
-3. **Report to Microsoft** (optional, if pursued): include Office build
-   `16.0.20527.20112`, MSOLAP `msolap.dll` 17.0.69.18, the crash stack above,
-   and the note that the classic PivotTable path succeeds against the same
-   server. The dump at `C:\ExcelCrashDumps\EXCEL.EXE.23936.dmp` contains
-   workbook/credential data — sanitize or share only with Microsoft support.
+3. **Standalone MSOLAP provider installed (experimental):** downloaded the
+   official evergreen MSOLAP amd64 build from Microsoft's client-library page
+   and installed it as a separate CLSID registration beside the Office
+   ClickToRun-virtualized `msolap.dll` 17.0.69.18 that crashes:
 
-4. **For immediate use**, the classic MSOLAP PivotTable path (verified working):
+   | Download | Version | URL | SHA-256 |
+   |----------|---------|-----|---------|
+   | `msolap-18.0.326.0-x64.msi` | MSOLAP 17.0.96.20 (2026-10) | `https://download.microsoft.com/download/9615f7c3-1b13-49fe-9047-8081aff5ee1c/1033/x64_18.0.326.0_SQL_AS_OLEDB.msi` (fwlink `https://go.microsoft.com/fwlink/?linkid=829576`) | `5D9BBAF91DF558CA250301497FA12C56B64A4D7C4C0FFB0067D71441501DC240` |
+
+   Install: `msiexec /i msolap-18.0.326.0-x64.msi /qn /norestart` (elevated).
+   Registry backup taken before install at `C:\ExcelCrashDumps\msolap-reg-backup\`.
+   After install, `HKCR\CLSID\{DBC724B0-DD86-4772-BB5A-FCC6CAB2FC1A}\InprocServer32`
+   points to `C:\Program Files\Microsoft Analysis Services\AS OLEDB\140\msolap.dll`
+   v2025.0170.0096.20 instead of the C2R virtualized Office path.
+
+   **Results:** classic PivotTable connection + `OLEDBConnection.Refresh()`
+   against rolap-server now succeeds (OLAP=True; server reached; schema rowsets
+   parsed) — so the standalone provider **does** reach rolap-server correctly.
+   `CreatePivotTable` returned `0x800A03EC` (COM error, not a crash) — the same
+   generic error seen before, unrelated to provider version. A no-credential run
+   hit an auth error path and **crashed identically** (Event 1000,
+   `ntdll.dll` offset `0x4f225`, dumps `EXCEL.EXE.11656.dmp` and
+   `EXCEL.EXE.28416.dmp`, ~871 MB each).
+
+   **Conclusion:** the crash is in MSOLAP's **error-formatting path**, present
+   in both the C2R-virtualized 17.0.69.18 and the standalone 17.0.96.20.
+   Replacing the provider does **not** fix it — it is a Microsoft-side defect in
+   `msolap.dll`. Back-out available: restore the four `.reg` files in
+   `C:\ExcelCrashDumps\msolap-reg-backup\` to return CLSID resolution to the
+   C2R-virtualized provider.
+
+4. **Report to Microsoft** (optional, if pursued): include Office build
+   `16.0.20527.20112`, MSOLAP `msolap.dll` 17.0.69.18 (and standalone
+   17.0.96.20, which crashes identically), the crash stack above, and the dumps
+   at `C:\ExcelCrashDumps\EXCEL.EXE.11656.dmp`, `EXCEL.EXE.28416.dmp`, and
+   `EXCEL.EXE.23936.dmp`. Note that the classic PivotTable path succeeds
+   against the same server. Dumps contain workbook/credential data — sanitize
+   or share only with Microsoft support.
+
+5. **For immediate use**, the classic MSOLAP PivotTable path (verified working):
 
 ```powershell
 $wbConn = $workbook.Connections.Add2('RolapXmla', 'ROLAP XMLA endpoint',

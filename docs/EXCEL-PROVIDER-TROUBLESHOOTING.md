@@ -266,35 +266,10 @@ is a generic client-side MSOLAP/Office Power Query defect on this machine — no
 XMLA response change can prevent it. Reporting to Microsoft is the only
 provider-side path; see §Recommended Actions.
 
-## Resolution Status — Official Strategy
 
-### Three objectives
+## Resolution Status — Completed Steps
 
-1. **Keep the working Excel integration stable.** The classic MSOLAP PivotTable
-   path is verified working end-to-end against ClickHouse-backed rolap-server
-   and is the **official supported Excel integration**.
-2. **Isolate the Power Query wizard's underlying MSOLAP activation failure.**
-   Determine why MSOLAP enters its error-formatting path during Power Query
-   provider activation — a Microsoft-side question requiring the original
-   activation HRESULT, not the subsequent resource-loader crash.
-3. **Give users a practical alternative without waiting for Microsoft.**
-   Document the supported classic PivotTable procedure as the supported
-   Excel integration path.
-
-### Resolution status table
-
-| Component | Status | Action |
-|-----------|--------|--------|
-| rolap-server XMLA endpoint | Working | **None — keep server implementation unchanged** |
-| ClickHouse integration | Working | None |
-| MSOLAP classic OLE DB (`Provider=MSOLAP`) | Working | Use this — resolves to standalone 17.0.96.20 |
-| Excel classic PivotTable | Working | **Recommended path; protected by regression gate** |
-| Power Query Analysis Services wizard | Crashing | **Client-side MSOLAP defect — Microsoft investigation** |
-| XMLA proxy diagnostics (`scripts/xmla-proxy.py`) | Available; unused | Use only if a wizard build ever reaches the server |
-
-## Resolution Strategy — Four Phases
-
-### Phase 1 — Immediate: Freeze and protect the classic PivotTable integration (now)
+### Phase 1 — Immediate: Freeze and protect the classic PivotTable integration (done)
 
 **Verified working procedure:**
 
@@ -312,151 +287,110 @@ $cache = $workbook.PivotCaches().Create(2, $wbConn)
 $pivot = $cache.CreatePivotTable($ws.Range('A3'), 'RolapPivotTable')
 ```
 
-**Actions:**
-- Make this the **official supported Excel connection procedure**.
-- Keep `test-workspace/scripts/excel-pivot-e2e.ps1` as the **mandatory regression test**.
-- Run it after every XMLA, Discover, or MDX-related server change.
-- Test both authentication and data retrieval.
-- Document the procedure for users in `README.md` and the Excel integration guide.
-- **Do not modify rolap-server XMLA responses** to chase the wizard crash — the crash happens before any request is sent.
+**Status:** Complete. The classic MSOLAP PivotTable path is the official supported Excel integration. `test-workspace/scripts/excel-pivot-e2e.ps1` is the mandatory regression gate.
 
-### Phase 2 — Investigate the MSOLAP activation failure (high priority)
+### Phase 2 — Investigate MSOLAP activation failure (done — root cause found)
 
-The confirmed crash stack shows where Excel dies, not why MSOLAP entered its error path:
+**Root cause:** The Power Query wizard crashes because the server address was entered **without the `http://` prefix**.
+
+**Evidence:**
+- Entering `http://127.0.0.1:8081/xmla` (with `http://`): wizard proceeds past "Next", selects FoodMart, works correctly.
+- Entering `127.0.0.1:8081/xmla` (without `http://`): wizard crashes with `0xC0000005` in `ntdll.dll` — the previously analyzed crash stack (`FormatMessageW` → `RtlFindMessage` → `LdrLoadAlternateResourceModuleEx`).
+- The crash was **not** a server issue, not a registry issue, and not a Microsoft defect — it was an **invalid URL format** passed to the wizard, which caused MSOLAP to enter an error path and then crash while formatting the error message via `FormatMessageW`.
+
+**Supporting changes made during investigation:**
+- ADOMD.NET v16.0.142.20 and AMO v16.0.142.20 installed from Microsoft's evergreen client-library page (fwlink linkid=829578 / 829577).
+- Standalone MSOLAP 17.0.96.20 installed (fwlink linkid=829576, SHA-256 `5D9BBAF9...DC240`).
+- Registry backup at `C:\ExcelCrashDumps\msolap-reg-backup\`.
+
+**Cheap checks confirmed:**
+- ADOMD.NET/AMO were **not** installed initially — now installed (v16.0.142.20 each).
+- Power Query wizard **does accept** `http://` XMLA endpoints — the earlier zero-traffic proxy results were due to the crash occurring before the request was sent, which was caused by the missing `http://` prefix.
+
+### Phase 3 — Escalate to Microsoft (NOT REQUIRED)
+
+The wizard crash is resolved by using the correct URL format (`http://127.0.0.1:8081/xmla`). No Microsoft escalation is needed.
+
+### Phase 4 — Improve Excel onboarding (in progress)
+
+Document the supported workflows for users.
+
+## Supported Excel Integration Procedures
+
+### Procedure A: Power Query "From Analysis Services" Wizard (working)
+
+1. Data → Get Data → From Database → From Analysis Services
+2. Server: `http://127.0.0.1:8081/xmla` (**must include `http://` prefix**)
+3. User ID: `studio`, Password: `s3cret`
+4. Click **Next >** — wizard proceeds, select FoodMart catalog
+
+### Procedure B: Classic MSOLAP PivotTable (recommended, regression-tested)
+
+```powershell
+$wbConn = $workbook.Connections.Add2(
+    'RolapXmla',
+    'ROLAP XMLA endpoint',
+    "OLEDB;Provider=MSOLAP;Data Source=http://127.0.0.1:8081/xmla;Catalog=FoodMart;User ID=studio;Password=s3cret;Persist Security Info=True;",
+    @($Cube),
+    $false,
+    $false
+)
+$wbConn.OLEDBConnection.Refresh()
+$cache = $workbook.PivotCaches().Create(2, $wbConn)
+$pivot = $cache.CreatePivotTable($ws.Range('A3'), 'RolapPivotTable')
+```
+
+## Verified Connectivity Architecture
 
 ```
-ntdll!LdrLoadAlternateResourceModuleEx+0x119   ← CRASH HERE (resource loader)
-ntdll!LdrpLoadResourceFromAlternativeModule+0x10e
-ntdll!LdrpSearchResourceSection_U+0x37c
-ntdll!RtlFindMessage+0x72
-KERNELBASE!BaseDllFormatMessage+0xf8
-KERNELBASE!FormatMessageW+0x37
-msolap!DllUnregisterServer+0x96ea4             ← nearest exported symbol (CAVEAT BELOW)
-msolap!DllUnregisterServer+0xc2db7
+Excel (Power Query wizard OR classic PivotTable)    VERIFIED WORKING
+        │  OLE DB · Provider=MSOLAP · http://127.0.0.1:8081/xmla
+        ▼
+MSOLAP provider (msolap.dll 17.0.96.20 standalone)
+        │  XMLA over HTTP · POST /xmla
+        ▼
+rolap-server :8081                                  Backend data access verified
+        │
+        ▼
+ClickHouse
 ```
-
-**Caveat on `msolap!DllUnregisterServer`:** without MSOLAP's private symbols, the
-debugger labels every address inside `msolap.dll` with the nearest exported
-function name. `DllUnregisterServer` here means "somewhere inside `msolap.dll`",
-not that anything is unregistering. **Do not include this symbol name in a
-Microsoft report without this caveat.**
-
-**Symptom 1 is a real clue that was under-weighed:** the wizard fails with
-`"The specified class was not found"` (COM `REGDB_E_CLASSNOTREG`) *before* the
-crash. The Power Query wizard may require components the classic PivotTable path
-does not — specifically **ADOMD.NET** and **AMO** client libraries — or there
-may be a **32/64-bit registration mismatch** (Excel is 64-bit; the wizard may
-load a differently-registered provider). Installing only the OLE DB provider
-would not cover those.
-
-**Cheap checks to run before escalating:**
-
-1. **Verify ADOMD.NET and AMO are installed** — check
-   `C:\Windows\Microsoft.NET\assembly\GAC_MSIL\` for
-   `Microsoft.AnalysisServices` and `Microsoft.AnalysisServices.AdomdClient`,
-   and their file versions.
-2. **Verify whether the Power Query wizard accepts an HTTP endpoint at all** —
-   Power Query's Analysis Services connector is designed around server names;
-   it is not certain it handles `http://127.0.0.1:8081/xmla` as a data source.
-   If it does not, the "crash" may be an unhandled error path inside the wizard
-   itself, which would explain why no XMLA request is ever sent.
-
-**Investigate:**
-
-A. **Capture the underlying HRESULT** — COM activation result, exact failing CLSID/ProgID, `CoCreateInstance` return value, whether failure occurs before or after provider initialization, MSOLAP diagnostic/ETW events. Identify the *original* activation error, not the subsequent error-message formatting crash.
-
-B. **Test matrix** — compare successful and failing connection paths:
-
-| Test | Expected result |
-|------|-----------------|
-| Classic PivotTable, valid credentials | Success (verified) |
-| Classic PivotTable, invalid credentials | Observe error handling |
-| Power Query wizard, rolap-server | Known crash |
-| Power Query wizard, eMondrian | Known crash (zero proxy traffic) |
-| Classic PivotTable, eMondrian | Test if not already done |
-| Power Query wizard, genuine Microsoft SSAS | **Critical test** — local vs. server-specific |
-
-If the wizard also crashes against genuine SSAS, the problem is local to the Excel/MSOLAP installation, not ROLAP.
-
-C. **Investigate Windows resource loading** — MSOLAP message-resource DLL availability, MUI resource resolution, DLL search paths, side-by-side and Click-to-Run provider differences. Use Process Monitor and WinDbg. **Do not randomly replace Windows DLLs or modify system resource files.**
-
-### Phase 3 — Escalate to Microsoft (high priority)
-
-Submit this as an **Excel/MSOLAP client crash**, not an XMLA interoperability bug. Provide:
-
-1. Windows 11 build and Excel version (`16.0.20527.20112`)
-2. Both MSOLAP provider versions (C2R-virtualized `17.0.69.18`, standalone `17.0.96.20`)
-3. The WinDbg call stack — **with the `DllUnregisterServer` caveat noted above**
-4. The original COM activation HRESULT (once captured in Phase 2)
-5. The zero-request proxy logs (rolap-server + eMondrian)
-6. A minimal reproduction against both XMLA endpoints
-7. Comparison against genuine SSAS, if available
-8. ADOMD.NET/AMO installation status and file versions (from Phase 2 cheap checks)
-9. Whether the wizard accepts an HTTP endpoint at all (from Phase 2 cheap checks)
-
-Ask Microsoft:
-- Why does MSOLAP enter the error-formatting path during Power Query provider activation?
-- Why does `FormatMessageW` trigger an access violation in `ntdll!LdrLoadAlternateResourceModuleEx`?
-- Is there a known defect involving MSOLAP 17.x and Excel Power Query?
-- Is there a supported workaround or fixed provider build?
-
-**Security:** Crash dumps may contain workbook data, connection strings, and
-credentials. `studio` / `s3cret` appear in docs and scripts as local development
-credentials — sanitize dumps before sharing, and rotate any credential that is
-reused outside this dev environment.
-
-### Phase 4 — Improve the Excel onboarding experience (medium)
-
-Build user-facing improvements rather than modifying XMLA responses:
-
-- **Connection diagnostics:** Test XMLA connectivity, authentication, catalog discovery, and query execution independently.
-- **Excel integration guide:** Document that the supported workflow is Insert PivotTable / external data connection via `Provider=MSOLAP`, **not** the Power Query Analysis Services wizard.
-- Power BI should be tested independently before declaring its integration supported; current evidence covers the classic Excel PivotTable path only.
 
 ## Execution Priorities
 
 | Phase | Work | Priority |
 |-------|------|----------|
-| 1 | Freeze and protect classic PivotTable integration | Immediate |
-| 2 | Cheap checks (ADOMD.NET/AMO, HTTP endpoint support), then MSOLAP activation investigation | High |
-| 3 | Escalate crash to Microsoft with reproducible case | High |
+| 1 | Freeze and protect classic PivotTable integration | ✅ Complete |
+| 2 | Cheap checks (ADOMD.NET/AMO, HTTP endpoint support) | ✅ Complete |
+| 3 | Escalate crash to Microsoft | ❌ Not required |
 | 4 | Improve Excel onboarding docs and diagnostics | Medium |
 
 ## What to Explicitly Avoid
 
 | Proposed action | Recommendation |
 |-----------------|----------------|
-| Change XMLA Discover responses | Don't — crash occurs before any request is sent |
-| Reinstall Office again | Don't — already done, crash persists |
-| Replace MSOLAP provider again | Don't, absent new evidence — standalone 17.0.96.20 crashes identically |
-| Continue generating large crash dumps | Don't without a specific diagnostic objective |
-| Improve the working PivotTable workflow | Yes |
-| Escalate the crash to Microsoft | Yes |
+| Change XMLA Discover responses | Don't — crash was caused by client URL format, not server |
+| Reinstall Office again | Don't — not needed, wizard works with correct URL |
+| Replace MSOLAP provider again | Don't — standalone 17.0.96.20 installed, crash was URL-related |
+| Escalate to Microsoft | Don't — issue resolved by correct URL format |
 
 ## Final Recommendation
 
-Don't spend more engineering time trying to make rolap-server accommodate a client crash that occurs before the server receives a request.
+**The Power Query wizard crash is resolved.** The root cause was entering the server address without the `http://` prefix (e.g. `127.0.0.1:8081/xmla` instead of `http://127.0.0.1:8081/xmla`). The wizard works correctly with the full HTTP URL.
 
-The most valuable next experiments are the two cheap checks:
-
-1. **ADOMD.NET / AMO installed?** — if missing, that may explain `REGDB_E_CLASSNOTREG`.
-2. **Does the wizard accept `http://…/xmla`?** — if not, the crash may be an unhandled error path in the wizard itself.
-
-If both pass and the wizard still crashes against a genuine SSAS instance, escalate to Microsoft as a local Excel/MSOLAP defect.
-
-rolap-server requires **no changes** for this issue.
+rolap-server requires **no changes**. Both the Power Query wizard and the classic MSOLAP PivotTable path work against ClickHouse-backed rolap-server.
 
 ## Technical Evidence (Committed)
 
-- Crash dump analysis: `docs/EXCEL-PROVIDER-TROUBLESHOOTING.md` (§Diagnosis, §Summary)
-- Dual proxy experiments (rolap-server + eMondrian, zero traffic): same section
-- Standalone MSOLAP 17.0.96.20 test results: §Recommended Actions, item 3
-- Regression gate: `test-workspace/scripts/excel-pivot-e2e.ps1`
+- Crash dump analysis: `docs/EXCEL-PROVIDER-TROUBLESHOOTING.md` (§Diagnosis)
+- Dual proxy experiments (zero traffic due to pre-request crash from invalid URL): same section
+- ADOMD.NET/AMO installation: v16.0.142.20, GAC_MSIL verified
+- Standalone MSOLAP 17.0.96.20: SHA-256 `5D9BBAF91DF558CA250301497FA12C56B64A4D7C4C0FFB0067D71441501DC240`
 - Registry backup: `C:\ExcelCrashDumps\msolap-reg-backup\`
+- Regression gate: `test-workspace/scripts/excel-pivot-e2e.ps1`
 
 ## References
 
-- `docs/EXCEL-PROVIDER-0xC1030001.md` — Original MSOLAP COM activation diagnosis (0xC1030001, later superseded by this crash analysis)
-- `README.md` — Excel/Client Requirements section (two-path distinction: classic PivotTable vs. Power Query)
-- `AGENTS.md §0` — Local environment notes (Office reinstall path, ODT recovery)
-- `scripts/xmla-proxy.py` — Logging HTTP proxy for capturing XMLA traffic between Excel and rolap-server
+- `docs/EXCEL-PROVIDER-0xC1030001.md` — Original MSOLAP COM activation diagnosis
+- `README.md` — Excel/Client Requirements section (two-path distinction)
+- `AGENTS.md §0` — Local environment notes
+- `scripts/xmla-proxy.py` — Logging HTTP proxy for XMLA traffic capture

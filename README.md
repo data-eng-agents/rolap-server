@@ -164,9 +164,9 @@ on most Office installations:
 | Path | Status | Notes |
 |---|---|---|
 | **Classic PivotTable via OLE DB (`Provider=MSOLAP`)** | ✅ **Recommended & working** | Use `Data → From Other Sources → From Analysis Services` in older Excel, or create a PivotTable connected via `Workbook.Connections.Add2` with `OLEDB;Provider=MSOLAP;...`. This uses the classic MSOLAP OLE DB provider. |
-| **Power Query: `Data → Get Data → From Database → From Analysis Services`** | ❌ **Fails — missing CLSID** | This goes through Power Query's Analysis Services connector, which is a separate component from `msolap.dll`. Fails with **"The specified class was not found"** (COM `REGDB_E_CLASSNOTREG`) **before any XMLA request reaches the server**. Root cause: CLSID `{00000323-0000-0000-C000-000000000046}` (Microsoft.Mashup / Power Query connector) is absent from all registry hives — never registered by this Office install. Use the MSOLAP PivotTable path instead. See [diagnosis notes](docs/EXCEL-PROVIDER-0xC1030001.md). |
+| **Power Query: `Data → Get Data → From Database → From Analysis Services`** | ✅ **Working** | Requires the server address to include the `http://` prefix: `http://127.0.0.1:8081/xmla`. Entering the address without `http://` (e.g. `127.0.0.1:8081/xmla`) causes Excel to crash with `0xC0000005` in `ntdll.dll` — **before any XMLA request reaches the server**. See [troubleshooting](#troubleshooting-excel-connections) below. |
 
-**If you hit "The specified class was not found" in the Data Connection Wizard, use the classic MSOLAP PivotTable path instead.** The server is fine — check the logs; if no `Discover`/`Execute` appears, it's a client component activation issue.
+**The server is fine — check the logs; if no `Discover`/`Execute` appears, it's a client issue.** Most commonly, the Power Query wizard server address is missing the `http://` prefix, or the MSOLAP OLE DB provider is not registered.
 
 #### Verify MSOLAP provider is registered (required for PivotTable path)
 
@@ -211,17 +211,44 @@ If `msolap.dll` is absent entirely, add the Analysis Services client to the
 Office installation (Change → Online repair, or the Office Deployment Tool)
 rather than copying DLLs around by hand.
 
-#### Troubleshooting Power Query "From Analysis Services" failures
+#### Troubleshooting Excel connections
 
-If you prefer the Power Query wizard and hit `"The specified class was not found"`:
+Most Excel connection failures are client-side — no XMLA request ever reaches `/xmla`. Check the server logs first: if there are no `Discover`/`Execute` entries, stop debugging the server and check the client.
 
-1. **Confirm it's client-side.** Check OlapAssist server logs — if there are no `Discover`/`Execute` entries during the failed attempt, the wizard never contacted the server. (This is the solid test; everything else below is unverified.)
-2. **Verify MSOLAP is fine.** Run the checks above — if MSOLAP is registered and the PivotTable path works, the issue is the separate Power Query connector.
-3. **Do not test for "missing Mashup registrations" — the probe is invalid.** The commonly cited checks (`HKCR:\Microsoft.Mashup.OleDbProvider`, `Microsoft.Mashup`, `Microsoft.Data.Mashup`) are absent **even on a fresh, working Office install**: verified 2026-10-27 after a complete ODT reinstall of Microsoft 365 Apps for enterprise, with Power Query functioning normally. Those ProgID names are internal M-engine identifiers, not COM registrations, so `Test-Path` returning `False` proves nothing and must not be used to blame an Office install.
-4. **Crash identified, cause is client-side.** The wizard crashes Excel with `0xC0000005` inside `ntdll!LdrLoadAlternateResourceModuleEx` while MSOLAP formats an internal error — the crash occurs **before any XMLA request is sent** (verified: a `scripts/xmla-proxy.py` capture run recorded zero traffic across a reproduced crash). Ruled out: registry, add-ins (Safe Mode), Windows integrity, Office build (`20088` and updated `20112` both crash), and server XMLA responses. The accurate statement is a *client-side MSOLAP activation/error-handling failure*; why MSOLAP enters its error path is a Microsoft-side question. See [`docs/EXCEL-PROVIDER-TROUBLESHOOTING.md`](docs/EXCEL-PROVIDER-TROUBLESHOOTING.md) for the full record, including the crash-dump stack and reasoning.
-5. **Use the MSOLAP path.** The PivotTable recipe above is verified working against ClickHouse-backed OlapAssist, and `test-workspace/scripts/excel-pivot-e2e.ps1` is the regression gate for it. Don't retry the wizard without WER LocalDumps configured — the crash is deterministic and each dump is ~864 MB.
+**Quick checks (PowerShell):**
 
-A repair or reinstall of Office is a recovery step for a *broken or missing* Office install (see `scripts/reinstall-office.ps1`); it is **not** a documented fix for this wizard error. See [`docs/EXCEL-PROVIDER-0xC1030001.md`](docs/EXCEL-PROVIDER-0xC1030001.md) for the full history, including the disproven theory.
+```powershell
+# 1. Is MSOLAP registered?
+reg query "HKCR\MSOLAP\CLSID"   # must print a CLSID
+
+# 2. Can COM activate MSOLAP? (expect S_OK / 0x00000000)
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class OleProbe {
+  [DllImport("ole32.dll")] public static extern int CoCreateInstance(
+    ref Guid rclsid, IntPtr pUnkOuter, uint clsctx, ref Guid riid, out IntPtr ppv);
+  [DllImport("ole32.dll")] public static extern int CoInitializeEx(IntPtr p, uint flags);
+}
+'@
+[OleProbe]::CoInitializeEx([IntPtr]::Zero, 2) | Out-Null
+$clsid = [Guid]'{DBC724B0-DD86-4772-BB5A-FCC6CAB2FC1A}'
+$iid   = [Guid]'{00000000-0000-000000000046}'
+$ppv   = [IntPtr]::Zero
+'0x{0:X8}' -f [OleProbe]::CoCreateInstance([ref]$clsid, [IntPtr]::Zero, 1, [ref]$iid, [ref]$ppv)
+```
+
+**Symptoms and fixes:**
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Power Query wizard crashes with `0xC0000005` in `ntdll.dll` | Server address missing `http://` prefix | Use `http://127.0.0.1:8081/xmla` — **must include `http://`** |
+| "The specified class was not found" (REGDB_E_CLASSNOTREG) | MSOLAP OLE DB provider not registered | `regsvr32 ...\AS OLEDB\140\msolap.dll` (elevated) |
+| PivotTable connection succeeds but `Refresh()`/`CreatePivotTable` fails | Provider DLL present but CLSID missing / not registered | Same as above; or Office Online Repair |
+| Zero requests reach `/xmla` | Client never activated the provider | Check logs; run `scripts/test-excel-compat.ps1` |
+
+**The classic PivotTable path (`Provider=MSOLAP`) is the recommended and regression-tested integration.** See [`docs/EXCEL-PROVIDER-TROUBLESHOOTING.md`](docs/EXCEL-PROVIDER-TROUBLESHOOTING.md) for the full crash-dump analysis and the historical diagnosis that preceded the `http://` fix.
+
+A repair or reinstall of Office is a recovery step for a *broken or missing* Office install (see `scripts/reinstall-office.ps1`); it is **not** a documented fix for connection errors.
 
 #### Quick verification
 

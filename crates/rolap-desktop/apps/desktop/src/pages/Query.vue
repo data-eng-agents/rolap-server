@@ -27,6 +27,7 @@ const renamingSavedId = ref<string | null>(null)
 const renameValue = ref('')
 const historyPage = ref(0)
 const historyPageSize = 20
+const wrapSql = ref(true)
 
 const examples = [
   {
@@ -705,11 +706,23 @@ onUnmounted(() => {
               >
                 <Copy class="h-3 w-3" /> Copy
               </button>
+              <button
+                @click="wrapSql = !wrapSql"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent"
+                :title="wrapSql ? 'Unwrap SQL' : 'Wrap SQL'"
+              >
+                <span class="mr-1 text-xs">{{
+                  wrapSql ? '↩' : '↱'
+                }}</span>
+              </button>
             </div>
             <pre
               v-if="activeTab.result.sql"
               data-testid="generated-sql"
-              class="flex-1 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-xs leading-relaxed"
+              :class="
+                'flex-1 p-3 font-mono text-xs leading-relaxed' +
+                (wrapSql ? ' whitespace-pre-wrap break-words' : ' whitespace-pre overflow-x-auto')
+              "
             >{{ activeTab.result.sql }}</pre>
             <p v-else class="p-4 text-xs text-muted-foreground">
               This server did not report the generated SQL. It is returned in the

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { Search, FileText, Sun, Moon, Monitor, GitBranch, List } from '@lucide/vue'
+import { Search, FileText, Sun, Moon, Monitor, GitBranch, List, PieChart } from '@lucide/vue'
 import { useThemeStore, type ThemeMode } from '@/stores/theme'
 import {
   DialogRoot as Dialog,
@@ -24,6 +24,7 @@ const pages = [
   { name: 'Schema', path: '/schema', icon: FileText },
   { name: 'Explorer', path: '/explorer', icon: GitBranch },
   { name: 'Filter', path: '/filter', icon: List },
+  { name: 'Profile', path: '/profile', icon: PieChart },
   { name: 'Query Console', path: '/query', icon: FileText },
   { name: 'XMLA Explorer', path: '/xmla', icon: FileText },
   { name: 'Settings', path: '/settings', icon: FileText },

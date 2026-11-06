@@ -83,3 +83,42 @@ of `ROLAP_SERVER_PORT`, `ROLAP_CLICKHOUSE_ENDPOINT`, `ROLAP_USERNAME`,
 `ROLAP_PASSWORD`, so prefer it over a hand-start.
 
 Full record in `AGENTS.md` § Desktop UI milestones (M7).
+
+## 3b. "Sales and Products show no members in Power Query" — RESOLVED (deceb14)
+
+Even with auth + endpoint correct, MDSCHEMA_MEMBERS rendered empty in Excel.
+Two real defects, both fixed:
+
+1. **`read_string` dropped Binary columns.** The native ClickHouse client types
+   String columns as `Binary`; the reader only handled `StringArray`, so it
+   returned `""` for every member and the dimension rendered empty. Restored a
+   `BinaryArray`/`BinaryViewArray` branch. (Recovered via `git fsck` after an
+   accidental `git checkout` discarded a ~13 KB uncommitted discover.rs that
+   carried the whole members feature; the recovered blob also predated a
+   connector trait change, so its test fixtures' `capabilities`/`name` were
+   non-async again after restore — a lesson: prefer `git stash`/targeted edits
+   over `checkout` + `cargo fmt` when a file has uncommitted work.)
+2. **Member unique names didn't join to levels.** `members()` emitted
+   `LEVEL_UNIQUE_NAME`/`MEMBER_UNIQUE_NAME` with unbracketed segments
+   (`[Product].Product.Brand.Brand A`) while `MDSCHEMA_LEVELS` emitted
+   `[Product].[Product].[Brand]`. MSOLAP joins members→levels by
+   `LEVEL_UNIQUE_NAME`, so nothing attached. Fixed to bracket every segment,
+   matching the eMondrian oracle, and aligned the row (added `(All)` root
+   member + level, `PARENT_COUNT`, `DEPTH`).
+
+Verified live against the rebuilt server (`studio`/`s3cret`):
+- `MDSCHEMA_MEMBERS` DIMENSION_NAME=Product → `All Product` (MEMBER_TYPE 2,
+  CHILDREN_CARDINALITY 5) + Brand A–E bracketed, each with PARENT_COUNT/DEPTH;
+  TIME → `1997`. Tests: `binary_dimension_columns_read_as_members`,
+  `member_unique_names_are_bracketed_and_joinable_to_levels` (104 lib tests pass).
+
+Live-Excel confirmation via Orca (attempted): opened Data → Get Data → Database
+→ "SQL Server Analysis Services database", but the connector stalled on
+**"Loading .Net Framework…"** for minutes (cold ADOMD JIT) with an active
+**X-VPN** on the host, so the Server field never accepted input. This is an
+Excel/PQ environment latency, not the server — the server answered correctly to
+every direct probe, and earlier real Excel sessions (server-log SessionIds at
+22:02/22:33, same PID) already connected and navigated. To confirm members
+in Excel, retry with the VPN off and give the PQ connector time to finish JIT;
+the Server field is the modern connector's and it needs `http://localhost:8081/xmla`
+then Basic `studio`/`s3cret`.

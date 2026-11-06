@@ -448,6 +448,27 @@ closes only when its P0 gate is green:
   Brand A–E and a crossjoined `[Measures].[Unit Sales]` returned live values —
   i.e. the members and values problem was the endpoint default, not a query or
   auth issue. `scripts/rolap-start.ps1` already sets it; a hand-start must too.
+  **But the endpoint was only half of it.** With the endpoint correct,
+  `MDSCHEMA_MEMBERS` still rendered empty in Excel because the members rowset
+  emitted `LEVEL_UNIQUE_NAME`/`MEMBER_UNIQUE_NAME` with *unbracketed* path
+  segments (`[Product].Product.Brand.Brand A`), which do not join to the
+  (bracketed) `MDSCHEMA_LEVELS` rowset and are invalid MDX. MSOLAP joins members
+  to levels **by `LEVEL_UNIQUE_NAME`**, so a mismatch means no member attaches —
+  "no members" even though rows are served. Fix (commit `deceb14`): bracket every
+  segment (`[Product].[Product].[Brand].[Brand A]`), matching the eMondrian
+  oracle, and align the row to the oracle (`(All)` root member + `PARENT_COUNT`/
+  `DEPTH`). Also restored the `read_string` Binary branch: the native ClickHouse
+  client types String columns as `Binary`, and dropping those left dimensions
+  empty even though the connector answered rows.
+  Connected-Excel verification note: the modern PQ *"SQL Server Analysis
+  Services"* connector (Get Data → Database) can stall on
+  *"Loading .Net Framework…"* for minutes on cold JIT, and an active **X-VPN**
+  on this host makes it worse — so the live UIA/Excel confirmation can time out
+  even though the server answers correctly. Verify the server directly instead:
+  `test-workspace/scripts/discover-probe.ps1 -RequestType MDSCHEMA_MEMBERS
+  -Restrictions '<RestrictionList>…<DIMENSION_NAME>Product</DIMENSION_NAME>…</RestrictionList>'`
+  (the server log records every `xmla request`/response with `body_head`, so a
+  real Excel session can be diagnosed from the log without the GUI).
 
 Before any desktop code change, write `docs/DISCOVERY.md` answering D-01→D-15
 in `plans/DESKTOP-UI-SPEC.md` §3.2.

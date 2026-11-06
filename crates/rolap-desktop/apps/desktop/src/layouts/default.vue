@@ -12,6 +12,7 @@ import ToggleTheme from '@/components/toggle-theme.vue'
 import ThemePopover from '@/components/theme-popover.vue'
 import Breadcrumbs from '@/components/Breadcrumbs.vue'
 import StatusBar from '@/components/status-bar.vue'
+import TabBar from '@/components/tab-bar.vue'
 
 const themeStore = useThemeStore()
 useTheme()
@@ -38,11 +39,12 @@ useShortcuts({
     <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
       <!-- Merged 40 px header row: brand, connection/query tabs, actions -->
       <header class="flex shrink-0 border-b bg-background px-3" style="height: 40px">
-        <div class="flex h-full items-center gap-2">
+        <div class="flex h-full items-center gap-2 flex-1 min-w-0">
           <ConnectionSelect />
-          <CommandMenuPanel ref="commandMenu" />
+          <TabBar />
         </div>
-        <div class="flex h-full items-center gap-1 ml-auto">
+        <div class="flex h-full items-center gap-1">
+          <CommandMenuPanel ref="commandMenu" />
           <LogViewer />
           <ToggleTheme />
           <ThemePopover />

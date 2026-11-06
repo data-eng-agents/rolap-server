@@ -4,6 +4,7 @@ import Index from '@/pages/Index.vue'
 import Connections from '@/pages/Connections.vue'
 import Schema from '@/pages/Schema.vue'
 import Explorer from '@/pages/Explorer.vue'
+import Filter from '@/pages/Filter.vue'
 import Query from '@/pages/Query.vue'
 import Xmla from '@/pages/Xmla.vue'
 import Logs from '@/pages/Logs.vue'
@@ -36,6 +37,7 @@ export const routes = [
       { path: 'connections', name: 'connections', component: Connections, meta: { title: 'connections' } },
       { path: 'schema', name: 'schema', component: Schema, meta: { title: 'schema' } },
       { path: 'explorer', name: 'explorer', component: Explorer, meta: { title: 'explorer' } },
+      { path: 'filter', name: 'filter', component: Filter, meta: { title: 'filter' } },
       { path: 'query', name: 'query', component: Query, meta: { title: 'query' } },
       { path: 'xmla', name: 'xmla', component: Xmla, meta: { title: 'xmla' } },
       { path: 'logs', name: 'logs', component: Logs, meta: { title: 'logs' } },

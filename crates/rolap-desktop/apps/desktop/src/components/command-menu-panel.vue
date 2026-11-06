@@ -55,15 +55,17 @@ const setTheme = (mode: ThemeMode) => {
   query.value = ''
 }
 
-const onKeydown = (e: KeyboardEvent) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
-    e.preventDefault()
-    open.value = !open.value
-    if (open.value) {
-      query.value = ''
-      setTimeout(() => searchInput.value?.focus(), 50)
-    }
+const toggle = () => {
+  open.value = !open.value
+  if (open.value) {
+    query.value = ''
+    setTimeout(() => searchInput.value?.focus(), 50)
   }
+}
+
+defineExpose({ toggle })
+
+const onKeydown = (e: KeyboardEvent) => {
   if (e.key === 'Escape') {
     open.value = false
   }

@@ -424,6 +424,15 @@ closes only when its P0 gate is green:
       Profile.vue; removed duplicate `:key` on `<tr>` inside `<template v-for>`
       (key belongs on the `<template>` tag only).
 
+  **rolap-server credentials:** defaults are **Username = `studio` / Password = `s3cret`**
+  (set via `ROLAP_USERNAME`/`ROLAP_PASSWORD`; `scripts/rolap-start.ps1` passes them
+  through). Excel / MSOLAP must send exactly these as HTTP Basic, plus the
+  `SOAPAction` header on `/xmla`. If cached/wrong credentials are in play,
+  MSOLAP retries in a tight storm (~600 attempts/sec) until it hangs and crashes
+  — clear `localhost:8081` from Windows Credential Manager and Power Query's
+  data-source permissions first, then enter `studio`/`s3cret` on `http://localhost:8081/xmla`.
+  Without env vars the whole plane returns 503 ("server disabled").
+
 Before any desktop code change, write `docs/DISCOVERY.md` answering D-01→D-15
 in `plans/DESKTOP-UI-SPEC.md` §3.2.
 

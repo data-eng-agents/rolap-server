@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin } from '@lucide/vue'
+import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp } from '@lucide/vue'
+import { createColumnHelper, createTable } from '@tanstack/vue-table'
+import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useQueryTabsStore, type QueryTab } from '@/stores/queryTabs'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
+import { kindOf } from '@/lib/columnKinds'
+import { formatCell } from '@/lib/formatCell'
+import { computeColumnWidths } from '@/lib/computeColumnWidths'
 import Editor from '@/components/QueryEditor.vue'
 import Button from '@/components/ui/button.vue'
 import Input from '@/components/ui/input.vue'
@@ -105,15 +110,122 @@ watch(
 /** Max rows rendered in the grid (full data stays in memory for CSV export). */
 const RESULT_RENDER_LIMIT = 500
 
-const displayedRows = computed(() => {
-  const rows = activeTab.value?.result?.rows || []
-  return rows.slice(0, RESULT_RENDER_LIMIT)
-})
-
 const truncatedRowCount = computed(() => {
   const total = activeTab.value?.result?.rows.length || 0
   return Math.max(0, total - RESULT_RENDER_LIMIT)
 })
+
+// ── TanStack Table v8 + vue-virtual results grid ─────────────────────────
+
+const tableRef = ref<HTMLElement | null>(null)
+
+// Row data is any[][]. Column helper indexes by position.
+const columnHelper = createColumnHelper<any[]>()
+
+// Column definitions rebuilt whenever the result schema changes.
+const gridColumns = computed(() => {
+  const cols = activeTab.value?.result?.columns || []
+  return cols.map((c, i) =>
+    columnHelper.accessor((row: any[]) => row[i], {
+      id: `col-${i}`,
+      header: c.name,
+      // Enable sorting on every column; the actual sort is delegated to
+      // the server in a later step. For now we sort client-side.
+      enableSorting: true,
+      meta: { type: c.type, colIdx: i },
+    })
+  )
+})
+
+const table = createTable({
+  columns: gridColumns.value,
+  data: computed(() => activeTab.value?.result?.rows || []).value,
+  getRowId: (_: any, index: number) => index.toString(),
+  enableSorting: true,
+  manualSorting: true,
+  state: {
+    sorting: [],
+  },
+} as any)
+
+// Re-create columns when the schema changes (new query result).
+watch(
+  () => activeTab.value?.result?.columns?.map(c => c.name).join(','),
+  () => {
+    ;(table as any).setColumns(gridColumns.value)
+    table.setSorting([])
+  },
+)
+
+// Keep table data in sync with the active tab result.
+watch(
+  () => activeTab.value?.result?.rows,
+  (rows) => {
+    ;(table as any).setData(rows || [])
+  },
+)
+
+// Virtual row scroller
+const rowVirtualizer = useVirtualizer({
+  count: computed(() => table.getRowModel().rows.length).value,
+  getScrollElement: () => tableRef.value,
+  estimateSize: () => 30, // default row height px (density-adjusted later)
+  overscan: 10,
+})
+
+const virtualItems = computed(() => rowVirtualizer.value.getVirtualItems())
+const totalSize = computed(() => rowVirtualizer.value.getTotalSize())
+
+// Sorted rows honoring gridSort state
+const sortedRows = computed(() => {
+  const rows = table.getRowModel().rows.map((r: any) => r.original)
+  if (!gridSort.value) return rows
+  const { colIdx, desc } = gridSort.value
+  const dir = desc ? -1 : 1
+  return [...rows].sort((a, b) => {
+    const av = a[colIdx]
+    const bv = b[colIdx]
+    if (av === null || av === undefined) return dir
+    if (bv === null || bv === undefined) return -dir
+    if (av < bv) return -dir
+    if (av > bv) return dir
+    return 0
+  })
+})
+
+const gridSort = ref<{ colIdx: number; desc: boolean } | null>(null)
+const columnWidths = computed(() => {
+  const cols = activeTab.value?.result?.columns || []
+  const rows = activeTab.value?.result?.rows || []
+  const sample = rows.slice(0, 200)
+  const inputs = cols.map((c, i) => ({
+    column: `col-${i}`,
+    type: c.type ?? null,
+    header: c.name,
+    sampleValues: sample.map(r => r[i]),
+    fontPx: 13,
+  }))
+  return computeColumnWidths(inputs, (text: string, fontPx: number) =>
+    text.length * 7 * (fontPx / 13),
+  )
+})
+
+// Format a cell using formatCell, with NULL vs empty-string distinction
+const formatCellFor = (cell: unknown, colIdx: number) => {
+  const type = activeTab.value?.result?.columns[colIdx]?.type ?? null
+  return formatCell(cell, type)
+}
+
+// Kind icon per column
+const kindIconFor = (colIdx: number) => {
+  const col = activeTab.value?.result?.columns[colIdx]
+  const type = col?.type ?? null
+  const info = kindOf(type ?? '')
+  const iconMap: Record<string, object> = {
+    Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp,
+  }
+  return (iconMap[info.icon] ?? CircleHelp) as object
+}
 
 const statusBadge = computed(() => {
   const tab = activeTab.value
@@ -185,7 +297,7 @@ const executeQuery = async () => {
       sql?: string
     }>('execute_mdx', { mdx: tab.mdx })
     const result = {
-      columns: res.columns.map(c => c.name),
+      columns: res.columns.map(c => ({ name: c.name, type: c.type ?? null })),
       rows: res.rows,
       rowCount: res.row_count,
       executionTimeMs: res.elapsed_ms,
@@ -604,42 +716,76 @@ onUnmounted(() => {
               <code>x-rolap-generated-sql</code> response header; update rolap-server to see it here.
             </p>
           </div>
-          <table v-else class="w-full text-sm">
-            <thead class="sticky top-0 bg-background">
-              <tr class="border-b">
-                <th
-                  v-for="(col, i) in activeTab.result.columns"
-                  :key="i"
-                  class="px-3 py-2 text-left font-medium text-muted-foreground"
-                >
-                  {{ col }}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="(row, ri) in displayedRows"
-                :key="ri"
-                class="border-b hover:bg-muted/50"
-                :class="ri % 2 === 1 ? 'bg-muted/25' : ''"
+          <div v-else ref="tableRef" class="flex-1 min-w-0 overflow-auto relative">
+            <!-- Sticky header row -->
+            <div class="flex flex-shrink-0 border-b bg-background z-10 sticky top-0">
+              <div
+                v-for="column in gridColumns"
+                :key="column.id!"
+                class="flex items-center gap-1 px-3 py-2 text-left font-medium text-muted-foreground cursor-pointer select-none hover:bg-accent"
+                :style="{
+                  width: columnWidths[column.id!] + 'px',
+                  minWidth: columnWidths[column.id!] + 'px',
+                  maxWidth: columnWidths[column.id!] + 'px',
+                }"
+                @click="gridSort = gridSort?.colIdx === Number(column.id!.replace('col-', '')) ? { colIdx: gridSort.colIdx, desc: !gridSort.desc } : { colIdx: Number(column.id!.replace('col-', '')), desc: false }"
               >
-                <td
-                  v-for="(cell, ci) in row"
-                  :key="ci"
-                  class="px-3 py-1.5"
-                  :class="typeof cell === 'number' ? 'text-right font-mono' : ''"
+                <span class="truncate">{{ column.header }}</span>
+                <component
+                  :is="kindIconFor(Number(column.id!.replace('col-', '')))"
+                  class="h-3 w-3 text-fg-tertiary shrink-0"
+                />
+                <span v-if="gridSort?.colIdx === Number(column.id!.replace('col-', ''))" class="ml-1 text-xs shrink-0">
+                  <ChevronUp
+                    v-if="!gridSort.desc"
+                    class="h-3 w-3"
+                  />
+                  <ChevronDown
+                    v-if="gridSort.desc"
+                    class="h-3 w-3"
+                  />
+                </span>
+              </div>
+            </div>
+            <!-- Virtualized body -->
+            <div class="flex-1 overflow-y-auto">
+              <div :style="{ height: totalSize + 'px' }">
+                <div
+                  v-for="rowVirtual in virtualItems"
+                  :key="`row-${String(rowVirtual.key)}`"
+                  class="flex"
+                  :style="{ transform: `translateY(${rowVirtual.start}px)` }"
                 >
-                  {{ cell }}
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                  <div
+                    v-for="(cell, ci) in sortedRows[Number(rowVirtual.index)]"
+                    :key="`c-${rowVirtual.index}-${ci}`"
+                    class="px-3 py-1.5 text-sm border-b border-transparent hover:bg-muted/50 shrink-0"
+                    :style="{
+                      width: columnWidths[`col-${Number(ci)}`] + 'px',
+                      minWidth: columnWidths[`col-${Number(ci)}`] + 'px',
+                      maxWidth: columnWidths[`col-${Number(ci)}`] + 'px',
+                    }"
+                    :title="formatCellFor(cell, Number(ci)).title"
+                  >
+                    <span
+                      :class="formatCellFor(cell, Number(ci)).className"
+                    >{{ formatCellFor(cell, Number(ci)).text }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
           <div v-if="truncatedRowCount > 0" class="px-3 py-2 text-xs text-muted-foreground">
             Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows — download CSV for the full result.
           </div>
         </div>
         <div v-if="activeTab?.result" class="flex h-7 items-center justify-between border-t px-3 text-xs text-muted-foreground">
-          <span>{{ activeTab.result.rowCount }} rows</span>
+          <span>
+            {{ activeTab.result.rowCount }} row{{ activeTab.result.rowCount !== 1 ? 's' : '' }}
+            <span v-if="truncatedRowCount > 0" class="ml-1 opacity-70">
+              (showing first {{ RESULT_RENDER_LIMIT }}, {{ truncatedRowCount }} more)
+            </span>
+          </span>
           <span>{{ activeTab.result.executionTimeMs }}ms</span>
         </div>
       </div>

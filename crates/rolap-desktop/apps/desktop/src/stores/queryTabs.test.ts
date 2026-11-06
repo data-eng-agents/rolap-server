@@ -138,7 +138,7 @@ test('signature computation stays fast with a large result attached', () => {
     title: 'Query 1',
     mdx: 'SELECT {} ON COLUMNS FROM [Sales]',
     lastExecutedMdx: 'SELECT {} ON COLUMNS FROM [Sales]',
-    result: { columns: ['a', 'b', 'c', 'd'], rows, rowCount: rows.length, executionTimeMs: 12 },
+    result: { columns: ['a', 'b', 'c', 'd'].map((name, i) => ({ name, type: i % 2 === 0 ? 'INT32' : null })), rows, rowCount: rows.length, executionTimeMs: 12 },
     error: null,
     running: false,
     cancelled: false,

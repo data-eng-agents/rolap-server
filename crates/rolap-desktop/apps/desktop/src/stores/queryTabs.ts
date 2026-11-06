@@ -2,7 +2,8 @@ import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 
 export interface QueryResult {
-    columns: string[]
+    /** Column name + ClickHouse type (for kind glyphs and cell formatting). */
+    columns: { name: string; type?: string | null }[]
     rows: any[][]
     rowCount: number
     executionTimeMs: number
@@ -84,7 +85,15 @@ function loadWorkspace(): { tabs: QueryTab[]; activeTabId: string | null; histor
       title: String(t.title || 'Query'),
       mdx: typeof t.mdx === 'string' ? t.mdx : '',
       lastExecutedMdx: typeof t.lastExecutedMdx === 'string' ? t.lastExecutedMdx : '',
-      result: t.result && typeof t.result === 'object' ? t.result : null,
+      result: t.result && typeof t.result === 'object' ? (() => {
+        const r = t.result as any
+        if (!r.columns) return null
+        // Migrate persisted columns from string[] to {name, type}[].
+        const cols = Array.isArray(r.columns)
+          ? r.columns.map((c: any) => (typeof c === 'string' ? { name: c, type: null } : c))
+          : []
+        return { ...r, columns: cols }
+      })() : null,
       error: typeof t.error === 'string' ? t.error : null,
       running: false,
       cancelled: false,

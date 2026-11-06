@@ -383,13 +383,46 @@ is one branch, one agent session, one report at `docs/reports/Mx.md`, and
 closes only when its P0 gate is green:
 
 - M0 Baseline & test harness (no visual change) — `docs/DISCOVERY.md`
-- M1 Design system — T-UNIT-01 (contrast), T-UNIT-02 (density), T-UNIT-04 (no hard-coded colours)
-- M2 Results grid — TanStack v8 + virtualization, div-based
-- M3 Shell — header, status bar, shortcuts
-- M4 Explorer — column kind glyphs, pointer reorder
-- M5 Filter builder — draft vs applied, Apply-once
-- M6 Profile, SQL panel, landing page
-- M7 Integration, polish, packaged build
+- M1 Design system — T-UNIT-01/02/04 — DONE (commit `302c61e`+)
+- M2 Results grid — TanStack v8 + virtualization, div-based — DONE (`0f20d0d`+)
+- M3 Shell — header, status bar, shortcuts — DONE (`43af5d0`+)
+- M4 Explorer — column kind glyphs, pointer reorder — DONE (`b5b3b3c`)
+- M5 Filter builder — draft vs applied, Apply-once — DONE (`d65bbe0`)
+- M6 Profile, SQL panel, landing page — DONE (`5512cc1`)
+- M7 Integration, polish, packaged build — IN PROGRESS
+
+  Findings so far (this session):
+  - `npm run typecheck` — 0 errors. `npm test` — 114 pass, 0 fail.
+  - `npx vite build` — OK (built in ~3.5–4.5 min).
+  - `npx playwright test` default config FAILS: its `webServer` builds then
+    serves via `vite preview`, but the 300s webServer timeout is too short on
+    this machine (vite build alone takes 4m27s+), so the suite aborts before
+    any test runs ("Timed out waiting 300000ms from config.webServer").
+    Workaround: pre-build `npx vite build --outDir dist-e2e`, start `vite
+    preview --outDir dist-e2e --port 1421 --strictPort` separately, then run
+    `npx playwright test --config playwright.no-webserver.config.ts` (a config
+    without webServer). The server binds IPv6 `[::1]:1421` only by default;
+    use `--host` to bind IPv4 `127.0.0.1:1421` if curl/Playwright can't reach
+    `[::1]`.
+  - rolap-server: `cargo run -p rolap-server` (via scripts/cargo.ps1 env) listens
+    on 0.0.0.0:8081 but returns 503 on /schema/list, /server/info, /xmla until
+    `ROLAP_USERNAME` and `ROLAP_PASSWORD` are set (log: "server disabled").
+    To make the server usable from Excel (or any XMLA client): **restart
+    rolap-server with the env vars set, then enter those same credentials in
+    Excel's connection dialog.** Example, verified working here:
+    `set ROLAP_USERNAME=rolap` / `set ROLAP_PASSWORD=rolap` before
+    `cargo run -p rolap-server`; then connect Excel to
+    `http://localhost:8081/xmla` with user `rolap` / password `rolap`.
+    Without them the client sees 503 = "cannot connect" even though TCP 8081
+    answers; with them: no-creds request → 401, with-creds → 200.
+  - `vite build` hit two real bugs in desktop code that were fixed:
+    * `src/pages/Settings.vue` line 303: `` `app.log.<date>` `` — the `<date>`
+      is parsed as an unclosed HTML tag; escaped it to `&lt;date&gt;`.
+    * `src/components/ProfilePanel.vue`: backtick template literals ``
+      class={`...`} `` are not valid Vue template attributes; converted to plain
+      `class="..."` (18 sites), and moved `v-else-if` before `v-else` in
+      Profile.vue; removed duplicate `:key` on `<tr>` inside `<template v-for>`
+      (key belongs on the `<template>` tag only).
 
 Before any desktop code change, write `docs/DISCOVERY.md` answering D-01→D-15
 in `plans/DESKTOP-UI-SPEC.md` §3.2.

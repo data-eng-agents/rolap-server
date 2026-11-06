@@ -8,9 +8,19 @@ import { toast } from 'vue-sonner'
 import SidebarFooter from '@/components/sidebar-footer.vue'
 
 const route = useRoute()
-const collapsed = ref(false)
+const props = defineProps<{ collapsed?: boolean }>()
+const emit = defineEmits(['update:collapsed'])
 const connectionsOpen = ref(true)
 const connStore = useConnectionsStore()
+
+const selfCollapsed = ref(false)
+/** Controlled by parent (responsive) when provided, otherwise self-managed. */
+const collapsed = computed(() => props.collapsed ?? selfCollapsed.value)
+
+const toggleCollapsed = () => {
+  selfCollapsed.value = !selfCollapsed.value
+  emit('update:collapsed', selfCollapsed.value)
+}
 
 const connections = computed(() => connStore.connections)
 const testingName = computed(() => connStore.testingName)
@@ -64,12 +74,12 @@ const isActive = (path: string) => route.path.startsWith(path) && path !== '/'
     <div class="flex h-full flex-col">
       <div class="flex h-14 items-center justify-between border-b px-4" v-if="!collapsed">
         <h1 class="text-lg font-semibold">OlapAssist</h1>
-        <button @click="collapsed = true" class="p-1 rounded hover:bg-accent" aria-label="Collapse sidebar">
+        <button @click="toggleCollapsed()" class="p-1 rounded hover:bg-accent" aria-label="Collapse sidebar">
           <ChevronLeft class="h-4 w-4" />
         </button>
       </div>
       <div v-else class="flex h-14 items-center justify-center border-b">
-        <button @click="collapsed = false" class="p-1 rounded hover:bg-accent" aria-label="Expand sidebar">
+        <button @click="toggleCollapsed()" class="p-1 rounded hover:bg-accent" aria-label="Expand sidebar">
           <ChevronRight class="h-4 w-4" />
         </button>
       </div>

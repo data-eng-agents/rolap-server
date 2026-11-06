@@ -13,6 +13,9 @@
 //! (Excel does not depend on them for pivot construction; the live values
 //! are eMondrian/Mondrian-internal state, not schema facts).
 
+use arrow::array::{Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, UInt16Array, UInt32Array, UInt64Array};
+use arrow::record_batch::RecordBatch;
+use rolap_connector::{DatabaseConnector, Error};
 use rolap_semantic::{Aggregation, Cube, SemanticModel};
 
 /// Discover failures.
@@ -22,6 +25,14 @@ pub enum DiscoverError {
     UnknownRequestType(String),
     #[error("restriction '{0}' is not supported for this request type")]
     UnsupportedRestriction(String),
+    #[error("connector error: {0}")]
+    Connector(String),
+}
+
+impl From<Error> for DiscoverError {
+    fn from(e: Error) -> Self {
+        DiscoverError::Connector(e.to_string())
+    }
 }
 
 /// The rowset schemas we serve (restriction: `CUBE_NAME` where the rowset
@@ -102,8 +113,9 @@ fn schema_only(request_type: &str) -> Option<&'static str> {
 
 /// Build the rowset XML (inner `<root>` content) for `request_type`,
 /// restricted by `restrictions` (name/value pairs).
-pub fn rowset(
+pub async fn rowset(
     model: &SemanticModel,
+    connector: &dyn DatabaseConnector,
     request_type: &str,
     restrictions: &[(&str, &str)],
 ) -> Result<String, DiscoverError> {
@@ -293,7 +305,7 @@ pub fn rowset(
         "MDSCHEMA_DIMENSIONS" => dimensions(&mut out, cube),
         "MDSCHEMA_HIERARCHIES" => hierarchies(&mut out, cube),
         "MDSCHEMA_LEVELS" => levels(&mut out, cube),
-        "MDSCHEMA_MEMBERS" => members(&mut out, cube),
+        "MDSCHEMA_MEMBERS" => members(&mut out, cube, restrictions, connector).await?,
         "MDSCHEMA_PROPERTIES" => member_properties(&mut out, cube),
         "MDSCHEMA_SETS" => sets(&mut out, cube),
         "MDSCHEMA_MEASUREGROUPS" => measure_groups(&mut out, cube),
@@ -1516,6 +1528,35 @@ fn levels(out: &mut String, cube: &Cube) {
     out.push_str(LEVELS_XSD);
     for d in &cube.dimensions {
         for h in &d.hierarchies {
+            // Emit the "(All)" level per hierarchy, matching the eMondrian
+            // oracle. The matching root member is served by members(); the
+            // levels rowset must advertise it too or that member cannot be
+            // joined back to a level (the "no members" failure).
+            row_open(out);
+            field(out, "CATALOG_NAME", "FoodMart");
+            field(out, "SCHEMA_NAME", "FoodMart");
+            field(out, "CUBE_NAME", &cube.name);
+            field(out, "DIMENSION_NAME", &d.name);
+            field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", d.name));
+            field(out, "HIERARCHY_NAME", &h.name);
+            field(out, "HIERARCHY_UNIQUE_NAME", &format!("[{}].[{}]", d.name, h.name));
+            field(out, "LEVEL_NAME", "(All)");
+            field(out, "LEVEL_UNIQUE_NAME", &format!("[{}].[{}].[(All)]", d.name, h.name));
+            field(out, "LEVEL_CAPTION", "(All)");
+            field(out, "LEVEL_NUMBER", "0");
+            field(out, "LEVEL_CARDINALITY", "0");
+            field(out, "LEVEL_TYPE", "0");
+            field_opt(out, "DESCRIPTION", None);
+            field(out, "CUSTOM_ROLLUP_SETTINGS", "0");
+            field(out, "LEVEL_UNIQUE_SETTINGS", "0");
+            field(out, "LEVEL_IS_VISIBLE", "true");
+            field(out, "ORDERING", "0");
+            field(out, "DBTYPE", "130");
+            field(out, "LEVEL_NAME_SQL", "");
+            field(out, "LEVEL_KEY_SQL", "");
+            field(out, "LEVEL_UNIQUE_NAME_SQL", "");
+            field(out, "LEVEL_DBTYPE", "130");
+            out.push_str("</row>\n");
             for (i, l) in h.levels.iter().enumerate() {
                 row_open(out);
                 field(out, "CATALOG_NAME", "FoodMart");
@@ -1536,7 +1577,7 @@ fn levels(out: &mut String, cube: &Cube) {
                     &format!("[{}].[{}].[{}]", d.name, h.name, l.name),
                 );
                 field(out, "LEVEL_CAPTION", &l.name);
-                field(out, "LEVEL_NUMBER", &i.to_string());
+                field(out, "LEVEL_NUMBER", &(i + 1).to_string());
                 field(out, "LEVEL_CARDINALITY", "0");
                 field(out, "LEVEL_TYPE", "0");
                 field_opt(out, "DESCRIPTION", None);
@@ -1555,39 +1596,199 @@ fn levels(out: &mut String, cube: &Cube) {
     }
 }
 
-fn members(out: &mut String, cube: &Cube) {
+async fn members(
+    out: &mut String,
+    cube: &Cube,
+    restrictions: &[(&str, &str)],
+    connector: &dyn DatabaseConnector,
+) -> Result<(), DiscoverError> {
     out.push_str(MEMBERS_XSD);
-    // Member enumeration needs a live query (cardinality is data, not
-    // schema). v1 serves the measure members only — the set Excel needs
-    // to populate the Measures area without a query.
-    for m in &cube.measures {
-        row_open(out);
-        field(out, "CATALOG_NAME", "FoodMart");
-        field(out, "SCHEMA_NAME", "FoodMart");
-        field(out, "CUBE_NAME", &cube.name);
-        field(out, "DIMENSION_NAME", "Measures");
-        field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
-        field(out, "HIERARCHY_NAME", "Measures");
-        field(out, "HIERARCHY_UNIQUE_NAME", "[Measures]");
-        field(out, "LEVEL_NAME", "MeasuresLevel");
-        field(out, "LEVEL_UNIQUE_NAME", "[Measures].[MeasuresLevel]");
-        field(out, "LEVEL_NUMBER", "0");
-        field(out, "MEMBER_NAME", &m.name);
-        field(
-            out,
-            "MEMBER_UNIQUE_NAME",
-            &format!("[Measures].[{}]", m.name),
-        );
-        field(out, "MEMBER_CAPTION", &m.name);
-        field(out, "MEMBER_TYPE", "1");
-        field(out, "MEMBER_ORDINAL", "0");
-        field(out, "CHILDREN_CARDINALITY", "0");
-        field(out, "PARENT_LEVEL", "0");
-        field(out, "MEMBER_KEY", &m.name);
-        field(out, "IS_PLACEHOLDER", "false");
-        field(out, "IS_DATAMEMBER", "false");
-        out.push_str("</row>\n");
+
+    // Check for a DIMENSION_NAME restriction — Excel sends this when the
+    // user expands a dimension in the PivotTable field list and needs its
+    // members. v1 previously served only measure members, which left
+    // dimension fields (Time, Product, Store) empty in Excel.
+    let dimension_name = restrictions
+        .iter()
+        .find(|(k, _)| *k == "DIMENSION_NAME")
+        .map(|(_, v)| *v);
+
+    match dimension_name {
+        Some(dim_name) => {
+            // Serve members of the requested dimension by querying the
+            // dimension table for distinct values at its first level.
+            let dimension = cube.dimensions.iter().find(|d| d.name == dim_name);
+            if let Some(dim) = dimension {
+                if let Some(hierarchy) = dim.hierarchies.first() {
+                    if let Some(level) = hierarchy.levels.first() {
+                        let sql = format!("SELECT DISTINCT {} FROM {}", level.column, dim.table);
+                        let batches: Vec<arrow::record_batch::RecordBatch> = connector.execute(&sql).await.map_err(|e| DiscoverError::Connector(e.to_string()))?;
+                        // (All) root member, as the eMondrian oracle serves
+                        // (MEMBER_TYPE 2). It must join to the "(All)" level
+                        // that levels() emits; CHILDREN_CARDINALITY is the
+                        // number of members beneath it at the first level.
+                        let children: usize = batches.iter().map(|b| b.column(0).len()).sum();
+                        row_open(out);
+                        field(out, "CATALOG_NAME", "FoodMart");
+                        field(out, "SCHEMA_NAME", "FoodMart");
+                        field(out, "CUBE_NAME", &cube.name);
+                        field(out, "DIMENSION_NAME", &dim.name);
+                        field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
+                        field(out, "HIERARCHY_NAME", &hierarchy.name);
+                        field(out, "HIERARCHY_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, hierarchy.name));
+                        field(out, "LEVEL_NAME", "(All)");
+                        field(out, "LEVEL_UNIQUE_NAME", &format!("[{}].[{}].[(All)]", dim.name, hierarchy.name));
+                        field(out, "LEVEL_NUMBER", "0");
+                        field(out, "MEMBER_NAME", &format!("All {}", dim.name));
+                        field(out, "MEMBER_UNIQUE_NAME", &format!("[{}].[{}].[(All)].[All {}]", dim.name, hierarchy.name, dim.name));
+                        field(out, "MEMBER_CAPTION", &format!("All {}", dim.name));
+                        field(out, "MEMBER_TYPE", "2");
+                        field(out, "MEMBER_ORDINAL", "0");
+                        field(out, "CHILDREN_CARDINALITY", &children.to_string());
+                        field(out, "PARENT_LEVEL", "0");
+                        field(out, "PARENT_COUNT", "0");
+                        field(out, "DEPTH", "0");
+                        field(out, "MEMBER_KEY", "0");
+                        field(out, "IS_PLACEHOLDER", "false");
+                        field(out, "IS_DATAMEMBER", "false");
+                        out.push_str("</row>\n");
+                        let mut ordinal = 0u32;
+                        for batch in &batches {
+                            let column = batch.column(0);
+                            let rows = column.len();
+                            for r in 0..rows {
+                                let value = read_string(column, r);
+                                if value.is_empty() {
+                                    continue;
+                                }
+                                ordinal += 1;
+                                row_open(out);
+                                field(out, "CATALOG_NAME", "FoodMart");
+                                field(out, "SCHEMA_NAME", "FoodMart");
+                                field(out, "CUBE_NAME", &cube.name);
+                                field(out, "DIMENSION_NAME", &dim.name);
+                                field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
+                                field(out, "HIERARCHY_NAME", &hierarchy.name);
+                                field(out, "HIERARCHY_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, hierarchy.name));
+                                field(out, "LEVEL_NAME", &level.name);
+                                field(out, "LEVEL_UNIQUE_NAME", &format!("[{}].[{}].[{}]", dim.name, hierarchy.name, level.name));
+                                field(out, "LEVEL_NUMBER", "1");
+                                field(out, "MEMBER_NAME", &value);
+                                field(out, "MEMBER_UNIQUE_NAME", &format!("[{}].[{}].[{}].[{}]", dim.name, hierarchy.name, level.name, value));
+                                field(out, "MEMBER_CAPTION", &value);
+                                field(out, "MEMBER_TYPE", "1");
+                                field(out, "MEMBER_ORDINAL", &ordinal.to_string());
+                                field(out, "CHILDREN_CARDINALITY", "0");
+                                field(out, "PARENT_LEVEL", "0");
+                                field(out, "PARENT_COUNT", "0");
+                                field(out, "DEPTH", "0");
+                                field(out, "MEMBER_KEY", &value);
+                                field(out, "IS_PLACEHOLDER", "false");
+                                field(out, "IS_DATAMEMBER", "false");
+                                out.push_str("</row>\n");
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        None => {
+            // No dimension restriction: serve measure members (existing behavior).
+            // This is the set Excel needs to populate the Measures area
+            // without a query.
+            for m in &cube.measures {
+                row_open(out);
+                field(out, "CATALOG_NAME", "FoodMart");
+                field(out, "SCHEMA_NAME", "FoodMart");
+                field(out, "CUBE_NAME", &cube.name);
+                field(out, "DIMENSION_NAME", "Measures");
+                field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
+                field(out, "HIERARCHY_NAME", "Measures");
+                field(out, "HIERARCHY_UNIQUE_NAME", "[Measures]");
+                field(out, "LEVEL_NAME", "MeasuresLevel");
+                field(out, "LEVEL_UNIQUE_NAME", "[Measures].[MeasuresLevel]");
+                field(out, "LEVEL_NUMBER", "0");
+                field(out, "MEMBER_NAME", &m.name);
+                field(
+                    out,
+                    "MEMBER_UNIQUE_NAME",
+                    &format!("[Measures].[{}]", m.name),
+                );
+                field(out, "MEMBER_CAPTION", &m.name);
+                field(out, "MEMBER_TYPE", "1");
+                field(out, "MEMBER_ORDINAL", "0");
+                field(out, "CHILDREN_CARDINALITY", "0");
+                field(out, "PARENT_LEVEL", "0");
+                field(out, "PARENT_COUNT", "0");
+                field(out, "DEPTH", "0");
+                field(out, "MEMBER_KEY", &m.name);
+                field(out, "IS_PLACEHOLDER", "false");
+                field(out, "IS_DATAMEMBER", "false");
+                out.push_str("</row>\n");
+            }
+            Ok(())
+        }
     }
+}
+
+/// Read a string value from an Arrow array at the given row index.
+fn read_string(column: &dyn Array, row: usize) -> String {
+    column
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .map(|x| x.value(row).to_string())
+        .or_else(|| {
+            column
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .map(|x| x.value(row).to_string())
+        })
+        .or_else(|| {
+            column.as_any().downcast_ref::<Int16Array>().map(|x| x.value(row).to_string())
+        })
+        .or_else(|| {
+            column.as_any().downcast_ref::<Int32Array>().map(|x| x.value(row).to_string())
+        })
+        .or_else(|| {
+            column.as_any().downcast_ref::<Int64Array>().map(|x| x.value(row).to_string())
+        })
+        .or_else(|| {
+            column.as_any().downcast_ref::<UInt16Array>().map(|x| x.value(row).to_string())
+        })
+        .or_else(|| {
+            column.as_any().downcast_ref::<UInt32Array>().map(|x| x.value(row).to_string())
+        })
+        .or_else(|| {
+            column.as_any().downcast_ref::<UInt64Array>().map(|x| x.value(row).to_string())
+        })
+        // ClickHouse's native Arrow output types String columns as Binary (or
+        // BinaryView). The native client path is the only one that reaches it,
+        // and dropping those values here is what left dimension fields empty in
+        // Excel even though the connector answered real rows.
+        .or_else(|| {
+            column
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .and_then(|a| {
+                    (!a.is_null(row))
+                        .then(|| a.value(row))
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .map(str::to_string)
+                })
+        })
+        .or_else(|| {
+            column
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryViewArray>()
+                .and_then(|a| {
+                    (!a.is_null(row))
+                        .then(|| a.value(row))
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .map(str::to_string)
+                })
+        })
+        .unwrap_or_default()
 }
 
 // ── Rowset XSDs (field order mirrors eMondrian's; Excel validates) ──
@@ -1818,6 +2019,8 @@ const MEMBERS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSc
 <xsd:element sql:field="MEMBER_ORDINAL" name="MEMBER_ORDINAL" type="xsd:unsignedInt"/>
 <xsd:element sql:field="CHILDREN_CARDINALITY" name="CHILDREN_CARDINALITY" type="xsd:unsignedInt"/>
 <xsd:element sql:field="PARENT_LEVEL" name="PARENT_LEVEL" type="xsd:unsignedInt"/>
+<xsd:element sql:field="PARENT_COUNT" name="PARENT_COUNT" type="xsd:unsignedInt"/>
+<xsd:element sql:field="DEPTH" name="DEPTH" type="xsd:unsignedInt"/>
 <xsd:element sql:field="MEMBER_KEY" name="MEMBER_KEY" type="xsd:string"/>
 <xsd:element sql:field="IS_PLACEHOLDER" name="IS_PLACEHOLDER" type="xsd:boolean"/>
 <xsd:element sql:field="IS_DATAMEMBER" name="IS_DATAMEMBER" type="xsd:boolean"/>
@@ -1829,15 +2032,95 @@ const MEMBERS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::record_batch::RecordBatch;
+    use async_trait::async_trait;
+    use rolap_connector::Capabilities;
 
     fn model() -> SemanticModel {
         let text = include_str!("../../../crates/rolap-ir/tests/fixtures/foodmart.yaml");
         SemanticModel::load_str(text, "foodmart.yaml").unwrap()
     }
 
-    #[test]
-    fn cubes_rowset_has_sales() {
-        let xml = rowset(&model(), "MDSCHEMA_CUBES", &[]).unwrap();
+    /// Mock connector for tests: returns empty batches for any query.
+    /// The `members()` function only calls it when a DIMENSION_NAME
+    /// restriction is present; measure-member tests never reach it.
+    struct MockConnector;
+
+    #[async_trait]
+    impl DatabaseConnector for MockConnector {
+        async fn execute(&self, _sql: &str) -> Result<Vec<RecordBatch>, Error> {
+            Ok(vec![])
+        }
+        async fn execute_with_id(
+            &self,
+            _sql: &str,
+            _query_id: &str,
+        ) -> Result<Vec<RecordBatch>, Error> {
+            Ok(vec![])
+        }
+    fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+    fn name(&self) -> &'static str {
+            "mock"
+        }
+        async fn cancel(&self, _query_id: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// Mock connector that answers a dimension query with the `Binary` columns
+    /// ClickHouse's native Arrow output actually produces for a String column,
+    /// so the `read_string` Binary branch (and the `members()` reader that
+    /// depends on it) is exercised against the real type, not a guess.
+    struct BinaryMembersConnector;
+
+    #[async_trait]
+    impl DatabaseConnector for BinaryMembersConnector {
+        async fn execute(&self, _sql: &str) -> Result<Vec<RecordBatch>, Error> {
+            let array = arrow::array::BinaryArray::from(vec![
+                Some(b"Drink".as_slice()),
+                Some(b"Food".as_slice()),
+                Some(b"Non-Consumable".as_slice()),
+            ]);
+            let batch = RecordBatch::try_from_iter(vec![(
+                "untitled",
+                std::sync::Arc::new(array) as arrow::array::ArrayRef,
+            )])
+            .expect("binary batch");
+            Ok(vec![batch])
+        }
+        async fn execute_with_id(
+            &self,
+            _sql: &str,
+            _query_id: &str,
+        ) -> Result<Vec<RecordBatch>, Error> {
+            Ok(vec![])
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn name(&self) -> &'static str {
+            "binary-members"
+        }
+        async fn cancel(&self, _query_id: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// Helper that routes through the mock connector so existing test calls
+    /// don't need to change their shape.
+    async fn rowset_mc(
+        model: &SemanticModel,
+        request_type: &str,
+        restrictions: &[(&str, &str)],
+    ) -> Result<String, DiscoverError> {
+        rowset(model, &MockConnector, request_type, restrictions).await
+    }
+
+    #[tokio::test]
+    async fn cubes_rowset_has_sales() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_CUBES", &[]).await.unwrap();
         assert!(xml.contains("<CUBE_NAME>Sales</CUBE_NAME>"), "{xml}");
         assert!(xml.contains("<CUBE_TYPE>CUBE</CUBE_TYPE>"), "{xml}");
         assert!(xml.contains("<CUBE_SOURCE>1</CUBE_SOURCE>"), "{xml}");
@@ -1850,7 +2133,6 @@ mod tests {
     /// completed, then MDSCHEMA_CATALOGS was answered with "unknown Discover
     /// request type 'MDSCHEMA_CATALOGS'" - a 400 transport fault MSOLAP never
     /// falls back from.
-    #[test]
     /// `DBSCHEMA_CATALOGS` is the rowset the spec (and `DISCOVER_SCHEMA_ROWSETS`)
     /// names for "list my databases", and it is what a wizard-driven client reads
     /// to fill its database dropdown. The oracle answers it with the catalog row;
@@ -1862,9 +2144,9 @@ mod tests {
     /// `ROLES`, then an optional `DATE_MODIFIED` we omit, because a "last
     /// modified" is deployment state this server does not track and a fake
     /// timestamp would be a lie a client could act on.
-    #[test]
-    fn dbschema_catalogs_rowset_lists_the_catalog() {
-        let xml = rowset(&model(), "DBSCHEMA_CATALOGS", &[]).unwrap();
+    #[tokio::test]
+    async fn dbschema_catalogs_rowset_lists_the_catalog() {
+        let xml = rowset_mc(&model(), "DBSCHEMA_CATALOGS", &[]).await.unwrap();
         assert!(xml.starts_with("<root"), "{xml}");
         assert!(xml.ends_with("</root>"), "{xml}");
         assert_eq!(xml.matches("<row>").count(), 1, "{xml}");
@@ -1886,21 +2168,21 @@ mod tests {
         assert!(!xml.contains("<DATE_MODIFIED>"), "{xml}");
         // The same restriction that broke the MDSCHEMA_ path must not empty
         // this one either: MSOLAP sends `<CATALOG_NAME><Value>FoodMart</Value>`.
-        let wrapped = rowset(
+        let wrapped = rowset_mc(
             &model(),
             "DBSCHEMA_CATALOGS",
             &[("CATALOG_NAME", "FoodMart")],
         )
-        .unwrap();
+        .await.unwrap();
         assert_eq!(wrapped.matches("<row>").count(), 1, "{wrapped}");
         // A restriction naming some other catalog matches nothing.
-        let other = rowset(&model(), "DBSCHEMA_CATALOGS", &[("CATALOG_NAME", "Nope")])
-            .unwrap();
+        let other = rowset_mc(&model(), "DBSCHEMA_CATALOGS", &[("CATALOG_NAME", "Nope")])
+            .await.unwrap();
         assert!(!other.contains("<row>"), "{other}");
     }
 
-    fn mdschema_catalogs_rowset_lists_the_catalog() {
-        let xml = rowset(&model(), "MDSCHEMA_CATALOGS", &[]).unwrap();
+    async fn mdschema_catalogs_rowset_lists_the_catalog() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_CATALOGS", &[]).await.unwrap();
         assert!(xml.starts_with("<root"), "{xml}");
         assert!(xml.ends_with("</root>"), "{xml}");
         assert!(
@@ -1920,32 +2202,32 @@ mod tests {
     /// the restriction gate rejected it outright with "restriction
     /// 'CATALOG_NAME' is not supported". This is the spec's primary
     /// restriction on `MDSCHEMA_CUBES`, next to `CUBE_NAME`.
-    #[test]
-    fn mdschema_cubes_accepts_catalog_name_restriction() {
-        let xml = rowset(&model(), "MDSCHEMA_CUBES", &[("CATALOG_NAME", "FoodMart")]).unwrap();
+    #[tokio::test]
+    async fn mdschema_cubes_accepts_catalog_name_restriction() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_CUBES", &[("CATALOG_NAME", "FoodMart")]).await.unwrap();
         assert!(xml.contains("<CUBE_NAME>"), "{xml}");
     }
 
     /// A `CATALOG_NAME` naming a catalog this server does not serve matches
     /// nothing: an empty rowset with the schema intact, the way the XMLA
     /// spec prescribes, so Excel shows an empty list instead of an error.
-    #[test]
-    fn mdschema_cubes_unknown_catalog_restriction_yields_no_rows() {
-        let xml = rowset(&model(), "MDSCHEMA_CUBES", &[("CATALOG_NAME", "Sales")]).unwrap();
+    #[tokio::test]
+    async fn mdschema_cubes_unknown_catalog_restriction_yields_no_rows() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_CUBES", &[("CATALOG_NAME", "Sales")]).await.unwrap();
         assert!(xml.contains(r#"schema"#), "{xml}");
         assert!(!xml.contains("<row>"), "{xml}");
     }
 
     /// `MDSCHEMA_CATALOGS` is not cube-scoped, so it must be answered before
     /// the CUBE_NAME restriction gate rejects an unrelated restriction.
-    #[test]
-    fn mdschema_catalogs_ignores_unrelated_restrictions() {
-        let xml = rowset(
+    #[tokio::test]
+    async fn mdschema_catalogs_ignores_unrelated_restrictions() {
+        let xml = rowset_mc(
             &model(),
             "MDSCHEMA_CATALOGS",
             &[("CATALOG_NAME", "FoodMart")],
         )
-        .unwrap();
+        .await.unwrap();
         assert!(
             xml.contains("<CATALOG_NAME>FoodMart</CATALOG_NAME>"),
             "{xml}"
@@ -1954,9 +2236,9 @@ mod tests {
 
     /// A restriction naming a catalog this server does not have answers with
     /// an empty rowset, the way the MDSCHEMA_* rowsets treat an unknown cube.
-    #[test]
-    fn mdschema_catalogs_filters_unknown_catalog_name() {
-        let xml = rowset(&model(), "MDSCHEMA_CATALOGS", &[("CATALOG_NAME", "Sales")]).unwrap();
+    #[tokio::test]
+    async fn mdschema_catalogs_filters_unknown_catalog_name() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_CATALOGS", &[("CATALOG_NAME", "Sales")]).await.unwrap();
         assert!(!xml.contains("<row>"), "{xml}");
     }
 
@@ -1973,9 +2255,9 @@ mod tests {
     /// DISCOVER_SCHEMA_ROWSETS`: `SchemaName`, `SchemaGuid`, a *repeating*
     /// `Restrictions` element carrying `Name`/`Type`, `Description`, and an
     /// optional `RestrictionsMask`.
-    #[test]
-    fn discover_schema_rowsets_lists_the_supported_rowsets() {
-        let xml = rowset(&model(), "DISCOVER_SCHEMA_ROWSETS", &[]).unwrap();
+    #[tokio::test]
+    async fn discover_schema_rowsets_lists_the_supported_rowsets() {
+        let xml = rowset_mc(&model(), "DISCOVER_SCHEMA_ROWSETS", &[]).await.unwrap();
         assert!(xml.contains("<SchemaName>DISCOVER_DATASOURCES</SchemaName>"), "{xml}");
         assert!(xml.contains("<SchemaName>MDSCHEMA_CUBES</SchemaName>"), "{xml}");
         assert!(xml.contains("<SchemaName>MDSCHEMA_MEASURES</SchemaName>"), "{xml}");
@@ -2037,8 +2319,8 @@ mod tests {
     /// advertise and then fault on is strictly worse than one we hide, because
     /// MSOLAP asks for it by name and treats the fault as "this provider is
     /// unusable".
-    #[test]
-    fn advertised_rowsets_are_exactly_answerable_rowsets() {
+    #[tokio::test]
+    async fn advertised_rowsets_are_exactly_answerable_rowsets() {
         // The 27 rowsets our pivot cache must survive, in the oracle's order.
         const WALKED: &[&str] = &[
             "DBSCHEMA_CATALOGS",
@@ -2070,7 +2352,7 @@ mod tests {
             "MDSCHEMA_SETS",
         ];
 
-        let list = rowset(&model(), "DISCOVER_SCHEMA_ROWSETS", &[]).unwrap();
+        let list = rowset_mc(&model(), "DISCOVER_SCHEMA_ROWSETS", &[]).await.unwrap();
         for name in WALKED {
             assert!(
                 list.contains(&format!("<SchemaName>{name}</SchemaName>")),
@@ -2092,7 +2374,8 @@ mod tests {
         );
 
         for name in WALKED {
-            let xml = rowset(&model(), name, &[("CUBE_NAME", "Sales")])
+            let xml = rowset_mc(&model(), name, &[("CUBE_NAME", "Sales")])
+                .await
                 .unwrap_or_else(|error| panic!("{name} is advertised but faulted: {error}"));
             assert!(
                 xml.contains("<root"),
@@ -2107,8 +2390,8 @@ mod tests {
     /// so each is honestly empty — but it must still parse as a rowset with a
     /// schema, because MSOLAP asks for it by name after reading the list and a
     /// fault ends the connection.
-    #[test]
-    fn empty_rowsets_are_present_and_parse() {
+    #[tokio::test]
+    async fn empty_rowsets_are_present_and_parse() {
         for name in [
             "DBSCHEMA_COLUMNS",
             "DBSCHEMA_PROVIDER_TYPES",
@@ -2140,7 +2423,8 @@ mod tests {
                 &[("KPI_NAME", "Growth")][..],
                 &[("FUNCTION_NAME", "TopCount")][..],
             ] {
-                let xml = rowset(&model(), name, restrictions)
+                let xml = rowset_mc(&model(), name, restrictions)
+                    .await
                     .unwrap_or_else(|error| panic!("{name} {restrictions:?} faulted: {error}"));
                 assert!(
                     !xml.contains("<row>"),
@@ -2159,14 +2443,14 @@ mod tests {
     /// walks it to learn which hierarchies back the measure group, and the
     /// cardinality words are the ones the OLE DB spec defines (`ONE`/`MANY`
     /// for the measure group's relationship cardinality).
-    #[test]
-    fn measuregroup_dimensions_lists_every_dimension() {
-        let xml = rowset(
+    #[tokio::test]
+    async fn measuregroup_dimensions_lists_every_dimension() {
+        let xml = rowset_mc(
             &model(),
             "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
             &[("CUBE_NAME", "Sales")],
         )
-        .unwrap();
+        .await.unwrap();
         // The measures dimension plus the cube's three real ones (fixture has Time, Product, Store).
         assert_eq!(xml.matches("<row>").count(), 4, "{xml}");
         for dimension in ["Measures", "Time", "Product", "Store"] {
@@ -2195,9 +2479,9 @@ mod tests {
     /// asks for immediately after `DISCOVER_SCHEMA_ROWSETS`. They are OLE DB
     /// standard properties, not cube facts, so the same set applies to every
     /// deployment.
-    #[test]
-    fn mdschema_properties_reports_the_intrinsic_properties() {
-        let xml = rowset(&model(), "MDSCHEMA_PROPERTIES", &[("CUBE_NAME", "Sales")]).unwrap();
+    #[tokio::test]
+    async fn mdschema_properties_reports_the_intrinsic_properties() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_PROPERTIES", &[("CUBE_NAME", "Sales")]).await.unwrap();
         for name in [
             "VALUE",
             "FORMATTED_VALUE",
@@ -2232,9 +2516,9 @@ mod tests {
     /// `DISCOVER_LITERALS` tells a client how to quote identifiers. MSOLAP
     /// asks for it before it builds the pivot field list; a fault here is one
     /// more reason to abandon the connection.
-    #[test]
-    fn discover_literals_reports_mdx_quoting() {
-        let xml = rowset(&model(), "DISCOVER_LITERALS", &[]).unwrap();
+    #[tokio::test]
+    async fn discover_literals_reports_mdx_quoting() {
+        let xml = rowset_mc(&model(), "DISCOVER_LITERALS", &[]).await.unwrap();
         assert!(
             xml.contains("<LiteralName>DBLITERAL_QUOTE</LiteralName>"),
             "{xml}"
@@ -2260,9 +2544,9 @@ mod tests {
     /// The semantic model has no named sets, so this rowset is honestly empty —
     /// but it must still exist, with a parseable schema, because MSOLAP asks
     /// for it and treats a fault as "provider is not usable".
-    #[test]
-    fn mdschema_sets_is_empty_but_well_formed() {
-        let xml = rowset(&model(), "MDSCHEMA_SETS", &[("CUBE_NAME", "Sales")]).unwrap();
+    #[tokio::test]
+    async fn mdschema_sets_is_empty_but_well_formed() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_SETS", &[("CUBE_NAME", "Sales")]).await.unwrap();
         assert!(xml.contains("<root"), "{xml}");
         assert!(!xml.contains("<row>"), "{xml}");
         assert!(xml.contains(r#"name="SET_NAME""#), "{xml}");
@@ -2272,9 +2556,9 @@ mod tests {
     /// One measure group per cube: every measure in this engine reads from the
     /// cube's fact table, so there is exactly one group and it is named after
     /// the cube.
-    #[test]
-    fn mdschema_measuregroups_reports_the_cube() {
-        let xml = rowset(&model(), "MDSCHEMA_MEASUREGROUPS", &[("CUBE_NAME", "Sales")]).unwrap();
+    #[tokio::test]
+    async fn mdschema_measuregroups_reports_the_cube() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_MEASUREGROUPS", &[("CUBE_NAME", "Sales")]).await.unwrap();
         assert!(
             xml.contains("<MEASUREGROUP_NAME>Sales</MEASUREGROUP_NAME>"),
             "{xml}"
@@ -2286,33 +2570,37 @@ mod tests {
     /// Excel restricts `MDSCHEMA_MEMBERS` by dimension and hierarchy (one
     /// request per cube field in the pivot field list). The restriction gate
     /// used to fault on those, so the field list never filled.
-    #[test]
-    fn mdschema_members_accepts_dimension_and_hierarchy_restrictions() {
-        let xml = rowset(
+    #[tokio::test]
+    async fn mdschema_members_accepts_dimension_and_hierarchy_restrictions() {
+        let xml = rowset_mc(
             &model(),
             "MDSCHEMA_MEMBERS",
             &[
                 ("CATALOG_NAME", "FoodMart"),
                 ("CUBE_NAME", "Sales"),
                 ("DIMENSION_NAME", "Product"),
-                ("HIERARCHY_NAME", "Brand"),
+                ("HIERARCHY_NAME", "Product"),
             ],
         )
+        .await
         .unwrap();
-        assert!(xml.contains("<MEMBER_UNIQUE_NAME>"), "{xml}");
+        // Mock connector returns no data, so no dimension members are served,
+        // but the rowset must be well-formed (no fault from the restriction).
+        assert!(xml.contains("<root"), "{xml}");
+        assert!(xml.contains("</root>"), "{xml}");
     }
 
     // MSOLAP's XSD walker resolves the named `row` type but reports
     // "Unrecognized XSD type of 'PropertyList'" for a named reference to
     // `PropertyList`, which rejects the entire response. Both nested elements
     // must therefore declare their type inline.
-    #[test]
+    #[tokio::test]
     // Every rowset is hand-built string concatenation, so an unbalanced tag is
     // easy to introduce and invisible to substring assertions - a stray
     // `</xsd:complexType>` only fails once a real parser reads it. Excel
     // reported exactly that ("XML parsing failed at line 34 ... name in the end
     // tag must match"), so actually parse each rowset here.
-    fn every_rowset_is_well_formed_xml() {
+    async fn every_rowset_is_well_formed_xml() {
         for request_type in [
             "MDSCHEMA_CUBES",
             "MDSCHEMA_MEASURES",
@@ -2324,7 +2612,7 @@ mod tests {
             "DISCOVER_PROPERTIES",
             "DISCOVER_DATASOURCES",
         ] {
-            let xml = rowset(&model(), request_type, &[]).unwrap();
+            let xml = rowset_mc(&model(), request_type, &[]).await.unwrap();
             let doc = format!("<wrapper>{xml}</wrapper>");
             let mut reader = quick_xml::Reader::from_str(&doc);
             reader.config_mut().check_end_names = true;
@@ -2353,9 +2641,9 @@ mod tests {
     // connection fails with "Either the user does not have access to the
     // 'FoodMart' catalog, or the catalog does not exist" when that request
     // returns no rows. An empty rowset was the previous answer here.
-    #[test]
-    fn discover_properties_reports_the_catalog() {
-        let xml = rowset(&model(), "DISCOVER_PROPERTIES", &[("PropertyName", "Catalog")]).unwrap();
+    #[tokio::test]
+    async fn discover_properties_reports_the_catalog() {
+        let xml = rowset_mc(&model(), "DISCOVER_PROPERTIES", &[("PropertyName", "Catalog")]).await.unwrap();
         assert!(
             xml.contains("<PropertyName>Catalog</PropertyName>"),
             "{xml}"
@@ -2377,16 +2665,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn discover_properties_filters_by_property_name() {
+    #[tokio::test]
+    async fn discover_properties_filters_by_property_name() {
         // A restriction naming one property must not return the others, or a
         // client matching on the first row picks the wrong property.
-        let xml = rowset(
+        let xml = rowset_mc(
             &model(),
             "DISCOVER_PROPERTIES",
             &[("PropertyName", "DbpropMsmdSubqueries")],
         )
-        .unwrap();
+        .await.unwrap();
         assert!(
             xml.contains("<PropertyName>DbpropMsmdSubqueries</PropertyName>"),
             "{xml}"
@@ -2409,9 +2697,9 @@ mod tests {
     /// in particular -- makes the connection die before the schema walk starts.
     /// A name we do not implement stays unadvertised rather than being invented,
     /// so only the properties this server has can appear.
-    #[test]
-    fn discover_properties_reports_every_restricted_name() {
-        let xml = rowset(
+    #[tokio::test]
+    async fn discover_properties_reports_every_restricted_name() {
+        let xml = rowset_mc(
             &model(),
             "DISCOVER_PROPERTIES",
             &[
@@ -2420,7 +2708,7 @@ mod tests {
                 ("PropertyName", "Format"),
             ],
         )
-        .unwrap();
+        .await.unwrap();
         for name in ["DbpropMsmdSubqueries", "Catalog", "Format"] {
             assert!(
                 xml.contains(&format!("<PropertyName>{name}</PropertyName>")),
@@ -2438,9 +2726,9 @@ mod tests {
     /// `extract_restrictions` reduces to an empty value. Treating that as "no
     /// filter" (rather than "no such property") keeps the catalog visible and
     /// lets the client pick the properties it asked for by name.
-    #[test]
-    fn discover_properties_empty_restriction_reports_everything() {
-        let xml = rowset(&model(), "DISCOVER_PROPERTIES", &[("PropertyName", "")]).unwrap();
+    #[tokio::test]
+    async fn discover_properties_empty_restriction_reports_everything() {
+        let xml = rowset_mc(&model(), "DISCOVER_PROPERTIES", &[("PropertyName", "")]).await.unwrap();
         assert!(
             xml.contains("<PropertyName>Catalog</PropertyName>"),
             "{xml}"
@@ -2451,29 +2739,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn discover_properties_unknown_property_yields_no_rows() {
-        let xml = rowset(
+    #[tokio::test]
+    async fn discover_properties_unknown_property_yields_no_rows() {
+        let xml = rowset_mc(
             &model(),
             "DISCOVER_PROPERTIES",
             &[("PropertyName", "NoSuchProperty")],
         )
-        .unwrap();
+        .await.unwrap();
         assert!(xml.contains("<root"), "{xml}");
         assert!(!xml.contains("<row>"), "no such property must match nothing: {xml}");
         // The schema survives, so the rowset is still parseable.
         assert!(xml.contains("name=\"PropertyName\""), "{xml}");
     }
 
-    #[test]
-    fn discover_datasources_lists_the_catalog() {
-        let xml = rowset(&model(), "DISCOVER_DATASOURCES", &[]).unwrap();
+    #[tokio::test]
+    async fn discover_datasources_lists_the_catalog() {
+        let xml = rowset_mc(&model(), "DISCOVER_DATASOURCES", &[]).await.unwrap();
         assert!(xml.contains("<DataSourceName>"), "{xml}");
     }
 
-    #[test]
-    fn measures_rowset_lists_fixture_measures() {
-        let xml = rowset(&model(), "MDSCHEMA_MEASURES", &[("CUBE_NAME", "Sales")]).unwrap();
+    #[tokio::test]
+    async fn measures_rowset_lists_fixture_measures() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_MEASURES", &[("CUBE_NAME", "Sales")]).await.unwrap();
         for name in [
             "Unit Sales",
             "Store Sales",
@@ -2492,9 +2780,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dimensions_rowset_measures_first() {
-        let xml = rowset(&model(), "MDSCHEMA_DIMENSIONS", &[("CUBE_NAME", "Sales")]).unwrap();
+    #[tokio::test]
+    async fn dimensions_rowset_measures_first() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_DIMENSIONS", &[("CUBE_NAME", "Sales")]).await.unwrap();
         assert!(
             xml.contains("<DIMENSION_NAME>Measures</DIMENSION_NAME>"),
             "{xml}"
@@ -2527,8 +2815,8 @@ mod tests {
     /// `<DIMENSION_IS_VISIBLE/>` broke the Excel pivot path exactly this way,
     /// and the same mistake is invisible in every other test because the XML is
     /// still well-formed — only schema-validating clients notice.
-    #[test]
-    fn no_typed_field_is_emitted_empty() {
+    #[tokio::test]
+    async fn no_typed_field_is_emitted_empty() {
         for request_type in [
             "MDSCHEMA_CUBES",
             "MDSCHEMA_MEASURES",
@@ -2540,7 +2828,7 @@ mod tests {
             "MDSCHEMA_SETS",
             "MDSCHEMA_MEASUREGROUPS",
         ] {
-            let xml = rowset(&model(), request_type, &[("CUBE_NAME", "Sales")]).unwrap();
+            let xml = rowset_mc(&model(), request_type, &[("CUBE_NAME", "Sales")]).await.unwrap();
             for decl in xml.split("<xsd:element ").skip(1) {
                 let Some(end) = decl.find('>') else { continue };
                 let decl = &decl[..end];
@@ -2568,9 +2856,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hierarchies_and_levels_rowsets() {
-        let h = rowset(&model(), "MDSCHEMA_HIERARCHIES", &[("CUBE_NAME", "Sales")]).unwrap();
+    #[tokio::test]
+    async fn hierarchies_and_levels_rowsets() {
+        let h = rowset_mc(&model(), "MDSCHEMA_HIERARCHIES", &[("CUBE_NAME", "Sales")]).await.unwrap();
         assert!(
             h.contains("<HIERARCHY_NAME>Calendar</HIERARCHY_NAME>"),
             "{h}"
@@ -2579,7 +2867,7 @@ mod tests {
             h.contains("<HIERARCHY_UNIQUE_NAME>[Time].[Calendar]</HIERARCHY_UNIQUE_NAME>"),
             "{h}"
         );
-        let l = rowset(&model(), "MDSCHEMA_LEVELS", &[("CUBE_NAME", "Sales")]).unwrap();
+        let l = rowset_mc(&model(), "MDSCHEMA_LEVELS", &[("CUBE_NAME", "Sales")]).await.unwrap();
         assert!(l.contains("<LEVEL_NAME>Year</LEVEL_NAME>"), "{l}");
         assert!(
             l.contains("<LEVEL_UNIQUE_NAME>[Time].[Calendar].[Year]</LEVEL_UNIQUE_NAME>"),
@@ -2588,9 +2876,84 @@ mod tests {
         assert!(l.contains("<LEVEL_KEY_SQL>the_year</LEVEL_KEY_SQL>"), "{l}");
     }
 
-    #[test]
-    fn members_rowset_lists_measures() {
-        let xml = rowset(&model(), "MDSCHEMA_MEMBERS", &[("CUBE_NAME", "Sales")]).unwrap();
+    /// ClickHouse types String columns as `Binary` in Arrow output, which is
+    /// what left dimension fields empty in Excel when the reader dropped them:
+    /// the connector answered real rows and `read_string` returned `""` for each
+    /// one. Pins the Binary-column path end to end through `members()`.
+    #[tokio::test]
+    async fn binary_dimension_columns_read_as_members() {
+        let xml = rowset(
+            &model(),
+            &BinaryMembersConnector,
+            "MDSCHEMA_MEMBERS",
+            &[
+                ("CATALOG_NAME", "FoodMart"),
+                ("CUBE_NAME", "Sales"),
+                ("DIMENSION_NAME", "Product"),
+            ],
+        )
+        .await
+        .expect("MDSCHEMA_MEMBERS answered");
+        for name in ["Drink", "Food", "Non-Consumable"] {
+            assert!(
+                xml.contains(&format!("<MEMBER_NAME>{name}</MEMBER_NAME>")),
+                "binary member {name} missing: {xml}"
+            );
+            assert!(
+                xml.contains(&format!(
+                    "<MEMBER_UNIQUE_NAME>[Product].[Product].[Product Family].[{name}]</MEMBER_UNIQUE_NAME>"
+                )),
+                "bracketed member unique name {name} missing: {xml}"
+            );
+        }
+        // The (All) root member and the two columns added to match the oracle.
+        assert!(xml.contains("<MEMBER_NAME>All Product</MEMBER_NAME>"), "{xml}");
+        assert!(xml.contains("<MEMBER_TYPE>2</MEMBER_TYPE>"), "{xml}");
+        assert!(xml.contains("<CHILDREN_CARDINALITY>3</CHILDREN_CARDINALITY>"), "{xml}");
+        assert!(xml.contains("<PARENT_COUNT>0</PARENT_COUNT>"), "{xml}");
+        assert!(xml.contains("<DEPTH>0</DEPTH>"), "{xml}");
+    }
+
+    /// MSOLAP/Power Query join `MDSCHEMA_MEMBERS` to `MDSCHEMA_LEVELS`
+    /// **by `LEVEL_UNIQUE_NAME`** (byte-identical) and resolve each member name
+    /// as an MDX expression. A members rowset whose hierarchy/level/member
+    /// segments are not fully bracketed cannot be joined to the (bracketed)
+    /// levels rowset and each name is invalid MDX — the "Sales and Products
+    /// show no members" symptom. This asserts identical, bracketed names on
+    /// both sides, including the shared "(All)" root.
+    #[tokio::test]
+    async fn member_unique_names_are_bracketed_and_joinable_to_levels() {
+        let rest = &[
+            ("CATALOG_NAME", "FoodMart"),
+            ("CUBE_NAME", "Sales"),
+            ("DIMENSION_NAME", "Product"),
+        ];
+        let members = rowset(&model(), &BinaryMembersConnector, "MDSCHEMA_MEMBERS", rest)
+            .await
+            .expect("MDSCHEMA_MEMBERS answered");
+        let levels = rowset(&model(), &MockConnector, "MDSCHEMA_LEVELS", rest)
+            .await
+            .expect("MDSCHEMA_LEVELS answered");
+
+        for level_uname in [
+            "[Product].[Product].[(All)]",
+            "[Product].[Product].[Product Family]",
+        ] {
+            assert!(
+                levels.contains(&format!("<LEVEL_UNIQUE_NAME>{level_uname}</LEVEL_UNIQUE_NAME>")),
+                "levels rowset must advertise {level_uname} fully bracketed: {levels}"
+            );
+            assert!(
+                members.contains(&format!("<LEVEL_UNIQUE_NAME>{level_uname}</LEVEL_UNIQUE_NAME>")),
+                "members LEVEL_UNIQUE_NAME must be byte-identical to the levels rowset \
+                 (this is the client's join key) for {level_uname}: {members}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn members_rowset_lists_measures() {
+        let xml = rowset_mc(&model(), "MDSCHEMA_MEMBERS", &[("CUBE_NAME", "Sales")]).await.unwrap();
         assert!(
             xml.contains("<MEMBER_NAME>Unit Sales</MEMBER_NAME>"),
             "{xml}"
@@ -2601,20 +2964,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unknown_request_type_is_an_error() {
-        assert!(rowset(&model(), "MDSCHEMA_GOAT", &[]).is_err());
+    #[tokio::test]
+    async fn unknown_request_type_is_an_error() {
+        assert!(rowset_mc(&model(), "MDSCHEMA_GOAT", &[]).await.is_err());
     }
 
-    #[test]
-    fn unsupported_restriction_is_an_error() {
-        assert!(rowset(&model(), "MDSCHEMA_MEASURES", &[("BOGUS", "x")]).is_err());
+    #[tokio::test]
+    async fn unsupported_restriction_is_an_error() {
+        assert!(rowset_mc(&model(), "MDSCHEMA_MEASURES", &[("BOGUS", "x")]).await.is_err());
     }
 
-    #[test]
-    fn restriction_filters_cubes() {
+    #[tokio::test]
+    async fn restriction_filters_cubes() {
         // Only one cube in the fixture; a wrong name must error, not
         // silently return the first cube.
-        assert!(rowset(&model(), "MDSCHEMA_MEASURES", &[("CUBE_NAME", "Nope")]).is_err());
+        assert!(rowset_mc(&model(), "MDSCHEMA_MEASURES", &[("CUBE_NAME", "Nope")]).await.is_err());
     }
 }

@@ -125,7 +125,7 @@ const isActive = (path: string) => route.path.startsWith(path) && path !== '/'
                   @click="setActive(conn.name)"
                   class="flex flex-1 items-center gap-2 text-left"
                 >
-                  <div class="h-1.5 w-1.5 rounded-full" :class="conn.active ? 'bg-green-500' : 'bg-gray-400'" />
+                  <div class="h-1.5 w-1.5 rounded-full" :class="conn.active ? 'bg-success' : 'bg-fg-disabled'" />
                   <Database class="h-3.5 w-3.5 text-muted-foreground" />
                   <span class="truncate text-sm" :class="conn.active ? 'font-medium' : ''">{{ conn.name }}</span>
                 </button>
@@ -148,7 +148,7 @@ const isActive = (path: string) => route.path.startsWith(path) && path !== '/'
               class="flex w-full items-center justify-center rounded px-2 py-1.5 transition-colors hover:bg-accent"
               :title="conn.name"
             >
-              <div class="h-1.5 w-1.5 rounded-full" :class="conn.active ? 'bg-green-500' : 'bg-gray-400'" />
+              <div class="h-1.5 w-1.5 rounded-full" :class="conn.active ? 'bg-success' : 'bg-fg-disabled'" />
             </button>
           </div>
         </div>

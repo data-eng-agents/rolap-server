@@ -217,7 +217,7 @@ Then, task-specific:
 - Touching the CLI → [`docs/CLI.md`](docs/CLI.md).
 - Touching licensing/entitlement code → [`docs/LICENSING.md`](docs/LICENSING.md).
 - Touching the desktop app → [`docs/ARCHITECTURE.md §3.10`](docs/ARCHITECTURE.md#310-rolap-desktop--olapassist-studio) and [`HOW-To-Guides.md`](HOW-To-Guides.md).
-- Touching the desktop UI → the component library, layout system, and theming come from **shadcn-vue-admin** ([https://github.com/Whbbit1999/shadcn-vue-admin](https://github.com/Whbbit1999/shadcn-vue-admin)). This repo is updated regularly — check for new components, patterns, and features before building UI. Additional component references: [ui.shadcn.com/blocks](https://ui.shadcn.com/blocks) and [blocks.so](https://blocks.so/).
+- Touching the desktop UI → [`DESKTOP-UI-SPEC.md`](DESKTOP-UI-SPEC.md) and [`DESKTOP-UI-PLAN.md`](DESKTOP-UI-PLAN.md), which adapt the DataVu redesign rules (`00_*.md`–`09_*.md` in the sibling DataVu project) to this repo's stack (Tailwind 4, reka-ui, node:test, TanStack v8). The component library, layout system, and theming come from **shadcn-vue-admin** ([https://github.com/Whbbit1999/shadcn-vue-admin](https://github.com/Whbbit1999/shadcn-vue-admin)); check it for new components before building UI. Additional component references: [ui.shadcn.com/blocks](https://ui.shadcn.com/blocks) and [blocks.so](https://blocks.so/).
 - Anything else → [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Hard rules (violating these is a correctness or trust problem, not a style one)
@@ -372,6 +372,28 @@ This isn't asking for 100% coverage on every line — it's asking that the
 test exists and is examined *before* the implementation is declared done,
 so the test is actually driving the design rather than being written to
 match whatever the implementation happened to do.
+
+## Desktop UI milestones
+
+Desktop UI work follows [`DESKTOP-UI-SPEC.md`](DESKTOP-UI-SPEC.md) and
+[`DESKTOP-UI-PLAN.md`](DESKTOP-UI-PLAN.md), which adapt the DataVu redesign
+rules (`00_*.md`–`09_*.md` in the sibling DataVu project) to this repo's
+stack (Tailwind 4, reka-ui, node:test, TanStack v8). Each desktop milestone
+is one branch, one agent session, one report at `docs/reports/Mx.md`, and
+closes only when its P0 gate is green:
+
+- M0 Baseline & test harness (no visual change) — `docs/DISCOVERY.md`
+- M1 Design system — T-UNIT-01 (contrast), T-UNIT-02 (density), T-UNIT-04 (no hard-coded colours)
+- M2 Results grid — TanStack v8 + virtualization, div-based
+- M3 Shell — header, status bar, shortcuts
+- M4 Explorer — column kind glyphs, pointer reorder
+- M5 Filter builder — draft vs applied, Apply-once
+- M6 Profile, SQL panel, landing page
+- M7 Integration, polish, packaged build
+
+Before any desktop code change, write `docs/DISCOVERY.md` answering D-01→D-15
+in `DESKTOP-UI-SPEC.md` §3.2.
+
 
 ## Local environment: WSL (not set up on this machine)
 

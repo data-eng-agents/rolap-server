@@ -158,8 +158,8 @@ watch(() => serverInfo.value, syncBreadcrumbs, { deep: true })
 
       <Card>
         <div class="flex items-center gap-4 p-4">
-          <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-green/10">
-            <Database class="h-6 w-6 text-green-600" />
+          <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-success/10">
+            <Database class="h-6 w-6 text-success" />
           </div>
           <div>
             <p class="text-sm font-medium text-muted-foreground">Databases</p>
@@ -170,8 +170,8 @@ watch(() => serverInfo.value, syncBreadcrumbs, { deep: true })
 
       <Card>
         <div class="flex items-center gap-4 p-4">
-          <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-blue/100 dark:bg-blue/950">
-            <Boxes class="h-6 w-6 text-blue-600" />
+          <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-primary/10 dark:bg-primary/20">
+            <Boxes class="h-6 w-6 text-primary" />
           </div>
           <div>
             <p class="text-sm font-medium text-muted-foreground">Cubes</p>
@@ -182,8 +182,8 @@ watch(() => serverInfo.value, syncBreadcrumbs, { deep: true })
 
       <Card>
         <div class="flex items-center gap-4 p-4">
-          <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-purple/10">
-            <Activity class="h-6 w-6 text-purple-600" />
+          <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-warning/10 dark:bg-warning/20">
+            <Activity class="h-6 w-6 text-warning" />
           </div>
           <div>
             <p class="text-sm font-medium text-muted-foreground">Active DB</p>

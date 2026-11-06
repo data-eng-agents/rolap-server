@@ -163,7 +163,7 @@ const runFromHistory = (mdx: string) => {
 const executeQuery = async () => {
   const tab = activeTab.value
   if (!tab) {
-    toast.error('No active query tab � create one with +')
+    toast.error('No active query tab — create one with +')
     return
   }
   if (!tab.mdx?.trim()) {
@@ -206,9 +206,9 @@ const executeQuery = async () => {
       executionTimeMs: result.executionTimeMs,
       success: true,
     })
-    toast.success(`Query executed � ${result.rowCount} rows in ${result.executionTimeMs}ms`)
+    toast.success(`Query executed — ${result.rowCount} rows in ${result.executionTimeMs}ms`)
   } catch (e: any) {
-    // Tauri rejects with a plain string for Err(String) � preserve it verbatim
+    // Tauri rejects with a plain string for Err(String) — preserve it verbatim
     const errorMsg = typeof e === 'string' && e ? e : (e?.message || 'Query failed')
     store.setTabResult(tab.id, null, errorMsg)
     store.addHistory({
@@ -228,7 +228,7 @@ const cancelQuery = () => {
   const tab = activeTab.value
   if (tab?.running) {
     store.cancelExecution(tab.id)
-    toast.info('Query cancelled � late results will be discarded')
+    toast.info('Query cancelled — late results will be discarded')
   }
 }
 
@@ -300,7 +300,7 @@ const clearHistory = () => {
 const openSaveDialog = () => {
   const tab = activeTab.value
   if (!tab?.mdx.trim()) {
-    toast.error('Nothing to save � the query is empty')
+    toast.error('Nothing to save — the query is empty')
     return
   }
   saveName.value = tab.title.startsWith('Query ') ? '' : tab.title
@@ -400,7 +400,7 @@ onUnmounted(() => {
         >
           <span
             class="h-1.5 w-1.5 flex-shrink-0 rounded-full"
-            :class="store.isDirty(tab) ? 'bg-orange-500' : tab.result ? 'bg-green-500' : tab.error ? 'bg-red-500' : 'bg-gray-400'"
+            :class="store.isDirty(tab) ? 'bg-warning' : tab.result ? 'bg-success' : tab.error ? 'bg-destructive' : 'bg-fg-disabled'"
           />
           <span class="flex-1 truncate text-xs">{{ tab.title }}</span>
           <button
@@ -454,11 +454,11 @@ onUnmounted(() => {
             v-if="statusBadge"
             class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium"
             :class="{
-              'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300': statusBadge.type === 'running',
-              'bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-300': statusBadge.type === 'success',
-              'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300': statusBadge.type === 'error',
-              'bg-amber-100 text-amber-700 dark:bg-amber-900 dark:text-amber-300': statusBadge.type === 'cancelled',
-              'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300': statusBadge.type === 'idle',
+              'bg-primary text-primary-foreground dark:bg-primary dark:text-primary-foreground': statusBadge.type === 'running',
+              'bg-success text-success-foreground dark:bg-success dark:text-success-foreground': statusBadge.type === 'success',
+              'bg-destructive text-destructive-foreground dark:bg-destructive dark:text-destructive-foreground': statusBadge.type === 'error',
+              'bg-warning text-warning-foreground dark:bg-warning dark:text-warning-foreground': statusBadge.type === 'cancelled',
+              'bg-muted text-muted-foreground dark:bg-muted dark:text-muted-foreground': statusBadge.type === 'idle',
             }"
           >
             <Loader2 v-if="statusBadge.type === 'running'" class="h-3 w-3 animate-spin" />
@@ -540,9 +540,9 @@ onUnmounted(() => {
             Executing query...
           </div>
           <div v-else-if="activeTab?.error" class="flex h-full flex-col items-center justify-center gap-2 p-4 text-sm">
-            <XCircle class="h-8 w-8 flex-shrink-0 text-red-500" />
-            <span class="font-medium text-red-600 dark:text-red-400">Query failed</span>
-            <pre class="max-h-32 w-full max-w-2xl overflow-auto whitespace-pre-wrap break-words rounded-md border border-red-200 bg-red-50 p-2 text-left text-xs text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">{{ activeTab.error }}</pre>
+            <XCircle class="h-8 w-8 flex-shrink-0 text-destructive" />
+            <span class="font-medium text-destructive dark:text-destructive">Query failed</span>
+            <pre class="max-h-32 w-full max-w-2xl overflow-auto whitespace-pre-wrap break-words rounded-md border border-destructive/30 bg-destructive/10 p-2 text-left text-xs text-destructive dark:border-destructive dark:bg-destructive/20 dark:text-destructive">{{ activeTab.error }}</pre>
             <div class="flex items-center gap-2">
               <button
                 @click="copyError"
@@ -560,7 +560,7 @@ onUnmounted(() => {
             <span class="text-xs text-muted-foreground">Tip: make sure rolap-server and ClickHouse are running</span>
           </div>
           <div v-else-if="activeTab?.cancelled" class="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
-            <span>Query cancelled � late results were discarded</span>
+            <span>Query cancelled — late results were discarded</span>
             <button
               @click="executeQuery"
               class="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs transition-colors hover:bg-accent"
@@ -635,7 +635,7 @@ onUnmounted(() => {
             </tbody>
           </table>
           <div v-if="truncatedRowCount > 0" class="px-3 py-2 text-xs text-muted-foreground">
-            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows � download CSV for the full result.
+            Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows — download CSV for the full result.
           </div>
         </div>
         <div v-if="activeTab?.result" class="flex h-7 items-center justify-between border-t px-3 text-xs text-muted-foreground">
@@ -697,8 +697,8 @@ onUnmounted(() => {
           class="group cursor-pointer rounded-md px-2 py-1.5 transition-colors hover:bg-accent"
         >
           <div class="flex items-center gap-1.5">
-            <CheckCircle2 v-if="entry.success" class="h-3 w-3 flex-shrink-0 text-green-500" />
-            <XCircle v-else class="h-3 w-3 flex-shrink-0 text-red-500" />
+            <CheckCircle2 v-if="entry.success" class="h-3 w-3 flex-shrink-0 text-success" />
+            <XCircle v-else class="h-3 w-3 flex-shrink-0 text-destructive" />
             <span class="text-xs text-muted-foreground">{{ new Date(entry.executedAt).toLocaleTimeString() }}</span>
             <span v-if="entry.success" class="text-xs text-muted-foreground">{{ entry.rowCount }} rows</span>
             <span v-if="entry.success" class="text-xs text-muted-foreground">{{ entry.executionTimeMs }}ms</span>

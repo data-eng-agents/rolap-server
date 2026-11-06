@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import { Paintbrush, Check } from '@lucide/vue'
 import { useThemeStore, type ContentLayout } from '@/stores/theme'
+import type { Density } from '@/lib/density'
 import {
   PopoverRoot as Popover,
   PopoverTrigger,
@@ -34,6 +35,12 @@ const layouts: { value: ContentLayout; label: string }[] = [
   { value: 'centered', label: 'Centered' },
 ]
 
+const densities: { value: Density; label: string }[] = [
+  { value: 'compact', label: 'Compact' },
+  { value: 'standard', label: 'Standard' },
+  { value: 'comfortable', label: 'Comfortable' },
+]
+
 const setAccent = (color: string) => {
   themeStore.setAccentColor(color)
   document.documentElement.style.setProperty('--primary', `var(--${color}-500)`)
@@ -44,6 +51,10 @@ const setAccent = (color: string) => {
   const setLayout = (layout: ContentLayout) => {
     themeStore.setContentLayout(layout)
   }
+
+const setDensity = (d: Density) => {
+  themeStore.setDensity(d)
+}
 </script>
 
 <template>
@@ -98,6 +109,21 @@ const setAccent = (color: string) => {
               :class="themeStore.contentLayout === l.value ? 'border-primary bg-accent' : 'border-input'"
             >
               {{ l.label }}
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <h4 class="mb-2 text-sm font-medium">Density</h4>
+          <div class="flex gap-1">
+            <button
+              v-for="d in densities"
+              :key="d.value"
+              @click="setDensity(d.value)"
+              class="flex-1 rounded-md border px-2 py-1 text-xs transition-colors hover:bg-accent"
+              :class="themeStore.density === d.value ? 'border-primary bg-accent' : 'border-input'"
+            >
+              {{ d.label }}
             </button>
           </div>
         </div>

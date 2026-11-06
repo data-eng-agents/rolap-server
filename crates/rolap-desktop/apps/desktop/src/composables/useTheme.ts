@@ -10,6 +10,7 @@ export function useTheme() {
       (themeStore.mode === 'system' && systemDark.value)
     document.documentElement.classList.toggle('dark', isDark)
     document.documentElement.style.setProperty('--radius', `${themeStore.radius}rem`)
+    document.documentElement.dataset.density = themeStore.density
   }
 
   const updateSystemPreference = () => {
@@ -31,6 +32,7 @@ export function useTheme() {
 
   watch(() => themeStore.mode, applyTheme)
   watch(() => themeStore.radius, applyTheme)
+  watch(() => themeStore.density, applyTheme)
 
   return { applyTheme }
 }

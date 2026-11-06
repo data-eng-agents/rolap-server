@@ -60,7 +60,7 @@ const others = computed(() => props.files.filter((f) => f.path !== props.activeP
         </BreadcrumbPage>
         <span
           v-if="dirty"
-          class="shrink-0 rounded-sm bg-amber-500/15 px-1 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+          class="shrink-0 rounded-sm bg-warning/10 px-1 text-[10px] font-medium text-warning dark:text-warning-foreground"
           >unsaved</span
         >
         <ChevronDown class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

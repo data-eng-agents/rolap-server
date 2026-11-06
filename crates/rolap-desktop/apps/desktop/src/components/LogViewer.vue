@@ -31,8 +31,8 @@ const iconFor = (level: string) => {
 }
 
 const colorFor = (level: string) => {
-  if (level === 'error') return 'text-red-500'
-  if (level === 'warn' || level === 'warning') return 'text-yellow-500'
+  if (level === 'error') return 'text-destructive'
+  if (level === 'warn' || level === 'warning') return 'text-warning'
   return 'text-muted-foreground'
 }
 
@@ -79,7 +79,7 @@ onMounted(() => {
       <Bug class="h-4 w-4" />
       <span
         v-if="store.errorCount > 0"
-        class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-semibold text-white"
+        class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-destructive-foreground"
       >
         {{ store.errorCount > 99 ? '99+' : store.errorCount }}
       </span>
@@ -173,7 +173,7 @@ onMounted(() => {
                   :title="copied === e.id ? 'Copied' : 'Copy raw JSON'"
                   @click.stop="copyEntry(e)"
                 >
-                  <Check v-if="copied === e.id" class="h-3 w-3 text-green-500" />
+                  <Check v-if="copied === e.id" class="h-3 w-3 text-success" />
                   <Copy v-else class="h-3 w-3" />
                 </Button>
               </td>

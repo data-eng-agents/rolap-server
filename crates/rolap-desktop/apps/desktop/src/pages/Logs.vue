@@ -40,8 +40,8 @@ const iconFor = (level: string) => {
   return Info
 }
 const colorFor = (level: string) => {
-  if (level === 'error') return 'text-red-500'
-  if (level === 'warn' || level === 'warning') return 'text-yellow-500'
+  if (level === 'error') return 'text-destructive'
+  if (level === 'warn' || level === 'warning') return 'text-warning'
   return 'text-muted-foreground'
 }
 const timeOf = (ts: string) => (ts ? ts.replace('T', ' ').replace('Z', '') : '')
@@ -246,7 +246,7 @@ watch(
                 :title="copied === e.id ? 'Copied' : 'Copy raw JSON'"
                 @click.stop="copyEntry(e)"
               >
-                <Check v-if="copied === e.id" class="h-3.5 w-3.5 text-green-500" />
+                <Check v-if="copied === e.id" class="h-3.5 w-3.5 text-success" />
                 <Copy v-else class="h-3.5 w-3.5" />
               </Button>
             </td>

@@ -101,9 +101,9 @@ const validationIcon = (check: ValidationCheck) => {
 }
 
 const validationColor = (check: ValidationCheck) => {
-  if (check.passed && check.errors.length === 0) return 'text-green-500'
-  if (check.errors.some((e) => e.severity === 'error')) return 'text-red-500'
-  return 'text-yellow-500'
+  if (check.passed && check.errors.length === 0) return 'text-success'
+  if (check.errors.some((e) => e.severity === 'error')) return 'text-destructive'
+  return 'text-warning'
 }
 
 const onEditorChange = (value: string) => {
@@ -357,7 +357,7 @@ onUnmounted(() => {
           <div class="text-sm font-medium truncate flex items-center gap-2">
             <FileText class="h-3.5 w-3.5 flex-shrink-0" />
             {{ activeFile.name }}
-            <span v-if="activeFile.dirty" class="text-xs text-yellow-500">(unsaved)</span>
+            <span v-if="activeFile.dirty" class="text-xs text-warning">(unsaved)</span>
           </div>
           <div class="text-xs text-muted-foreground font-mono truncate">{{ activeFile.path }}</div>
         </div>
@@ -391,7 +391,7 @@ onUnmounted(() => {
             </span>
           </div>
         </div>
-        <p v-if="modelNote" class="text-xs text-yellow-600 flex items-start gap-1.5">
+        <p v-if="modelNote" class="text-xs text-warning flex items-start gap-1.5">
           <AlertTriangle class="h-3.5 w-3.5 mt-0.5 flex-shrink-0" />
           <span>{{ modelNote }}</span>
         </p>
@@ -421,7 +421,7 @@ onUnmounted(() => {
               >
                 <FileText class="h-3.5 w-3.5 flex-shrink-0" />
                 <span class="truncate flex-1 text-left">{{ file.name }}</span>
-                <span v-if="file.dirty" class="h-1.5 w-1.5 rounded-full bg-yellow-500 flex-shrink-0" />
+                <span v-if="file.dirty" class="h-1.5 w-1.5 rounded-full bg-warning flex-shrink-0" />
               </button>
             </li>
           </ul>
@@ -435,7 +435,7 @@ onUnmounted(() => {
         <div class="p-3 border-b flex items-center justify-between">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-sm font-medium truncate">{{ activeFile?.name || 'Select a file' }}</span>
-            <span v-if="activeFile?.dirty" class="text-xs text-yellow-500">●</span>
+            <span v-if="activeFile?.dirty" class="text-xs text-warning">●</span>
             <span class="text-xs text-muted-foreground">{{ activeFile?.kind }}</span>
           </div>
           <div class="flex items-center gap-1">
@@ -461,7 +461,7 @@ onUnmounted(() => {
       <Card class="lg:col-span-1 flex flex-col">
         <div class="p-3 border-b flex items-center justify-between">
           <h3 class="text-sm font-medium">Validation</h3>
-          <span v-if="store.validation" class="text-xs" :class="store.validation.ok ? 'text-green-500' : 'text-red-500'">
+          <span v-if="store.validation" class="text-xs" :class="store.validation.ok ? 'text-success' : 'text-destructive'">
             {{ store.validation.ok ? 'Passed' : 'Failed' }}
           </span>
         </div>
@@ -476,14 +476,14 @@ onUnmounted(() => {
                 </div>
                 <div v-for="(err, i) in check.errors" :key="i" class="text-xs text-muted-foreground mt-0.5">
                   <button class="text-left hover:underline" @click="goToError(err.line, err.col)">
-                    <span v-if="err.severity === 'error'" class="text-red-500">✗</span>
-                    <span v-else class="text-yellow-500">⚠</span>
+                    <span v-if="err.severity === 'error'" class="text-destructive">✗</span>
+                    <span v-else class="text-warning">⚠</span>
                     Line {{ err.line }}:{{ err.col }} — {{ err.message }}
                   </button>
                 </div>
               </div>
             </div>
-            <div v-if="store.validation.degraded" class="text-xs text-yellow-600 bg-yellow-50 dark:bg-yellow-950/30 rounded p-2">
+            <div v-if="store.validation.degraded" class="text-xs text-warning bg-warning/10 dark:bg-warning/20 rounded p-2">
               Server validation unavailable — L1/L2 only. Save allowed with warning.
             </div>
           </div>

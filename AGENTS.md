@@ -432,6 +432,22 @@ closes only when its P0 gate is green:
   — clear `localhost:8081` from Windows Credential Manager and Power Query's
   data-source permissions first, then enter `studio`/`s3cret` on `http://localhost:8081/xmla`.
   Without env vars the whole plane returns 503 ("server disabled").
+  **ClickHouse endpoint must also be set.** A server started without
+  `ROLAP_CLICKHOUSE_ENDPOINT` defaults to `localhost:9000`
+  (`crates/rolap-server/src/pipeline.rs`), and on Windows `localhost` resolves
+  to `::1` first — so the native client connects to whatever `[::1]:9000` is
+  (here: a host-native ClickHouse on PID 11708, *not* the Docker foodmart
+  instance) and stalls with `os error 10060`. Symptom, verified this session:
+  Excel/Power Query **connect and list cubes, dimensions, levels and measures
+  fine** (that all reads the static schema model), but **dimensions show no
+  members and measure cells stay empty**, because Members/Measure queries go
+  through the native client and every one of them faults with the 10060.
+  Fix: `set ROLAP_CLICKHOUSE_ENDPOINT=127.0.0.1:9000` before
+  `cargo run -p rolap-server` (see ADR-0010). After the restart,
+  `SELECT {[Product].[Brand].Members} ON COLUMNS FROM [Sales]` returned
+  Brand A–E and a crossjoined `[Measures].[Unit Sales]` returned live values —
+  i.e. the members and values problem was the endpoint default, not a query or
+  auth issue. `scripts/rolap-start.ps1` already sets it; a hand-start must too.
 
 Before any desktop code change, write `docs/DISCOVERY.md` answering D-01→D-15
 in `plans/DESKTOP-UI-SPEC.md` §3.2.

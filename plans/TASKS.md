@@ -50,39 +50,36 @@ in the same commit):
 file. If that matters, it needs a custom appender (or logrotate on Windows) —
 record it before building it.
 
-## 3. Excel cannot connect to rolap-server :8081 — IN PROGRESS (primary)
+## 3. Excel cannot connect to rolap-server :8081 — RESOLVED
 
-Symptom: MSOLAP "sticks" then crashes.
+Symptom progressed: first "cannot connect/crash" (auth), then "Sales and
+Products have no members" once auth worked. Two separate root causes:
 
-Diagnosis so far (evidence, not guesswork):
+1. **Credentials** — fixed. Server runs with `ROLAP_USERNAME=studio` /
+   `ROLAP_PASSWORD=s3cret` (matches `scripts/rolap-start.ps1`); Excel must send
+   Basic + `SOAPAction`, and any cached Power Query data-source permission /
+   Credential Manager entry for `localhost:8081` must be cleared or MSOLAP
+   retry-storms (~600/s) and hangs.
+2. **No members / empty measure cells** — fixed. The server defaulted to
+   `ROLAP_CLICKHOUSE_ENDPOINT=localhost:9000` (`crates/rolap-server/src/pipeline.rs`);
+   on Windows `localhost`→`::1` hits a host-native ClickHouse (PID 11708) instead
+   of the Docker foodmart instance and stalls with `os error 10060`. Schema
+   Discover rowsets read the static model and worked, so Excel *connected* and
+   listed cubes/dimensions/levels/measures — but every live query (Members,
+   Measure values) hit the native client and faulted. Restart with
+   `ROLAP_CLICKHOUSE_ENDPOINT=127.0.0.1:9000` (ADR-0010).
 
-- rolap-server **is** listening (`0.0.0.0:8081`) and its 503 "server disabled"
-  gate was the first blocker — fixed by restarting with
-  `ROLAP_USERNAME=rolap` / `ROLAP_PASSWORD=rolap`.
-- It then challenges correctly: `401` + `www-authenticate: Basic realm="rolap"`.
-- The parser is provably correct: `Authorization: Basic cm9sYXA6cm9sYXA=`
-  (=`rolap:rolap`) returns **200** on `/schema/list`.
-- Excel's side of the conversation never succeeds: the server log records
-  **~633 auth attempts in ~4 seconds** (a retry storm — this is what makes the
-  UI hang and crash) and **not one `/xmla` request ever passed auth**.
-- Conclusion: Excel is not sending `rolap`/`rolap`. Almost certainly a cached
-  or wrong credential, or the wrong auth method in MSOLAP's picker.
+Verified after the restart (via `/xmla` with `studio`/`s3cret`):
+- `SELECT {[Product].[Brand].Members} ON COLUMNS FROM [Sales]` → Brand A–E.
+- `{...} ON ROWS, {[Measures].[Unit Sales]} ON COLUMNS` → Brand A:10, B:10,
+  C:5, D:3, E:3, and `[Time].[1997]` member with values. No faults.
 
-Remaining steps:
+Diagnosis method worth reusing: MSOLAP is stateful, but the server *log* already
+records every `xmla request`/response with `body_head`, so the failing step can
+be read from the log without a proxy — grep the log for `faultstring` /
+`RequestType=` / the session's `SessionId`. The server was running manually via
+an ad-hoc batch that never set the endpoint; `scripts/rolap-start.ps1` sets all
+of `ROLAP_SERVER_PORT`, `ROLAP_CLICKHOUSE_ENDPOINT`, `ROLAP_USERNAME`,
+`ROLAP_PASSWORD`, so prefer it over a hand-start.
 
-- [ ] In Excel's data-source credentials dialog, set the method to **Basic**
-      (not Windows/Integrated) and enter user `rolap` / password `rolap`.
-- [ ] Clear cached credentials for `localhost` — Power Query
-      *Data source settings → Clear Permissions*, plus any
-      `localhost:8081` entry in Windows Credential Manager.
-- [ ] Use the full URL with the scheme: `http://localhost:8081/xmla`
-      (a missing `http://` prefix is a separate documented crash cause,
-      commit `ff3e7b4`).
-- [ ] If it still fails, capture the conversation instead of guessing:
-      `scripts/xmla-proxy.py` (logging proxy with response substitution), per
-      `AGENTS.md` § Driving the real app / Debugging XMLA clients. An XMLA
-      client is stateful, so one response in isolation cannot diagnose this.
-- [ ] Compare against the eMondrian control
-      (`scripts/test-excel-compat.ps1` / `test-workspace/scripts/excel-pivot-probe.ps1`)
-      to separate "our answer" from "Excel's behaviour with any X
-      LAP provider".
+Full record in `AGENTS.md` § Desktop UI milestones (M7).

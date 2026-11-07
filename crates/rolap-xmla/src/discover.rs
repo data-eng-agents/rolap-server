@@ -1461,7 +1461,9 @@ fn dimensions(out: &mut String, cube: &Cube) {
     field(out, "DIMENSION_CAPTION", "Measures");
     field(out, "DIMENSION_ORDINAL", "0");
     field(out, "DIMENSION_TYPE", "2");
-    field(out, "DIMENSION_CARDINALITY", "0");
+    // Non-zero like the oracle. MSOLAP only uses this for sizing; it must not
+    // depend on a live COUNT, so the level count stands in for the member count.
+    field(out, "DIMENSION_CARDINALITY", &cube.measures.len().to_string());
     field(out, "DEFAULT_HIERARCHY", "[Measures]");
     field_opt(out, "DESCRIPTION", None);
     field(out, "IS_VIRTUAL", "false");
@@ -1484,7 +1486,11 @@ fn dimensions(out: &mut String, cube: &Cube) {
         field(out, "DIMENSION_CAPTION", &d.name);
         field(out, "DIMENSION_ORDINAL", &ordinal.to_string());
         field(out, "DIMENSION_TYPE", "3");
-        field(out, "DIMENSION_CARDINALITY", "0");
+        field(
+            out,
+            "DIMENSION_CARDINALITY",
+            &(d.hierarchies.first().map_or(1, |h| h.levels.len() + 1)).to_string(),
+        );
         field(out, "DEFAULT_HIERARCHY", &format!("[{}]", d.name));
         field_opt(out, "DESCRIPTION", None);
         field(out, "IS_VIRTUAL", "false");
@@ -1495,30 +1501,109 @@ fn dimensions(out: &mut String, cube: &Cube) {
     }
 }
 
+/// Unique name of a dimension's hierarchy, in the shape the eMondrian oracle
+/// serves: the *default* (first) hierarchy collapses to the dimension's unique
+/// name (`[Product]`), and only a second hierarchy keeps the two-segment form
+/// (`[Product].[Other]`).
+///
+/// This is the join key every other rowset uses. `MDSCHEMA_DIMENSIONS`
+/// advertises `DEFAULT_HIERARCHY = [Product]`; if the hierarchies rowset names
+/// it `[Product].[Product]` instead, MSOLAP cannot resolve the dimension's
+/// default hierarchy and renders the dimension with **no members** — even
+/// though `MDSCHEMA_MEMBERS` serves rows. Power Query never asks for members in
+/// that state, which is why it showed values but no Product/Time members.
+fn hierarchy_unique_name(dimension: &str, hierarchy: &str, index: usize) -> String {
+    if index == 0 {
+        format!("[{dimension}]")
+    } else {
+        format!("[{dimension}].[{hierarchy}]")
+    }
+}
+
+/// Caption of the `(All)` member, matching the oracle's plural form
+/// (`All Products`, `All Times`, `All Customers`).
+fn all_member_name(dimension: &str) -> String {
+    format!("All {dimension}s")
+}
+
 fn hierarchies(out: &mut String, cube: &Cube) {
     out.push_str(HIERARCHIES_XSD);
-    for d in &cube.dimensions {
-        for h in &d.hierarchies {
+
+    // Measures hierarchy first (eMondrian ordinal 0, HIERARCHY_ORIGIN 6). MSOLAP
+    // builds the Measures folder from this row plus its MDSCHEMA_LEVELS row; the
+    // oracle serves both, and without them the measures dimension has no
+    // hierarchy to hang off.
+    row_open(out);
+    field(out, "CATALOG_NAME", "FoodMart");
+    field(out, "SCHEMA_NAME", "FoodMart");
+    field(out, "CUBE_NAME", &cube.name);
+    field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
+    field(out, "HIERARCHY_NAME", "Measures");
+    field(out, "HIERARCHY_UNIQUE_NAME", "[Measures]");
+    field(out, "HIERARCHY_CAPTION", "Measures");
+    field(out, "DIMENSION_TYPE", "2");
+    field(out, "HIERARCHY_CARDINALITY", &cube.measures.len().to_string());
+    if let Some(measure) = cube.measures.first() {
+        field(
+            out,
+            "DEFAULT_MEMBER",
+            &format!("[Measures].[{}]", measure.name),
+        );
+    }
+    field_opt(out, "DESCRIPTION", None);
+    field(out, "STRUCTURE", "0");
+    field(out, "IS_VIRTUAL", "false");
+    field(out, "IS_READWRITE", "false");
+    field(out, "DIMENSION_UNIQUE_SETTINGS", "0");
+    field(out, "DIMENSION_IS_VISIBLE", "true");
+    field(out, "HIERARCHY_ORDINAL", "0");
+    field(out, "DIMENSION_IS_SHARED", "true");
+    field(out, "HIERARCHY_IS_VISIBLE", "true");
+    field(out, "HIERARCHY_ORIGIN", "6");
+    field(out, "HIERARCHY_DISPLAY_FOLDER", "");
+    field(out, "CUBE_SOURCE", "1");
+    field(out, "HIERARCHY_VISIBILITY", "1");
+    field(out, "PARENT_CHILD", "false");
+    out.push_str("</row>\n");
+
+    for (ordinal, d) in cube.dimensions.iter().enumerate() {
+        for (index, h) in d.hierarchies.iter().enumerate() {
+            let unique = hierarchy_unique_name(&d.name, &h.name, index);
+            let all_member = format!("[{}].[{}]", d.name, all_member_name(&d.name));
             row_open(out);
             field(out, "CATALOG_NAME", "FoodMart");
             field(out, "SCHEMA_NAME", "FoodMart");
             field(out, "CUBE_NAME", &cube.name);
-            field(out, "DIMENSION_NAME", &d.name);
             field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", d.name));
             field(out, "HIERARCHY_NAME", &h.name);
+            field(out, "HIERARCHY_UNIQUE_NAME", &unique);
+            field(out, "HIERARCHY_CAPTION", &h.name);
+            field(out, "DIMENSION_TYPE", "3");
+            // MSOLAP only uses the cardinalities for sizing; the oracle serves a
+            // non-zero member count. We do not run a COUNT per level on every
+            // metadata request (that would make metadata depend on the database),
+            // so this is the hierarchy's level count including `(All)`.
             field(
                 out,
-                "HIERARCHY_UNIQUE_NAME",
-                &format!("[{}].[{}]", d.name, h.name),
+                "HIERARCHY_CARDINALITY",
+                &(h.levels.len() + 1).to_string(),
             );
-            field(out, "HIERARCHY_CAPTION", &h.name);
-            field(out, "HIERARCHY_ORDINAL", "0");
-            field(out, "HIERARCHY_CARDINALITY", "0");
-            field(out, "DEFAULT_HIERARCHY", "false");
+            field(out, "DEFAULT_MEMBER", &all_member);
+            field(out, "ALL_MEMBER", &all_member);
             field_opt(out, "DESCRIPTION", None);
+            field(out, "STRUCTURE", "0");
+            field(out, "IS_VIRTUAL", "false");
+            field(out, "IS_READWRITE", "false");
+            field(out, "DIMENSION_UNIQUE_SETTINGS", "0");
+            field(out, "DIMENSION_IS_VISIBLE", "true");
+            field(out, "HIERARCHY_ORDINAL", &(ordinal + 1).to_string());
+            field(out, "DIMENSION_IS_SHARED", "true");
             field(out, "HIERARCHY_IS_VISIBLE", "true");
+            field(out, "HIERARCHY_ORIGIN", "1");
             field(out, "HIERARCHY_DISPLAY_FOLDER", "");
-            field(out, "INSTANCE_SELECTION", "0");
+            field(out, "CUBE_SOURCE", "1");
+            field(out, "HIERARCHY_VISIBILITY", "1");
+            field(out, "PARENT_CHILD", "false");
             out.push_str("</row>\n");
         }
     }
@@ -1526,8 +1611,32 @@ fn hierarchies(out: &mut String, cube: &Cube) {
 
 fn levels(out: &mut String, cube: &Cube) {
     out.push_str(LEVELS_XSD);
+
+    // The Measures level the oracle serves as `[Measures].[MeasuresLevel]`.
+    row_open(out);
+    field(out, "CATALOG_NAME", "FoodMart");
+    field(out, "SCHEMA_NAME", "FoodMart");
+    field(out, "CUBE_NAME", &cube.name);
+    field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
+    field(out, "HIERARCHY_UNIQUE_NAME", "[Measures]");
+    field(out, "LEVEL_NAME", "MeasuresLevel");
+    field(out, "LEVEL_UNIQUE_NAME", "[Measures].[MeasuresLevel]");
+    field(out, "LEVEL_CAPTION", "MeasuresLevel");
+    field(out, "LEVEL_NUMBER", "0");
+    field(out, "LEVEL_CARDINALITY", &cube.measures.len().to_string());
+    field(out, "LEVEL_TYPE", "0");
+    field(out, "CUSTOM_ROLLUP_SETTINGS", "0");
+    field(out, "LEVEL_UNIQUE_SETTINGS", "0");
+    field(out, "LEVEL_IS_VISIBLE", "true");
+    field_opt(out, "DESCRIPTION", None);
+    field(out, "LEVEL_ORIGIN", "0");
+    field(out, "CUBE_SOURCE", "1");
+    field(out, "LEVEL_VISIBILITY", "1");
+    out.push_str("</row>\n");
+
     for d in &cube.dimensions {
-        for h in &d.hierarchies {
+        for (index, h) in d.hierarchies.iter().enumerate() {
+            let unique = hierarchy_unique_name(&d.name, &h.name, index);
             // Emit the "(All)" level per hierarchy, matching the eMondrian
             // oracle. The matching root member is served by members(); the
             // levels rowset must advertise it too or that member cannot be
@@ -1536,60 +1645,42 @@ fn levels(out: &mut String, cube: &Cube) {
             field(out, "CATALOG_NAME", "FoodMart");
             field(out, "SCHEMA_NAME", "FoodMart");
             field(out, "CUBE_NAME", &cube.name);
-            field(out, "DIMENSION_NAME", &d.name);
             field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", d.name));
-            field(out, "HIERARCHY_NAME", &h.name);
-            field(out, "HIERARCHY_UNIQUE_NAME", &format!("[{}].[{}]", d.name, h.name));
+            field(out, "HIERARCHY_UNIQUE_NAME", &unique);
             field(out, "LEVEL_NAME", "(All)");
-            field(out, "LEVEL_UNIQUE_NAME", &format!("[{}].[{}].[(All)]", d.name, h.name));
+            field(out, "LEVEL_UNIQUE_NAME", &format!("{unique}.[(All)]"));
             field(out, "LEVEL_CAPTION", "(All)");
             field(out, "LEVEL_NUMBER", "0");
-            field(out, "LEVEL_CARDINALITY", "0");
-            field(out, "LEVEL_TYPE", "0");
+            field(out, "LEVEL_CARDINALITY", "1");
+            field(out, "LEVEL_TYPE", "1");
             field_opt(out, "DESCRIPTION", None);
             field(out, "CUSTOM_ROLLUP_SETTINGS", "0");
             field(out, "LEVEL_UNIQUE_SETTINGS", "0");
             field(out, "LEVEL_IS_VISIBLE", "true");
-            field(out, "ORDERING", "0");
-            field(out, "DBTYPE", "130");
-            field(out, "LEVEL_NAME_SQL", "");
-            field(out, "LEVEL_KEY_SQL", "");
-            field(out, "LEVEL_UNIQUE_NAME_SQL", "");
-            field(out, "LEVEL_DBTYPE", "130");
+            field(out, "LEVEL_ORIGIN", "0");
+            field(out, "CUBE_SOURCE", "1");
+            field(out, "LEVEL_VISIBILITY", "1");
             out.push_str("</row>\n");
             for (i, l) in h.levels.iter().enumerate() {
                 row_open(out);
                 field(out, "CATALOG_NAME", "FoodMart");
                 field(out, "SCHEMA_NAME", "FoodMart");
                 field(out, "CUBE_NAME", &cube.name);
-                field(out, "DIMENSION_NAME", &d.name);
                 field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", d.name));
-                field(out, "HIERARCHY_NAME", &h.name);
-                field(
-                    out,
-                    "HIERARCHY_UNIQUE_NAME",
-                    &format!("[{}].[{}]", d.name, h.name),
-                );
+                field(out, "HIERARCHY_UNIQUE_NAME", &unique);
                 field(out, "LEVEL_NAME", &l.name);
-                field(
-                    out,
-                    "LEVEL_UNIQUE_NAME",
-                    &format!("[{}].[{}].[{}]", d.name, h.name, l.name),
-                );
+                field(out, "LEVEL_UNIQUE_NAME", &format!("{unique}.[{}]", l.name));
                 field(out, "LEVEL_CAPTION", &l.name);
                 field(out, "LEVEL_NUMBER", &(i + 1).to_string());
-                field(out, "LEVEL_CARDINALITY", "0");
+                field(out, "LEVEL_CARDINALITY", &(h.levels.len() + 1).to_string());
                 field(out, "LEVEL_TYPE", "0");
                 field_opt(out, "DESCRIPTION", None);
                 field(out, "CUSTOM_ROLLUP_SETTINGS", "0");
                 field(out, "LEVEL_UNIQUE_SETTINGS", "0");
                 field(out, "LEVEL_IS_VISIBLE", "true");
-                field(out, "ORDERING", "0");
-                field(out, "DBTYPE", "130");
-                field(out, "LEVEL_NAME_SQL", "");
-                field(out, "LEVEL_KEY_SQL", &l.column);
-                field(out, "LEVEL_UNIQUE_NAME_SQL", "");
-                field(out, "LEVEL_DBTYPE", "130");
+                field(out, "LEVEL_ORIGIN", "0");
+                field(out, "CUBE_SOURCE", "1");
+                field(out, "LEVEL_VISIBILITY", "1");
                 out.push_str("</row>\n");
             }
         }
@@ -1628,6 +1719,8 @@ async fn members(
                         // that levels() emits; CHILDREN_CARDINALITY is the
                         // number of members beneath it at the first level.
                         let children: usize = batches.iter().map(|b| b.column(0).len()).sum();
+                        let unique = hierarchy_unique_name(&dim.name, &hierarchy.name, 0);
+                        let all_name = all_member_name(&dim.name);
                         row_open(out);
                         field(out, "CATALOG_NAME", "FoodMart");
                         field(out, "SCHEMA_NAME", "FoodMart");
@@ -1635,13 +1728,13 @@ async fn members(
                         field(out, "DIMENSION_NAME", &dim.name);
                         field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
                         field(out, "HIERARCHY_NAME", &hierarchy.name);
-                        field(out, "HIERARCHY_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, hierarchy.name));
+                        field(out, "HIERARCHY_UNIQUE_NAME", &unique);
                         field(out, "LEVEL_NAME", "(All)");
-                        field(out, "LEVEL_UNIQUE_NAME", &format!("[{}].[{}].[(All)]", dim.name, hierarchy.name));
+                        field(out, "LEVEL_UNIQUE_NAME", &format!("{unique}.[(All)]"));
                         field(out, "LEVEL_NUMBER", "0");
-                        field(out, "MEMBER_NAME", &format!("All {}", dim.name));
-                        field(out, "MEMBER_UNIQUE_NAME", &format!("[{}].[{}].[(All)].[All {}]", dim.name, hierarchy.name, dim.name));
-                        field(out, "MEMBER_CAPTION", &format!("All {}", dim.name));
+                        field(out, "MEMBER_NAME", &all_name);
+                        field(out, "MEMBER_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, all_name));
+                        field(out, "MEMBER_CAPTION", &all_name);
                         field(out, "MEMBER_TYPE", "2");
                         field(out, "MEMBER_ORDINAL", "0");
                         field(out, "CHILDREN_CARDINALITY", &children.to_string());
@@ -1669,19 +1762,20 @@ async fn members(
                                 field(out, "DIMENSION_NAME", &dim.name);
                                 field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
                                 field(out, "HIERARCHY_NAME", &hierarchy.name);
-                                field(out, "HIERARCHY_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, hierarchy.name));
+                                field(out, "HIERARCHY_UNIQUE_NAME", &unique);
                                 field(out, "LEVEL_NAME", &level.name);
-                                field(out, "LEVEL_UNIQUE_NAME", &format!("[{}].[{}].[{}]", dim.name, hierarchy.name, level.name));
+                                field(out, "LEVEL_UNIQUE_NAME", &format!("{unique}.[{}]", level.name));
                                 field(out, "LEVEL_NUMBER", "1");
                                 field(out, "MEMBER_NAME", &value);
-                                field(out, "MEMBER_UNIQUE_NAME", &format!("[{}].[{}].[{}].[{}]", dim.name, hierarchy.name, level.name, value));
+                                field(out, "MEMBER_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, value));
                                 field(out, "MEMBER_CAPTION", &value);
                                 field(out, "MEMBER_TYPE", "1");
                                 field(out, "MEMBER_ORDINAL", &ordinal.to_string());
                                 field(out, "CHILDREN_CARDINALITY", "0");
                                 field(out, "PARENT_LEVEL", "0");
+                                field(out, "PARENT_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, all_name));
                                 field(out, "PARENT_COUNT", "0");
-                                field(out, "DEPTH", "0");
+                                field(out, "DEPTH", "1");
                                 field(out, "MEMBER_KEY", &value);
                                 field(out, "IS_PLACEHOLDER", "false");
                                 field(out, "IS_DATAMEMBER", "false");
@@ -1909,6 +2003,14 @@ const DIMENSIONS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XM
 </xsd:schema>
 "#;
 
+// Column list copied from the eMondrian oracle
+// (`docs/EMONDRIAN-XMLA-ROWSET-REFERENCE.md` § MDSCHEMA_HIERARCHIES). MSOLAP
+// builds `CubeDef.Dimension.Hierarchies` from these rows and resolves each
+// dimension's `MDSCHEMA_DIMENSIONS.DEFAULT_HIERARCHY` against
+// `HIERARCHY_UNIQUE_NAME`; `DEFAULT_MEMBER`/`ALL_MEMBER` are what ADOMD uses to
+// position the dimension's default member. The previous shape invented
+// `DEFAULT_HIERARCHY` (a boolean that belongs to no XMLA rowset) and omitted
+// `DEFAULT_MEMBER`/`ALL_MEMBER`, so a dimension had no usable hierarchy.
 const HIERARCHIES_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
 <xsd:element name="root">
 <xsd:complexType>
@@ -1927,23 +2029,39 @@ const HIERARCHIES_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/X
 <xsd:element sql:field="CATALOG_NAME" name="CATALOG_NAME" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="SCHEMA_NAME" name="SCHEMA_NAME" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="CUBE_NAME" name="CUBE_NAME" type="xsd:string"/>
-<xsd:element sql:field="DIMENSION_NAME" name="DIMENSION_NAME" type="xsd:string"/>
 <xsd:element sql:field="DIMENSION_UNIQUE_NAME" name="DIMENSION_UNIQUE_NAME" type="xsd:string"/>
 <xsd:element sql:field="HIERARCHY_NAME" name="HIERARCHY_NAME" type="xsd:string"/>
 <xsd:element sql:field="HIERARCHY_UNIQUE_NAME" name="HIERARCHY_UNIQUE_NAME" type="xsd:string"/>
+<xsd:element sql:field="HIERARCHY_GUID" name="HIERARCHY_GUID" type="uuid" minOccurs="0"/>
 <xsd:element sql:field="HIERARCHY_CAPTION" name="HIERARCHY_CAPTION" type="xsd:string"/>
-<xsd:element sql:field="HIERARCHY_ORDINAL" name="HIERARCHY_ORDINAL" type="xsd:unsignedInt"/>
+<xsd:element sql:field="DIMENSION_TYPE" name="DIMENSION_TYPE" type="xsd:short"/>
 <xsd:element sql:field="HIERARCHY_CARDINALITY" name="HIERARCHY_CARDINALITY" type="xsd:unsignedInt"/>
-<xsd:element sql:field="DEFAULT_HIERARCHY" name="DEFAULT_HIERARCHY" type="xsd:boolean"/>
+<xsd:element sql:field="DEFAULT_MEMBER" name="DEFAULT_MEMBER" type="xsd:string" minOccurs="0"/>
+<xsd:element sql:field="ALL_MEMBER" name="ALL_MEMBER" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="DESCRIPTION" name="DESCRIPTION" type="xsd:string" minOccurs="0"/>
+<xsd:element sql:field="STRUCTURE" name="STRUCTURE" type="xsd:short"/>
+<xsd:element sql:field="IS_VIRTUAL" name="IS_VIRTUAL" type="xsd:boolean"/>
+<xsd:element sql:field="IS_READWRITE" name="IS_READWRITE" type="xsd:boolean"/>
+<xsd:element sql:field="DIMENSION_UNIQUE_SETTINGS" name="DIMENSION_UNIQUE_SETTINGS" type="xsd:int"/>
+<xsd:element sql:field="DIMENSION_IS_VISIBLE" name="DIMENSION_IS_VISIBLE" type="xsd:boolean"/>
+<xsd:element sql:field="HIERARCHY_ORDINAL" name="HIERARCHY_ORDINAL" type="xsd:unsignedInt"/>
+<xsd:element sql:field="DIMENSION_IS_SHARED" name="DIMENSION_IS_SHARED" type="xsd:boolean"/>
 <xsd:element sql:field="HIERARCHY_IS_VISIBLE" name="HIERARCHY_IS_VISIBLE" type="xsd:boolean"/>
+<xsd:element sql:field="HIERARCHY_ORIGIN" name="HIERARCHY_ORIGIN" type="xsd:unsignedShort" minOccurs="0"/>
 <xsd:element sql:field="HIERARCHY_DISPLAY_FOLDER" name="HIERARCHY_DISPLAY_FOLDER" type="xsd:string" minOccurs="0"/>
-<xsd:element sql:field="INSTANCE_SELECTION" name="INSTANCE_SELECTION" type="xsd:unsignedInt"/>
+<xsd:element sql:field="CUBE_SOURCE" name="CUBE_SOURCE" type="xsd:unsignedShort" minOccurs="0"/>
+<xsd:element sql:field="HIERARCHY_VISIBILITY" name="HIERARCHY_VISIBILITY" type="xsd:unsignedShort" minOccurs="0"/>
+<xsd:element sql:field="PARENT_CHILD" name="PARENT_CHILD" type="xsd:boolean" minOccurs="0"/>
+<xsd:element sql:field="LEVELS" name="LEVELS" minOccurs="0"/>
 </xsd:sequence>
 </xsd:complexType>
 </xsd:schema>
 "#;
 
+// Column list copied from the eMondrian oracle
+// (`docs/EMONDRIAN-XMLA-ROWSET-REFERENCE.md` § MDSCHEMA_LEVELS). MSOLAP joins
+// `MDSCHEMA_MEMBERS.LEVEL_UNIQUE_NAME` to `LEVEL_UNIQUE_NAME` here, so both must
+// be emitted from the same helper — a divergence renders the dimension empty.
 const LEVELS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
 <xsd:element name="root">
 <xsd:complexType>
@@ -1962,26 +2080,22 @@ const LEVELS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSch
 <xsd:element sql:field="CATALOG_NAME" name="CATALOG_NAME" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="SCHEMA_NAME" name="SCHEMA_NAME" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="CUBE_NAME" name="CUBE_NAME" type="xsd:string"/>
-<xsd:element sql:field="DIMENSION_NAME" name="DIMENSION_NAME" type="xsd:string"/>
 <xsd:element sql:field="DIMENSION_UNIQUE_NAME" name="DIMENSION_UNIQUE_NAME" type="xsd:string"/>
-<xsd:element sql:field="HIERARCHY_NAME" name="HIERARCHY_NAME" type="xsd:string"/>
 <xsd:element sql:field="HIERARCHY_UNIQUE_NAME" name="HIERARCHY_UNIQUE_NAME" type="xsd:string"/>
 <xsd:element sql:field="LEVEL_NAME" name="LEVEL_NAME" type="xsd:string"/>
 <xsd:element sql:field="LEVEL_UNIQUE_NAME" name="LEVEL_UNIQUE_NAME" type="xsd:string"/>
+<xsd:element sql:field="LEVEL_GUID" name="LEVEL_GUID" type="uuid" minOccurs="0"/>
 <xsd:element sql:field="LEVEL_CAPTION" name="LEVEL_CAPTION" type="xsd:string"/>
 <xsd:element sql:field="LEVEL_NUMBER" name="LEVEL_NUMBER" type="xsd:unsignedInt"/>
 <xsd:element sql:field="LEVEL_CARDINALITY" name="LEVEL_CARDINALITY" type="xsd:unsignedInt"/>
-<xsd:element sql:field="LEVEL_TYPE" name="LEVEL_TYPE" type="xsd:unsignedInt"/>
-<xsd:element sql:field="DESCRIPTION" name="DESCRIPTION" type="xsd:string" minOccurs="0"/>
-<xsd:element sql:field="CUSTOM_ROLLUP_SETTINGS" name="CUSTOM_ROLLUP_SETTINGS" type="xsd:unsignedInt"/>
-<xsd:element sql:field="LEVEL_UNIQUE_SETTINGS" name="LEVEL_UNIQUE_SETTINGS" type="xsd:unsignedInt"/>
+<xsd:element sql:field="LEVEL_TYPE" name="LEVEL_TYPE" type="xsd:int"/>
+<xsd:element sql:field="CUSTOM_ROLLUP_SETTINGS" name="CUSTOM_ROLLUP_SETTINGS" type="xsd:int"/>
+<xsd:element sql:field="LEVEL_UNIQUE_SETTINGS" name="LEVEL_UNIQUE_SETTINGS" type="xsd:int"/>
 <xsd:element sql:field="LEVEL_IS_VISIBLE" name="LEVEL_IS_VISIBLE" type="xsd:boolean"/>
-<xsd:element sql:field="ORDERING" name="ORDERING" type="xsd:unsignedInt"/>
-<xsd:element sql:field="DBTYPE" name="DBTYPE" type="xsd:unsignedShort"/>
-<xsd:element sql:field="LEVEL_NAME_SQL" name="LEVEL_NAME_SQL" type="xsd:string"/>
-<xsd:element sql:field="LEVEL_KEY_SQL" name="LEVEL_KEY_SQL" type="xsd:string"/>
-<xsd:element sql:field="LEVEL_UNIQUE_NAME_SQL" name="LEVEL_UNIQUE_NAME_SQL" type="xsd:string"/>
-<xsd:element sql:field="LEVEL_DBTYPE" name="LEVEL_DBTYPE" type="xsd:unsignedShort"/>
+<xsd:element sql:field="DESCRIPTION" name="DESCRIPTION" type="xsd:string" minOccurs="0"/>
+<xsd:element sql:field="LEVEL_ORIGIN" name="LEVEL_ORIGIN" type="xsd:unsignedShort" minOccurs="0"/>
+<xsd:element sql:field="CUBE_SOURCE" name="CUBE_SOURCE" type="xsd:unsignedShort" minOccurs="0"/>
+<xsd:element sql:field="LEVEL_VISIBILITY" name="LEVEL_VISIBILITY" type="xsd:unsignedShort" minOccurs="0"/>
 </xsd:sequence>
 </xsd:complexType>
 </xsd:schema>
@@ -2019,6 +2133,7 @@ const MEMBERS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSc
 <xsd:element sql:field="MEMBER_ORDINAL" name="MEMBER_ORDINAL" type="xsd:unsignedInt"/>
 <xsd:element sql:field="CHILDREN_CARDINALITY" name="CHILDREN_CARDINALITY" type="xsd:unsignedInt"/>
 <xsd:element sql:field="PARENT_LEVEL" name="PARENT_LEVEL" type="xsd:unsignedInt"/>
+<xsd:element sql:field="PARENT_UNIQUE_NAME" name="PARENT_UNIQUE_NAME" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="PARENT_COUNT" name="PARENT_COUNT" type="xsd:unsignedInt"/>
 <xsd:element sql:field="DEPTH" name="DEPTH" type="xsd:unsignedInt"/>
 <xsd:element sql:field="MEMBER_KEY" name="MEMBER_KEY" type="xsd:string"/>
@@ -2858,22 +2973,108 @@ mod tests {
 
     #[tokio::test]
     async fn hierarchies_and_levels_rowsets() {
-        let h = rowset_mc(&model(), "MDSCHEMA_HIERARCHIES", &[("CUBE_NAME", "Sales")]).await.unwrap();
+        let h = rowset_mc(&model(), "MDSCHEMA_HIERARCHIES", &[("CUBE_NAME", "Sales")])
+            .await
+            .unwrap();
         assert!(
             h.contains("<HIERARCHY_NAME>Calendar</HIERARCHY_NAME>"),
             "{h}"
         );
+        // A default hierarchy carries the *dimension's* unique name, as the
+        // eMondrian oracle does — not `[Time].[Calendar]`.
         assert!(
-            h.contains("<HIERARCHY_UNIQUE_NAME>[Time].[Calendar]</HIERARCHY_UNIQUE_NAME>"),
+            h.contains("<HIERARCHY_UNIQUE_NAME>[Time]</HIERARCHY_UNIQUE_NAME>"),
             "{h}"
         );
-        let l = rowset_mc(&model(), "MDSCHEMA_LEVELS", &[("CUBE_NAME", "Sales")]).await.unwrap();
+        assert!(
+            h.contains("<DEFAULT_MEMBER>[Time].[All Times]</DEFAULT_MEMBER>"),
+            "{h}"
+        );
+        assert!(
+            h.contains("<ALL_MEMBER>[Time].[All Times]</ALL_MEMBER>"),
+            "{h}"
+        );
+        // The Measures hierarchy is part of the oracle's answer.
+        assert!(
+            h.contains("<HIERARCHY_UNIQUE_NAME>[Measures]</HIERARCHY_UNIQUE_NAME>"),
+            "{h}"
+        );
+        assert!(
+            h.contains("<DEFAULT_MEMBER>[Measures].[Unit Sales]</DEFAULT_MEMBER>"),
+            "{h}"
+        );
+
+        let l = rowset_mc(&model(), "MDSCHEMA_LEVELS", &[("CUBE_NAME", "Sales")])
+            .await
+            .unwrap();
         assert!(l.contains("<LEVEL_NAME>Year</LEVEL_NAME>"), "{l}");
         assert!(
-            l.contains("<LEVEL_UNIQUE_NAME>[Time].[Calendar].[Year]</LEVEL_UNIQUE_NAME>"),
+            l.contains("<LEVEL_UNIQUE_NAME>[Time].[Year]</LEVEL_UNIQUE_NAME>"),
             "{l}"
         );
-        assert!(l.contains("<LEVEL_KEY_SQL>the_year</LEVEL_KEY_SQL>"), "{l}");
+        assert!(
+            l.contains("<LEVEL_UNIQUE_NAME>[Time].[(All)]</LEVEL_UNIQUE_NAME>"),
+            "{l}"
+        );
+        assert!(
+            l.contains("<LEVEL_UNIQUE_NAME>[Measures].[MeasuresLevel]</LEVEL_UNIQUE_NAME>"),
+            "{l}"
+        );
+    }
+
+    /// The failure that survived the bracketing fix: MSOLAP resolves a
+    /// dimension's `MDSCHEMA_DIMENSIONS.DEFAULT_HIERARCHY` against
+    /// `MDSCHEMA_HIERARCHIES.HIERARCHY_UNIQUE_NAME`, and Power Query then builds
+    /// the dimension tree from `MDSCHEMA_LEVELS` rows whose
+    /// `HIERARCHY_UNIQUE_NAME` matches. The server used to advertise
+    /// `DEFAULT_HIERARCHY=[Product]` while every hierarchy/level said
+    /// `[Product].[Product]`, so the dimension resolved to no hierarchy and no
+    /// members — and Power Query stopped after metadata discovery instead of
+    /// asking for members. This pins the three rowsets to one naming scheme.
+    #[tokio::test]
+    async fn default_hierarchy_resolves_across_dimensions_hierarchies_and_levels() {
+        let dims = rowset_mc(&model(), "MDSCHEMA_DIMENSIONS", &[("CUBE_NAME", "Sales")])
+            .await
+            .unwrap();
+        let hiers = rowset_mc(&model(), "MDSCHEMA_HIERARCHIES", &[("CUBE_NAME", "Sales")])
+            .await
+            .unwrap();
+        let levels = rowset_mc(&model(), "MDSCHEMA_LEVELS", &[("CUBE_NAME", "Sales")])
+            .await
+            .unwrap();
+
+        for dim in ["Product", "Time", "Store"] {
+            let default_hierarchy = format!("<DEFAULT_HIERARCHY>[{dim}]</DEFAULT_HIERARCHY>");
+            assert!(
+                dims.contains(&default_hierarchy),
+                "dimensions must advertise {dim}'s default hierarchy: {dims}"
+            );
+            assert!(
+                hiers.contains(&format!(
+                    "<HIERARCHY_UNIQUE_NAME>[{dim}]</HIERARCHY_UNIQUE_NAME>"
+                )),
+                "hierarchies must serve the default hierarchy name MSOLAP resolves: {hiers}"
+            );
+            assert!(
+                levels.contains(&format!(
+                    "<HIERARCHY_UNIQUE_NAME>[{dim}]</HIERARCHY_UNIQUE_NAME>"
+                )),
+                "levels must join to the same hierarchy: {levels}"
+            );
+        }
+
+        // Two-segment level names, matching the oracle (`[Product].[Product
+        // Family]`, not `[Product].[Product].[Product Family]`).
+        assert!(
+            levels.contains(
+                "<LEVEL_UNIQUE_NAME>[Product].[Product Family]</LEVEL_UNIQUE_NAME>"
+            ),
+            "{levels}"
+        );
+        assert!(
+            !levels.contains("[Product].[Product].["),
+            "level names must not repeat the hierarchy segment: {levels}"
+        );
     }
 
     /// ClickHouse types String columns as `Binary` in Arrow output, which is
@@ -2901,17 +3102,33 @@ mod tests {
             );
             assert!(
                 xml.contains(&format!(
-                    "<MEMBER_UNIQUE_NAME>[Product].[Product].[Product Family].[{name}]</MEMBER_UNIQUE_NAME>"
+                    "<MEMBER_UNIQUE_NAME>[Product].[{name}]</MEMBER_UNIQUE_NAME>"
                 )),
                 "bracketed member unique name {name} missing: {xml}"
             );
         }
         // The (All) root member and the two columns added to match the oracle.
-        assert!(xml.contains("<MEMBER_NAME>All Product</MEMBER_NAME>"), "{xml}");
+        assert!(
+            xml.contains("<MEMBER_NAME>All Products</MEMBER_NAME>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<MEMBER_UNIQUE_NAME>[Product].[All Products]</MEMBER_UNIQUE_NAME>"),
+            "{xml}"
+        );
         assert!(xml.contains("<MEMBER_TYPE>2</MEMBER_TYPE>"), "{xml}");
-        assert!(xml.contains("<CHILDREN_CARDINALITY>3</CHILDREN_CARDINALITY>"), "{xml}");
+        assert!(
+            xml.contains("<CHILDREN_CARDINALITY>3</CHILDREN_CARDINALITY>"),
+            "{xml}"
+        );
         assert!(xml.contains("<PARENT_COUNT>0</PARENT_COUNT>"), "{xml}");
         assert!(xml.contains("<DEPTH>0</DEPTH>"), "{xml}");
+        // Leaf members sit one level below the root and name it as their parent.
+        assert!(
+            xml.contains("<PARENT_UNIQUE_NAME>[Product].[All Products]</PARENT_UNIQUE_NAME>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<DEPTH>1</DEPTH>"), "{xml}");
     }
 
     /// MSOLAP/Power Query join `MDSCHEMA_MEMBERS` to `MDSCHEMA_LEVELS`
@@ -2935,10 +3152,7 @@ mod tests {
             .await
             .expect("MDSCHEMA_LEVELS answered");
 
-        for level_uname in [
-            "[Product].[Product].[(All)]",
-            "[Product].[Product].[Product Family]",
-        ] {
+        for level_uname in ["[Product].[(All)]", "[Product].[Product Family]"] {
             assert!(
                 levels.contains(&format!("<LEVEL_UNIQUE_NAME>{level_uname}</LEVEL_UNIQUE_NAME>")),
                 "levels rowset must advertise {level_uname} fully bracketed: {levels}"

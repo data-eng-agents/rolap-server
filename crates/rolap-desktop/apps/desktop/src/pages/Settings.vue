@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { Server, Database, Save, RefreshCw, Trash2, FolderOpen } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -34,6 +34,21 @@ const dbLoading = ref(false)
 const databases = ref<string[]>([])
 const activeDb = ref('')
 const hasServerCredentials = ref(false)
+
+/**
+ * What an empty credential box means.
+ *
+ * `get_server_settings` never returns the secret - it only says one is stored
+ * (`has_credentials`) - so the boxes are always blank on load. The old copy
+ * said "leave empty if the server has none" in both states, which reads as
+ * "this app has no credentials" even while the header says Connected and the
+ * control plane answers. Blank means *keep the saved pair*, not *unset it*.
+ */
+const credentialsPlaceholder = computed(() =>
+  hasServerCredentials.value
+    ? 'saved — leave blank to keep it'
+    : 'leave empty if the server has none',
+)
 const connectionError = ref<string | null>(null)
 const queriesExecuted = ref(0)
 const version = ref('')
@@ -236,7 +251,7 @@ watch([version, backend], syncBreadcrumbs)
       <p class="text-muted-foreground">The XMLA endpoint this app talks to.</p>
     </div>
 
-    <div class="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">
+    <div class="grid grid-cols-1 gap-6 xl:grid-cols-2">
     <Card>
       <div class="p-4 border-b flex items-center gap-2">
         <Server class="h-5 w-5 text-primary" />
@@ -261,7 +276,7 @@ watch([version, backend], syncBreadcrumbs)
               v-model="serverUser"
               type="text"
               autocomplete="off"
-              placeholder="leave empty if the server has none"
+              :placeholder="credentialsPlaceholder"
             />
           </div>
           <div class="space-y-2">
@@ -271,7 +286,7 @@ watch([version, backend], syncBreadcrumbs)
               v-model="serverPassword"
               type="password"
               autocomplete="off"
-              placeholder="leave empty if the server has none"
+              :placeholder="credentialsPlaceholder"
             />
           </div>
         </div>

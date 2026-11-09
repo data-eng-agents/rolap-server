@@ -40,6 +40,26 @@ const search = ref('')
  */
 const localNodes = ref<ExplorerNode[]>([])
 
+/**
+ * Which branches are open, by node id.
+ *
+ * This used to live in each ExplorerTreeNode's own `ref`, which lost it in two
+ * user-visible ways: `filterBySearch` returns clones (and an empty list for a
+ * term that matches nothing), so searching then clearing collapsed the whole
+ * tree; and a match inside a collapsed branch could never be revealed, because
+ * the clone carried no expansion state of its own.
+ */
+const expandedIds = ref<Set<string>>(new Set())
+
+const searching = computed(() => search.value.trim() !== '')
+
+const toggleExpanded = (id: string) => {
+  const next = new Set(expandedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedIds.value = next
+}
+
 // Props-driven mode: a caller that supplies nodes owns the tree.
 watch(
   () => props.nodes,
@@ -228,10 +248,13 @@ const sortedCount = computed(() =>
         <ExplorerTreeNode
           :node="node"
           :depth="0"
+          :expanded-ids="expandedIds"
+          :force-expand="searching"
           @toggle="toggleNode"
           @sort="toggleSort"
           @pivot="togglePivotNode"
           @move="moveNode"
+          @expand="toggleExpanded"
         />
       </div>
       <div v-if="filtered.length === 0" class="p-3 text-xs text-muted-foreground text-center">

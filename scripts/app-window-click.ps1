@@ -3,6 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File scripts/app-window-click.ps1 -X 322 -Y 572
 #   powershell -ExecutionPolicy Bypass -File scripts/app-window-click.ps1 -X 322 -Y 572 -Pin -Width 1216 -Height 839
 #   powershell -ExecutionPolicy Bypass -File scripts/app-window-click.ps1 -TypeText "sales_cube.yaml"
+#   powershell -ExecutionPolicy Bypass -File scripts/app-window-click.ps1 -Handle 133296 -X 900 -Y 192
 #
 # Why this script exists: the Tauri window resizes itself between captures (a
 # `GetWindowRect` taken before a screenshot can describe a different geometry
@@ -13,6 +14,11 @@
 #
 # `-Pin` also makes the capture reproducible: pair it with
 # `scripts/capture-app-window.ps1` and the screenshots line up pixel for pixel.
+#
+# The window is resolved by scripts/lib/app-window.ps1, not by
+# `(Get-Process).MainWindowHandle`: with WebView2 that value can point at a
+# stale sibling window, which once made this script report "window: 0,0 16x16"
+# while clicking at coordinates the app never saw.
 param(
     [int]$X,
     [int]$Y,
@@ -20,7 +26,8 @@ param(
     [int]$Width = 1216,
     [int]$Height = 839,
     [string]$TypeText,
-    [int]$SettleMs = 800
+    [int]$SettleMs = 800,
+    [long]$Handle = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,10 +53,12 @@ public class AppWin {
 "@
 
 [AppWin]::SetProcessDPIAware() | Out-Null
+. "$PSScriptRoot\lib\app-window.ps1"
 
-$proc = Get-Process -Name 'rolap-desktop' -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $proc) { throw 'rolap-desktop is not running. Start it with scripts/rolap-start.ps1 or crates/rolap-desktop/scripts/run-desktop.ps1.' }
-$h = $proc.MainWindowHandle
+# Un-minimize (and pick the real frame) before anything else; without this the
+# rect below can belong to a window the user cannot see.
+$win = Get-AppWindow -ProcessName 'rolap-desktop' -Handle $Handle -Restore
+$h = $win.Handle
 
 # Focus first; a click delivered to an unfocused window is swallowed by its
 # first focus-gaining message.
@@ -71,7 +80,7 @@ Start-Sleep -Milliseconds 300
 
 $r = New-Object AppWin+RECT
 [AppWin]::GetWindowRect($h, [ref]$r) | Out-Null
-Write-Host "window: $($r.Left),$($r.Top) $($r.Right - $r.Left)x$($r.Bottom - $r.Top)"
+Write-Host "window: $($r.Left),$($r.Top) $($r.Right - $r.Left)x$($r.Bottom - $r.Top) hwnd=$h '$($win.Title)'"
 
 if ($TypeText) {
     Add-Type -AssemblyName System.Windows.Forms

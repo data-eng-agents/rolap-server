@@ -28,7 +28,7 @@ async function openExplorer(page: Page) {
 
 /** Expands the single cube node the fixture model declares. */
 async function expandCube(page: Page, name = 'sales') {
-  await page.getByRole('button', { name: `Toggle ${name}` }).click()
+  await page.getByRole('button', { name: `Toggle ${name}`, exact: true }).click()
 }
 
 test('renders the loaded cube instead of the empty state', async ({ page }) => {
@@ -48,11 +48,17 @@ test('expands a cube into dimensions, hierarchies and levels', async ({ page }) 
   await openExplorer(page)
   await expandCube(page)
 
+  // Four levels deep: cube -> dimension -> hierarchy -> level. `store` is the
+  // model's dimension name, `Store` the hierarchy inside it, so each branch is
+  // a separate click; collapsing is the default.
   await expect(page.getByText('store', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Toggle store', exact: true }).click()
   await expect(page.getByText('Store', { exact: true })).toBeVisible()
 
-  // A level is a leaf; expanding its hierarchy reveals it with its column.
-  await page.getByRole('button', { name: 'Toggle Store' }).click()
+  // `exact` matters twice over here: the accessible-name match is a substring
+  // *and* case-insensitive, so plain 'Toggle Store' resolves to both the
+  // dimension and the hierarchy.
+  await page.getByRole('button', { name: 'Toggle Store', exact: true }).click()
   await expect(page.getByText('Store Name', { exact: true })).toBeVisible()
   await expect(page.getByText('store_name', { exact: true })).toBeVisible()
 })
@@ -68,9 +74,15 @@ test('lists measures alongside the dimensions', async ({ page }) => {
   await expect(page.getByText('net_amount', { exact: true })).toBeVisible()
 })
 
-test('search filters the tree without losing the ancestors of a match', async ({ page }) => {
+test('search reveals matches in collapsed branches and preserves expansion', async ({ page }) => {
   await openExplorer(page)
   await expandCube(page)
+  await expect(page.getByText('sales_amount', { exact: true })).toBeVisible()
+
+  // Collapse the cube: a search must still reach a descendant, because the
+  // ancestors of a match are opened for the duration of the search.
+  await expandCube(page)
+  await expect(page.getByText('sales_amount', { exact: true })).toHaveCount(0)
 
   await page.getByPlaceholder('Search model…').fill('freight')
 
@@ -84,8 +96,14 @@ test('search filters the tree without losing the ancestors of a match', async ({
   await page.getByPlaceholder('Search model…').fill('no-such-column')
   await expect(page.getByText('No matches.')).toBeVisible()
 
-  // Clearing the search restores the full tree.
+  // Clearing restores the tree *and* the collapsed state the user left it in:
+  // filtering unmounts the rows, so expansion cannot live in the row.
   await page.getByRole('button', { name: 'Clear search' }).click()
+  await expect(page.getByText('sales', { exact: true })).toBeVisible()
+  await expect(page.getByText('sales_amount', { exact: true })).toHaveCount(0)
+
+  // Expanding still works after the round trip.
+  await expandCube(page)
   await expect(page.getByText('sales_amount', { exact: true })).toBeVisible()
 })
 
@@ -93,15 +111,19 @@ test('checking a measure marks it checked for the query builder', async ({ page 
   await openExplorer(page)
   await expandCube(page)
 
-  await page.getByRole('button', { name: 'Check sales_amount' }).click()
-  await expect(page.getByRole('button', { name: 'Uncheck sales_amount' })).toBeVisible()
+  await page.getByRole('button', { name: 'Check sales_amount', exact: true }).click()
+  await expect(
+    page.getByRole('button', { name: 'Uncheck sales_amount', exact: true }),
+  ).toBeVisible()
 
   // Checking a measure makes the cube itself indeterminate, which is the
-  // tri-state a user reads as "something below me is selected".
-  await expect(page.getByRole('button', { name: 'Check sales' })).toHaveAttribute(
-    'aria-checked',
-    'mixed',
-  )
+  // tri-state a user reads as "something below me is selected". `exact` is
+  // required: Playwright's accessible-name match is a substring by default, so
+  // "Check sales" also matched "Uncheck sales_amount" and the assertion failed
+  // in strict mode.
+  await expect(
+    page.getByRole('button', { name: 'Check sales', exact: true }),
+  ).toHaveAttribute('aria-checked', 'mixed')
 
   await assertJourneyInvariants(page)
 })

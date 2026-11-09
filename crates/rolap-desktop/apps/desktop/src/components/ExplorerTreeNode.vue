@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import {
   ChevronRight, ChevronDown, Hash, Database, GitBranch, FileText,
   SortAsc, SortDesc, PieChart, ArrowUp, ArrowDown,
@@ -13,6 +13,10 @@ import {
 const props = defineProps<{
   node: ExplorerNode
   depth: number
+  /** Ids of branches the owner currently has open. */
+  expandedIds: Set<string>
+  /** True while a search is active: every kept branch opens so the match is visible. */
+  forceExpand: boolean
 }>()
 
 const emit = defineEmits<{
@@ -20,9 +24,19 @@ const emit = defineEmits<{
   sort: [node: ExplorerNode]
   pivot: [node: ExplorerNode]
   move: [id: string, delta: number]
+  expand: [id: string]
 }>()
 
-const expanded = ref(false)
+/**
+ * Expansion is owned by the tree, not by this row.
+ *
+ * A local `ref(false)` here was reset whenever the row unmounted - which is
+ * every keystroke in the search box, because `filterBySearch` rebuilds the
+ * list (and empties it for a term that matches nothing).
+ */
+const expanded = computed(
+  () => props.forceExpand || props.expandedIds.has(props.node.id),
+)
 
 const isLeaf = () => props.node.children.length === 0
 
@@ -65,7 +79,7 @@ const checkboxState = computed(() => {
     <!-- Expand toggle (branch nodes only) -->
     <button
       v-if="!isLeaf()"
-      @click.stop="expanded = !expanded"
+      @click.stop="emit('expand', props.node.id)"
       class="p-0.5 rounded hover:bg-accent transition-colors"
       :aria-label="`Toggle ${props.node.label}`"
     >
@@ -169,10 +183,13 @@ const checkboxState = computed(() => {
       :key="child.id"
       :node="child"
       :depth="props.depth + 1"
+      :expanded-ids="props.expandedIds"
+      :force-expand="props.forceExpand"
       @toggle="emit('toggle', $event)"
       @sort="emit('sort', $event)"
       @pivot="emit('pivot', $event)"
       @move="(id, delta) => emit('move', id, delta)"
+      @expand="emit('expand', $event)"
     />
   </div>
 </template>

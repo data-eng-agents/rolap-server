@@ -696,6 +696,13 @@ Two traps these scripts exist to kill, both observed here:
   tool call and a click issued in the next disagree. Pin it, then act, then
   capture — in one command — or take the coordinates from a capture whose
   geometry you just asserted.
+- `.NET MainWindowHandle` is not a reliable handle here: it can return a stale,
+  titleless sibling process window, which produced black or 16x16 captures.
+  Both scripts now resolve the window through `scripts/lib/app-window.ps1`
+  (`Get-AppWindow`), which ranks candidates by PID and by visible /
+  non-minimized / titled, restores only a minimized window, and accepts an
+  explicit `-Handle`. Keep that resolver in one place: two copies is how the
+  click script and the capture script drifted apart before.
 
 **The WebView's DOM is not exposed to UIA.** The accessibility tree for
 `rolap-desktop` is generic `region` nodes with no buttons, labels or text, so

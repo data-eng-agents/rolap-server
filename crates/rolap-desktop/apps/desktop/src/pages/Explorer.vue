@@ -32,7 +32,7 @@ const onChange = (_nodes: unknown[]) => {
     <div class="flex items-center justify-between">
       <h1 class="text-lg font-semibold tracking-tight">Data Explorer</h1>
       <p class="text-sm text-muted-foreground">
-        Cubes · dimensions · hierarchies · levels · measures
+        cubes · dimensions · hierarchies · levels · measures
       </p>
     </div>
 

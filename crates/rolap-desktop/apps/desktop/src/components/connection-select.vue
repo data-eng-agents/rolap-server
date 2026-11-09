@@ -28,8 +28,7 @@ const manage = () => {
 <template>
   <DropdownMenu>
     <DropdownMenuTrigger as-child>
-      <button
-        class="flex h-9 items-center gap-2 rounded-md border border-input bg-background px-3 text-sm transition-colors hover:bg-accent"
+      <button class="flex h-7 items-center gap-1.5 rounded-md border bg-surface px-2 text-xs transition-colors hover:bg-accent"
         :title="connStore.activeConnection ? `${connStore.activeConnection.host}:${connStore.activeConnection.port}/${connStore.activeConnection.database}` : 'No connection'"
       >
         <span class="h-1.5 w-1.5 flex-shrink-0 rounded-full" :class="connStore.activeConnection ? 'bg-success' : 'bg-fg-disabled'" />

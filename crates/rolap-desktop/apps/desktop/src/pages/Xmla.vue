@@ -72,7 +72,7 @@ onMounted(async () => {
   <div class="space-y-4">
     <div class="flex items-center justify-between gap-4 flex-wrap">
       <div>
-        <h1 class="text-2xl font-bold tracking-tight">XMLA Studio</h1>
+        <h1 class="text-lg font-semibold tracking-tight">XMLA Studio</h1>
         <p class="text-sm text-muted-foreground">Protocol · Schema · Cube model</p>
       </div>
       <div class="flex items-center gap-2">

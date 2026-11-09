@@ -1,5 +1,10 @@
 # PLAN.md — Phase 3 closeout: Excel → ClickHouse, live
 
+> **Archived 2026-11-09.** The query path and the Excel pivot are live; T1–T3
+> and T5–T7 are done. The remaining acceptance work (T4, T8) lives in
+> [`Task-List.md`](../../Task-List.md) under "Active — Phase 3 closeout". This
+> file is kept for the reasoning and the ordered history, not as a live list.
+
 This is the actionable work list for **finishing** Phase 3 (`docs/ROADMAP.md`,
 `SPEC.md`). The query path itself is built; what is missing is the proof that
 a real Excel PivotTable can drive it against ClickHouse, plus the governance

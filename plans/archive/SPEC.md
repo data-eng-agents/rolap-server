@@ -1,8 +1,13 @@
 # SPEC.md — What "done" means for Phase 3 (ClickHouse execution, the MVP)
 
+> **Archived 2026-11-09.** Remaining acceptance work lives in
+> [`Task-List.md`](../../Task-List.md). This file is kept for the acceptance
+> criteria and the historical status table; §3.1 has not been re-verified since
+> 2026-10-23.
+
 Scope: Phase 3 of `docs/ROADMAP.md` — the full query path from MDX to a
 live Excel PivotTable over ClickHouse, plus DuckDB as second compiler
-target. It does **not** redefine v1 — see [`docs/SPEC.md`](docs/SPEC.md)
+target. It does **not** redefine v1 — see [`docs/SPEC.md`](../../docs/SPEC.md)
 for the product scope. Companion plan: [`PLAN.md`](PLAN.md).
 
 ## 1. Functional requirements

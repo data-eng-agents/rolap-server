@@ -35,18 +35,30 @@ const pendingPath = ref<string | null>(null)
  * (e.g. a ref dimension whose owning schema is not loaded), which we surface
  * rather than silently dropping.
  */
+/**
+ * The wire shape `get_cube_graph` actually returns: snake_case keys, with each
+ * cube's dimensions nested inside it and joins hanging off the dimension.
+ *
+ * This used to be declared camelCase (`factTable`) with top-level
+ * `dimensions`/`edges`, which the command never sends - so the summary showed
+ * no fact table and "0 dimension(s) / 0 join(s)" against a healthy server,
+ * while the e2e suite passed against a mock that matched the wrong interface.
+ */
 interface ModelCube {
-  id?: string
   name?: string
-  factTable?: string
+  description?: string | null
+  datasource?: string
+  fact_table?: string
   grain?: string
+  source_file?: string
   measures?: Array<{ name?: string }>
+  dimensions?: ModelDim[]
 }
 interface ModelDim {
-  id?: string
   name?: string
-  table?: string
-  ref?: string
+  table?: string | null
+  ref?: string | null
+  join?: { fact_column?: string; dim_column?: string; relationship?: string } | null
 }
 
 const modelLoading = ref(false)
@@ -71,9 +83,15 @@ const loadModel = async (path: string | null | undefined) => {
       edges?: unknown[]
       notes?: Array<{ message: string }>
     }>('get_cube_graph', { path })
-    modelCubes.value = graph.cubes ?? []
-    modelDims.value = graph.dimensions ?? []
-    modelJoins.value = (graph.edges ?? []).length
+    const cubes = graph.cubes ?? []
+    modelCubes.value = cubes
+    // Dimensions and joins live inside each cube. The old top-level
+    // `dimensions`/`edges` were never sent, so these counters read 0 no matter
+    // what was loaded.
+    const cubeDims = cubes.flatMap((cube) => cube.dimensions ?? [])
+    modelDims.value = [...cubeDims, ...(graph.dimensions ?? [])]
+    modelJoins.value =
+      cubeDims.filter((dim) => dim.join).length + (graph.edges ?? []).length
     const notes = (graph.notes ?? []).map((n) => n.message).filter(Boolean)
     modelNote.value = notes.length ? notes.join(' · ') : null
   } catch (e: any) {
@@ -325,7 +343,7 @@ onUnmounted(() => {
     <SchemaPanel />
     <div class="flex items-center justify-between">
       <div>
-        <h1 class="text-2xl font-bold tracking-tight">Schema Studio</h1>
+        <h1 class="text-lg font-semibold tracking-tight">Schema Studio</h1>
         <p class="text-sm text-muted-foreground">Model · Validate · Archive · Deploy</p>
       </div>
       <div class="flex items-center gap-2">
@@ -380,11 +398,11 @@ onUnmounted(() => {
       </div>
 
       <div v-if="modelCubes.length || modelNote" class="mt-3 pt-3 border-t space-y-1.5">
-        <div v-for="c in modelCubes" :key="c.id ?? c.name" class="flex items-start gap-2 text-xs">
+        <div v-for="c in modelCubes" :key="c.name" class="flex items-start gap-2 text-xs">
           <Box class="h-3.5 w-3.5 mt-0.5 text-muted-foreground flex-shrink-0" />
           <div class="min-w-0">
             <span class="font-medium">{{ c.name }}</span>
-            <span class="text-muted-foreground font-mono ml-1.5">{{ c.factTable }}</span>
+            <span class="text-muted-foreground font-mono ml-1.5">{{ c.fact_table }}</span>
             <span v-if="c.grain" class="text-muted-foreground ml-1.5">grain: {{ c.grain }}</span>
             <span v-if="c.measures?.length" class="text-muted-foreground ml-1.5">
               {{ c.measures.length }} measure(s)

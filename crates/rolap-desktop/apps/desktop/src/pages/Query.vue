@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp } from '@lucide/vue'
-import { createColumnHelper, createTable } from '@tanstack/vue-table'
+import { createColumnHelper, getCoreRowModel, useVueTable } from '@tanstack/vue-table'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useQueryTabsStore, type QueryTab } from '@/stores/queryTabs'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import { kindOf } from '@/lib/columnKinds'
+import { buildCsv } from '@/lib/csv'
 import { formatCell } from '@/lib/formatCell'
 import { computeColumnWidths } from '@/lib/computeColumnWidths'
 import Editor from '@/components/QueryEditor.vue'
@@ -138,41 +139,28 @@ const gridColumns = computed(() => {
   )
 })
 
-const table = createTable({
-  columns: gridColumns.value,
-  data: computed(() => activeTab.value?.result?.rows || []).value,
+const table = useVueTable({
+  // Getters, not snapshots: `useVueTable` re-reads these when the store
+  // changes, so a new result set actually reaches the row model.
+  get columns() {
+    return gridColumns.value
+  },
+  get data() {
+    return activeTab.value?.result?.rows || []
+  },
   getRowId: (_: any, index: number) => index.toString(),
-  enableSorting: true,
-  manualSorting: true,
-  state: {
-    sorting: [],
-  },
-} as any)
-
-// Re-create columns when the schema changes (new query result).
-watch(
-  () => activeTab.value?.result?.columns?.map(c => c.name).join(','),
-  () => {
-    ;(table as any).setColumns(gridColumns.value)
-    table.setSorting([])
-  },
-)
-
-// Keep table data in sync with the active tab result.
-watch(
-  () => activeTab.value?.result?.rows,
-  (rows) => {
-    ;(table as any).setData(rows || [])
-  },
-)
+  getCoreRowModel: getCoreRowModel(),
+})
 
 // Virtual row scroller
-const rowVirtualizer = useVirtualizer({
-  count: computed(() => table.getRowModel().rows.length).value,
-  getScrollElement: () => tableRef.value,
-  estimateSize: () => 30, // default row height px (density-adjusted later)
-  overscan: 10,
-})
+const rowVirtualizer = useVirtualizer(
+  computed(() => ({
+    count: table.getRowModel().rows.length,
+    getScrollElement: () => tableRef.value,
+    estimateSize: () => 30, // row pitch in px; matches the cell height below
+    overscan: 10,
+  })),
+)
 
 const virtualItems = computed(() => rowVirtualizer.value.getVirtualItems())
 const totalSize = computed(() => rowVirtualizer.value.getTotalSize())
@@ -228,6 +216,12 @@ const kindIconFor = (colIdx: number) => {
   return (iconMap[info.icon] ?? CircleHelp) as object
 }
 
+/** Numeric cells are right-aligned with tabular figures (DataVu 04 §6). */
+const isNumericColumn = (colIdx: number) => {
+  const type = activeTab.value?.result?.columns[colIdx]?.type ?? ''
+  return kindOf(type).kind === 'numeric'
+}
+
 const statusBadge = computed(() => {
   const tab = activeTab.value
   if (!tab) return null
@@ -236,6 +230,28 @@ const statusBadge = computed(() => {
   if (tab.error) return { type: 'error', label: 'Error' }
   if (tab.result) return { type: 'success', label: `${tab.result.rowCount} rows` }
   return { type: 'idle', label: 'Ready' }
+})
+
+/**
+ * Pill colours resolve through tokens, so a theme switch needs no `dark:`
+ * duplicates. The previous idle class was `bg-muted text-muted-foreground`,
+ * which read as a near-white chip in dark theme - the token is a surface, not
+ * a state colour. `bg-surface-3` / `text-fg-secondary` is a chrome chip in both
+ * themes and keeps >= 4.5:1.
+ */
+const statusBadgeClass = computed(() => {
+  switch (statusBadge.value?.type) {
+    case 'running':
+      return 'bg-primary text-primary-foreground'
+    case 'success':
+      return 'bg-success/12 text-success ring-1 ring-inset ring-success/25'
+    case 'error':
+      return 'bg-destructive/12 text-destructive ring-1 ring-inset ring-destructive/25'
+    case 'cancelled':
+      return 'bg-warning/12 text-warning ring-1 ring-inset ring-warning/25'
+    default:
+      return 'bg-surface-3 text-fg-secondary ring-1 ring-inset ring-border'
+  }
 })
 
 const newTab = () => {
@@ -379,23 +395,22 @@ const copyError = () => {
   toast.success('Error copied')
 }
 
+/**
+ * CSV export lives in `lib/csv.ts` so the header row (column *names*, not
+ * stringified `{ name, type }` objects) is unit tested. It used to be two
+ * inline joins in this file and exported "[object Object]" as the header.
+ */
 const copyCsv = () => {
   const tab = activeTab.value
   if (!tab?.result) return
-  const csv = [tab.result.columns.join(',')]
-    .concat(tab.result.rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')))
-    .join('\n')
-  navigator.clipboard.writeText(csv)
+  navigator.clipboard.writeText(buildCsv(tab.result.columns, tab.result.rows))
   toast.success('Copied as CSV')
 }
 
 const downloadCsv = () => {
   const tab = activeTab.value
   if (!tab?.result) return
-  const csv = [tab.result.columns.join(',')]
-    .concat(tab.result.rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')))
-    .join('\n')
-  const blob = new Blob([csv], { type: 'text/csv' })
+  const blob = new Blob([buildCsv(tab.result.columns, tab.result.rows)], { type: 'text/csv' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -566,13 +581,7 @@ onUnmounted(() => {
           <span
             v-if="statusBadge"
             class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium"
-            :class="{
-              'bg-primary text-primary-foreground dark:bg-primary dark:text-primary-foreground': statusBadge.type === 'running',
-              'bg-success text-success-foreground dark:bg-success dark:text-success-foreground': statusBadge.type === 'success',
-              'bg-destructive text-destructive-foreground dark:bg-destructive dark:text-destructive-foreground': statusBadge.type === 'error',
-              'bg-warning text-warning-foreground dark:bg-warning dark:text-warning-foreground': statusBadge.type === 'cancelled',
-              'bg-muted text-muted-foreground dark:bg-muted dark:text-muted-foreground': statusBadge.type === 'idle',
-            }"
+            :class="statusBadgeClass"
           >
             <Loader2 v-if="statusBadge.type === 'running'" class="h-3 w-3 animate-spin" />
             <CheckCircle2 v-else-if="statusBadge.type === 'success'" class="h-3 w-3" />
@@ -729,13 +738,28 @@ onUnmounted(() => {
               <code>x-rolap-generated-sql</code> response header; update rolap-server to see it here.
             </p>
           </div>
-          <div v-else ref="tableRef" class="flex-1 min-w-0 overflow-auto relative">
+          <div v-else ref="tableRef" class="h-full min-w-0 overflow-auto" role="table" aria-label="Query results">
+            <!--
+              ARIA roles, not `<table>`: the grid is div-based so rows can be
+              virtualized with absolute positioning, which a real table cannot
+              do. The roles are what make it a table to a screen reader *and* to
+              the e2e suite, which resolves columns and cells by role because
+              column headers can repeat cell text.
+            -->
             <!-- Sticky header row -->
-            <div class="flex flex-shrink-0 border-b bg-background z-10 sticky top-0">
+            <div class="sticky top-0 z-10 flex border-b bg-surface-2" role="row">
               <div
                 v-for="column in gridColumns"
                 :key="column.id!"
-                class="flex items-center gap-1 px-3 py-2 text-left font-medium text-muted-foreground cursor-pointer select-none hover:bg-accent"
+                role="columnheader"
+                :aria-sort="
+                  gridSort?.colIdx === Number(column.id!.replace('col-', ''))
+                    ? gridSort.desc
+                      ? 'descending'
+                      : 'ascending'
+                    : 'none'
+                "
+                class="flex h-8 shrink-0 cursor-pointer select-none items-center gap-1.5 border-r border-border/60 px-3 text-[11px] font-medium uppercase tracking-[0.04em] text-fg-tertiary last:border-r-0 hover:bg-surface-3"
                 :style="{
                   width: columnWidths[column.id!] + 'px',
                   minWidth: columnWidths[column.id!] + 'px',
@@ -743,47 +767,41 @@ onUnmounted(() => {
                 }"
                 @click="gridSort = gridSort?.colIdx === Number(column.id!.replace('col-', '')) ? { colIdx: gridSort.colIdx, desc: !gridSort.desc } : { colIdx: Number(column.id!.replace('col-', '')), desc: false }"
               >
-                <span class="truncate">{{ column.header }}</span>
                 <component
                   :is="kindIconFor(Number(column.id!.replace('col-', '')))"
-                  class="h-3 w-3 text-fg-tertiary shrink-0"
+                  class="h-3 w-3 shrink-0 text-fg-disabled"
                 />
-                <span v-if="gridSort?.colIdx === Number(column.id!.replace('col-', ''))" class="ml-1 text-xs shrink-0">
-                  <ChevronUp
-                    v-if="!gridSort.desc"
-                    class="h-3 w-3"
-                  />
-                  <ChevronDown
-                    v-if="gridSort.desc"
-                    class="h-3 w-3"
-                  />
+                <span class="truncate">{{ column.header }}</span>
+                <span v-if="gridSort?.colIdx === Number(column.id!.replace('col-', ''))" class="ml-auto shrink-0 text-primary">
+                  <ChevronUp v-if="!gridSort.desc" class="h-3 w-3" />
+                  <ChevronDown v-else class="h-3 w-3" />
                 </span>
               </div>
             </div>
             <!-- Virtualized body -->
-            <div class="flex-1 overflow-y-auto">
-              <div :style="{ height: totalSize + 'px' }">
+            <div class="relative" role="rowgroup" :style="{ height: totalSize + 'px' }">
+              <div
+                v-for="rowVirtual in virtualItems"
+                :key="`row-${String(rowVirtual.key)}`"
+                role="row"
+                :aria-rowindex="Number(rowVirtual.index) + 2"
+                class="absolute left-0 top-0 flex w-full border-b border-border/50 hover:bg-accent/60"
+                :style="{ height: '30px', transform: `translateY(${rowVirtual.start}px)` }"
+              >
                 <div
-                  v-for="rowVirtual in virtualItems"
-                  :key="`row-${String(rowVirtual.key)}`"
-                  class="flex"
-                  :style="{ transform: `translateY(${rowVirtual.start}px)` }"
+                  v-for="(cell, ci) in (sortedRows[Number(rowVirtual.index)] || [])"
+                  :key="`c-${rowVirtual.index}-${ci}`"
+                  role="cell"
+                  class="flex h-[30px] shrink-0 items-center overflow-hidden border-r border-border/40 px-3 text-xs last:border-r-0"
+                  :class="isNumericColumn(Number(ci)) ? 'justify-end' : 'justify-start'"
+                  :style="{
+                    width: columnWidths[`col-${Number(ci)}`] + 'px',
+                    minWidth: columnWidths[`col-${Number(ci)}`] + 'px',
+                    maxWidth: columnWidths[`col-${Number(ci)}`] + 'px',
+                  }"
+                  :title="formatCellFor(cell, Number(ci)).title"
                 >
-                  <div
-                    v-for="(cell, ci) in sortedRows[Number(rowVirtual.index)]"
-                    :key="`c-${rowVirtual.index}-${ci}`"
-                    class="px-3 py-1.5 text-sm border-b border-transparent hover:bg-muted/50 shrink-0"
-                    :style="{
-                      width: columnWidths[`col-${Number(ci)}`] + 'px',
-                      minWidth: columnWidths[`col-${Number(ci)}`] + 'px',
-                      maxWidth: columnWidths[`col-${Number(ci)}`] + 'px',
-                    }"
-                    :title="formatCellFor(cell, Number(ci)).title"
-                  >
-                    <span
-                      :class="formatCellFor(cell, Number(ci)).className"
-                    >{{ formatCellFor(cell, Number(ci)).text }}</span>
-                  </div>
+                  <span class="truncate" :class="formatCellFor(cell, Number(ci)).className">{{ formatCellFor(cell, Number(ci)).text }}</span>
                 </div>
               </div>
             </div>

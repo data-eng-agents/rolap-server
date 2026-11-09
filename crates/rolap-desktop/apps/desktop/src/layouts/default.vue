@@ -1,7 +1,6 @@
 ﻿<script setup lang="ts">
 import { ref, computed } from 'vue'
-import { RouterView } from 'vue-router'
-import { useThemeStore } from '@/stores/theme'
+import { RouterView, useRoute } from 'vue-router'
 import { useTheme } from '@/composables/useTheme'
 import { useShortcuts } from '@/composables/useShortcuts'
 import { useBreakpoint } from '@/composables/useBreakpoint'
@@ -15,8 +14,8 @@ import Breadcrumbs from '@/components/Breadcrumbs.vue'
 import StatusBar from '@/components/status-bar.vue'
 import TabBar from '@/components/tab-bar.vue'
 
-const themeStore = useThemeStore()
 useTheme()
+const route = useRoute()
 
 // Responsive: below 1100 px the sidebar collapses (explorer overlay behavior,
 // spec §3.6 §8). Above 1100 px it stays open unless the user collapses it.
@@ -26,6 +25,10 @@ const sidebarCollapsed = computed(() => below1100.value || userCollapsed.value)
 const toggleSidebar = () => {
   userCollapsed.value = !userCollapsed.value
 }
+
+// Data-heavy pages own their whole viewport: scrolling, splitters and the grid
+// all live inside them, so the shell must not add padding or a second scroller.
+const fullBleed = computed(() => route.name === 'query')
 
 // Wire the single shell keydown listener: Ctrl+K opens the command palette,
 // Ctrl+R/F/S/W are preventDefaulted so the WebView never navigates.
@@ -44,34 +47,36 @@ useShortcuts({
     sidebar, status bar). A route added as a *sibling* of this layout renders
     with no shell, and this attribute is what makes that failure loud in e2e.
   -->
-  <div class="flex h-screen bg-background overflow-hidden" data-testid="app-shell">
+  <div class="flex h-screen overflow-hidden bg-background" data-testid="app-shell">
     <Sidebar :collapsed="sidebarCollapsed" @update:collapsed="toggleSidebar" />
     <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
-      <!-- Merged 40 px header row: brand, connection/query tabs, actions -->
-      <header class="flex shrink-0 border-b bg-background px-3" style="height: 40px">
-        <div class="flex h-full items-center gap-2 flex-1 min-w-0">
+      <!-- 44 px header row: connection, document tabs, actions -->
+      <header class="flex h-11 shrink-0 items-center border-b bg-surface px-3">
+        <div class="flex h-full min-w-0 flex-1 items-center gap-3">
           <ConnectionSelect />
+          <div class="h-5 w-px shrink-0 bg-border" />
           <TabBar />
         </div>
-        <div class="flex h-full items-center gap-1">
+        <div class="flex h-full items-center gap-1.5">
           <CommandMenuPanel ref="commandMenu" />
+          <div class="mx-1 h-5 w-px bg-border" />
           <LogViewer />
           <ToggleTheme />
           <ThemePopover />
         </div>
       </header>
 
-      <!-- Sub-header row: breadcrumbs (left) + section tabs / chips (right).
-           Chips are rendered by the active page into its own content; this area
-           reserves the right side of the sub-header so the layout stays
-           consistent across pages. -->
-      <div class="flex shrink-0 border-b bg-background px-3 h-9 items-center justify-between">
+      <!-- 32 px sub-header: breadcrumb trail (left), contextual actions (right) -->
+      <div class="flex h-8 shrink-0 items-center justify-between border-b bg-background px-3">
         <Breadcrumbs />
-        <div class="flex items-center gap-1 text-xs text-muted-foreground" />
+        <div class="flex items-center gap-1 text-[11px] text-fg-tertiary" />
       </div>
 
-      <!-- Main content -->
-      <main class="min-w-0 flex-1 overflow-y-auto p-6" :class="themeStore.contentLayout === 'centered' ? 'container mx-auto' : ''">
+      <!-- Main content. Full-bleed pages scroll themselves. -->
+      <main
+        class="min-h-0 min-w-0 flex-1"
+        :class="fullBleed ? 'overflow-hidden' : 'overflow-y-auto p-5'"
+      >
         <RouterView />
       </main>
 

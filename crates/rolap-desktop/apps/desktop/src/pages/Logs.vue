@@ -111,7 +111,7 @@ watch(
   <div class="space-y-4">
     <div class="flex items-center justify-between gap-4 flex-wrap">
       <div>
-        <h1 class="text-2xl font-bold tracking-tight flex items-center gap-2">
+        <h1 class="flex items-center gap-2 text-lg font-semibold tracking-tight">
           <Bug class="h-5 w-5" /> Errors &amp; Logs
         </h1>
         <p class="text-sm text-muted-foreground">

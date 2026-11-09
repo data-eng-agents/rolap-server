@@ -82,11 +82,11 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   <div>
     <button
       @click="open = true"
-      class="flex h-9 w-64 items-center gap-2 rounded-md border border-input bg-background px-3 text-sm text-muted-foreground transition-colors hover:bg-accent"
+      class="flex h-7 w-52 items-center gap-1.5 rounded-md border bg-surface-2 px-2 text-xs text-fg-tertiary transition-colors hover:bg-accent hover:text-foreground"
     >
-      <Search class="h-4 w-4" />
-      <span class="flex-1 text-left">Search...</span>
-      <kbd class="pointer-events-none inline-flex h-5 select-none items-center gap-1 rounded border bg-muted px-1.5 font-mono text-xs text-muted-foreground">
+      <Search class="h-3.5 w-3.5" />
+      <span class="flex-1 text-left">Search…</span>
+      <kbd class="pointer-events-none inline-flex h-4 select-none items-center gap-1 rounded border bg-surface px-1 font-mono text-[10px] text-fg-tertiary">
         Ctrl K
       </kbd>
     </button>

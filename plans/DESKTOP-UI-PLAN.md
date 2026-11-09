@@ -1,6 +1,6 @@
 # Desktop UI Plan — adopting DataVu rules in OlapAssist Studio
 
-> Companion to `PLAN.md` (Phase 3 closeout: Excel → ClickHouse) and
+> Companion to the archived Phase 3 plan (`plans/archive/PLAN.md`) and
 > `DESKTOP_UI_SPEC.md`. This is the actionable work list for the desktop UI
 > redesign. Each milestone is **one branch, one agent session, one report at
 > `docs/reports/Mx.md`**; a milestone closes only when all P0 criteria pass and
@@ -181,7 +181,7 @@ M4 needs grid (M2); M5 needs shell sub-header (M3) for chips; M6 landing needs h
 
 ## Explicitly not in this phase
 
-- Rust engine changes (governor wiring, RLS end-to-end, corpus growth, DuckDB execution, Excel handshake) — owned by `PLAN.md` T1–T8.
+- Rust engine changes (governor wiring, RLS end-to-end, corpus growth, DuckDB execution, Excel handshake) - owned by `plans/archive/PLAN.md` T1-T8; the remaining T4/T8 work is in `Task-List.md`.
 - Doris backend, Power BI/DAX, licensed tiers.
 - Tauri installers (manual checklist only).
 - `vue-tsc` type errors pre-existing in the repo are not introduced by this plan; if `npm run typecheck` is red at baseline, M0 records it as a known limitation rather than blocking.

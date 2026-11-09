@@ -24,7 +24,7 @@ const onChange = (_filters: any[]) => {
 <template>
   <div class="space-y-4">
     <div class="flex items-center justify-between">
-      <h1 class="text-2xl font-bold tracking-tight">Filter Builder</h1>
+      <h1 class="text-lg font-semibold tracking-tight">Filter Builder</h1>
       <p class="text-sm text-muted-foreground">
         Draft vs applied — Apply emits exactly one request; Cancel restores.
       </p>

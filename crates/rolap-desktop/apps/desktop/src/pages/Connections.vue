@@ -162,7 +162,7 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
   <div class="space-y-6">
     <div class="flex items-center justify-between">
       <div>
-        <h1 class="text-3xl font-bold tracking-tight">Connections</h1>
+        <h1 class="text-lg font-semibold tracking-tight">Connections</h1>
         <!--
           Was hardcoded to "No connections configured." on every render, so it sat
           above a populated list telling you nothing was configured. The count is
@@ -174,8 +174,8 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
           >
         </p>
       </div>
-      <Button @click="openDialog()">
-        <Plus class="mr-2 h-4 w-4" />
+      <Button size="sm" class="h-8 gap-1.5 px-3 text-xs" @click="openDialog()">
+        <Plus class="h-3.5 w-3.5" />
         Add Connection
       </Button>
     </div>

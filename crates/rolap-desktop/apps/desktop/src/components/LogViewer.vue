@@ -85,9 +85,17 @@ onMounted(() => {
       </span>
     </button>
 
+    <!--
+      `fixed`, not `absolute`. Anchored to the button, the panel's right edge
+      sits near the window edge and its 56 rem width then grows leftwards over
+      the sidebar - which paints on top of it, so the panel appeared cut off at
+      small window sizes. Viewport-anchored with viewport-relative caps keeps
+      the whole panel on screen at any width, and the body scrolls instead of
+      running past the bottom.
+    -->
     <div
       v-if="open"
-      class="absolute right-0 z-50 mt-2 w-[min(56rem,calc(100vw-2rem))] rounded-lg border bg-background shadow-xl"
+      class="fixed right-3 top-12 z-50 w-[min(56rem,calc(100vw-1.5rem))] max-h-[calc(100vh-4rem)] overflow-hidden rounded-lg border bg-background shadow-xl"
     >
       <div class="flex items-center justify-between border-b px-3 py-2">
         <div class="flex items-center gap-2">
@@ -125,7 +133,7 @@ onMounted(() => {
         />
       </div>
 
-      <div class="max-h-[22rem] overflow-y-auto">
+      <div class="max-h-[min(22rem,calc(100vh-14rem))] overflow-y-auto">
         <table class="w-full text-xs">
           <thead class="sticky top-0 bg-muted/60 backdrop-blur">
             <tr class="text-left">

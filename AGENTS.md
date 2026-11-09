@@ -186,9 +186,12 @@ and never act on a symptom-level guess when the log is available.
 2. [`docs/SPEC.md`](docs/SPEC.md) — what v1 does and, just as importantly,
    what it explicitly does not (`§6 Non-goals`).
 3. [`docs/ROADMAP.md`](docs/ROADMAP.md) — which phase the project is in.
-4. [`PLAN.md`](PLAN.md) / [`SPEC.md`](SPEC.md) — the current phase plan and
-   its acceptance spec (Phase 3: ClickHouse execution).
-5. [`docs/adr/`](docs/adr/) — every non-obvious technical decision and why
+4. [`plans/archive/PLAN.md`](plans/archive/PLAN.md) /
+   [`SPEC.md`](plans/archive/SPEC.md) — the archived Phase 3 plan and
+   acceptance spec; their remaining work lives in `Task-List.md`.
+5. [`Task-List.md`](Task-List.md) — the index of every major task, its status,
+   and its PLAN/SPEC pair (see §"Task list and plan documents" below).
+6. [`docs/adr/`](docs/adr/) — every non-obvious technical decision and why
    it was made. If you're about to make a decision an ADR would cover
    (§"Architecture Decision Records" below), check here first — it may
    already have been considered and rejected for a reason that isn't
@@ -219,6 +222,38 @@ Then, task-specific:
 - Touching the desktop app → [`docs/ARCHITECTURE.md §3.10`](docs/ARCHITECTURE.md#310-rolap-desktop--olapassist-studio) and [`HOW-To-Guides.md`](HOW-To-Guides.md).
 - Touching the desktop UI → [`plans/DESKTOP-UI-SPEC.md`](plans/DESKTOP-UI-SPEC.md) and [`plans/DESKTOP-UI-PLAN.md`](plans/DESKTOP-UI-PLAN.md), which adapt the DataVu redesign rules (`00_*.md`–`09_*.md` in the sibling DataVu project) to this repo's stack (Tailwind 4, reka-ui, node:test, TanStack v8). The component library, layout system, and theming come from **shadcn-vue-admin** ([https://github.com/Whbbit1999/shadcn-vue-admin](https://github.com/Whbbit1999/shadcn-vue-admin)); check it for new components before building UI. Additional component references: [ui.shadcn.com/blocks](https://ui.shadcn.com/blocks) and [blocks.so](https://blocks.so/).
 - Anything else → [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Task list and plan documents (required)
+
+[`Task-List.md`](Task-List.md) at the repository root is the single index of
+work. Every **major task** — anything spanning more than one file or more than
+one session — has a pair of documents under `plans/` and a row in
+`Task-List.md` linking to both:
+
+- **`plans/<TASK>-PLAN.md`** — how it is done: scope, constraints, ordered
+  phases, dependencies, risks, rollback.
+- **`plans/<TASK>-SPEC.md`** — what "done" means: acceptance criteria a
+  reviewer can check, including the exact commands to run.
+
+Rules:
+
+1. A task that changes behaviour without these two files is incomplete, in the
+   same way a feature without a test is incomplete (see §"Test-first").
+2. `Task-List.md` is the only place status is tracked. Use `[ ]` / `[~]` / `[x]`
+   / `[!]` and keep it current in the same change that moves the work — a list
+   that disagrees with the code is worse than no list.
+3. When a plan is fully done, move the pair to `plans/archive/` (keep the
+   names), mark the row done, and update any link. Do not delete it: the
+   alternatives that were rejected are the part a future reader needs.
+4. A design-system or UI task must also name the normative spec it follows, so
+   the visual pass cannot quietly contradict it (today:
+   `plans/DESKTOP-UI-SPEC.md`).
+5. The `crates/rolap-test-harness/PLAN.md`/`SPEC.md` pair predates this rule
+   and stays where it is — it is linked by path from several documents. Do not
+   move it to satisfy the convention; add its entry to `Task-List.md` instead.
+   (The root Phase 3 pair was archived on 2026-11-09 as
+   `plans/archive/PLAN.md`/`SPEC.md`; its remaining work lives in
+   `Task-List.md`.)
 
 ## Hard rules (violating these is a correctness or trust problem, not a style one)
 
@@ -392,18 +427,34 @@ closes only when its P0 gate is green:
 - M7 Integration, polish, packaged build — IN PROGRESS
 
   Findings so far (this session):
-  - `npm run typecheck` — 0 errors. `npm test` — 114 pass, 0 fail.
+  - A separate UI refresh pass (R1–R9, now archived as
+    `plans/archive/UI-MODERNIZATION-PLAN.md` / `-SPEC.md`) landed the token
+    layer, shell geometry, dashboard, results grid and page polish on top of
+    M1–M6. Two contracts it added must not regress:
+    * the results grid is div-based but carries ARIA table semantics
+      (`table`/`rowgroup`/`row`/`columnheader` with `aria-sort`/`cell`) because
+      the e2e suite resolves columns and cells by role;
+    * CSV export goes through `src/lib/csv.ts` and writes column *names* —
+      `result.columns` is `{ name, type }[]`, and joining it wrote
+      `[object Object]` as the header.
+  - Header controls must not duplicate the Query page's rail: the header tab
+    strip's "+" is "New query" and its close is "Close query tab" (the rail
+    keeps "New query tab" / "Close tab"), and sidebar probes are
+    `Test <connection>`. Otherwise `getByTitle` resolves two controls.
+  - `npm run typecheck` — 0 errors. `npm test` — 119 pass, 0 fail.
   - `npx vite build` — OK (built in ~3.5–4.5 min).
   - `npx playwright test` default config FAILS: its `webServer` builds then
     serves via `vite preview`, but the 300s webServer timeout is too short on
     this machine (vite build alone takes 4m27s+), so the suite aborts before
     any test runs ("Timed out waiting 300000ms from config.webServer").
     Workaround: pre-build `npx vite build --outDir dist-e2e`, start `vite
-    preview --outDir dist-e2e --port 1421 --strictPort` separately, then run
+    preview --outDir dist-e2e --port 1421 --strictPort --host 127.0.0.1`
+    separately, then run
     `npx playwright test --config playwright.no-webserver.config.ts` (a config
-    without webServer). The server binds IPv6 `[::1]:1421` only by default;
-    use `--host` to bind IPv4 `127.0.0.1:1421` if curl/Playwright can't reach
-    `[::1]`.
+    without webServer). Both configs now use `http://127.0.0.1:1421` and the
+    default config's preview command passes `--host 127.0.0.1`, because on this
+    host `localhost` resolves to `::1` first and the IPv4 preview then times out
+    before any test runs.
   - rolap-server: `cargo run -p rolap-server` (via scripts/cargo.ps1 env) listens
     on 0.0.0.0:8081 but returns 503 on /schema/list, /server/info, /xmla until
     `ROLAP_USERNAME` and `ROLAP_PASSWORD` are set (log: "server disabled").
@@ -470,6 +521,72 @@ closes only when its P0 gate is green:
   (the server log records every `xmla request`/response with `body_head`, so a
   real Excel session can be diagnosed from the log without the GUI).
 
+  **Rowset shape is a contract, and the client reads it positionally.** Two
+  more Excel failures came from the served schema, both reported as
+  *"error on the rowset store … the schema of the store declared that a column
+  never contain null values but a null value specified"* — a message that says
+  nothing about which rowset is wrong, so read the log for the **last**
+  `xmla request` and start there:
+
+  1. `DISCOVER_DATASOURCES` omitted `ProviderType` and `AuthenticationMode`
+     (both in the oracle), so the store had a null in a non-nullable column and
+     the connection died while *opening* — before any cube rowset. Ours now
+     emits `MDP` / `Authenticated` (the oracle says `Unauthenticated`; we answer
+     401 with a Basic challenge, so that would be a lie).
+  2. `MDSCHEMA_LEVELS` emitted `DESCRIPTION` before `CUSTOM_ROLLUP_SETTINGS`,
+     out of `xsd:sequence` order. A positional reader put an empty string into
+     an `xsd:int` column → the same null error, one step later, as soon as the
+     pivot field list asked for levels.
+
+  ADOMD tolerates both: it builds a `DataSet` from *our* schema, so an all-OK
+  `adomd-probe.ps1` run does not mean MSOLAP will accept the rowset. Check the
+  shape against the oracle instead with
+  `test-workspace/scripts/rowset-diff.ps1` (missing **and** invented columns),
+  and rely on `every_served_rowset_emits_its_columns_in_xsd_order` in
+  `rolap-xmla` for the order check across all 27 advertised rowsets. Keep the
+  two in step: adding a rowset column means adding it to the oracle's order.
+
+  **Confirmed in Excel (2026-11-07):** with the `DISCOVER_DATASOURCES` columns
+  and the `MDSCHEMA_LEVELS` order fixed, the PivotTable connects, lists the
+  cube, and shows Product and Time members. `rowset-diff.ps1` reports MATCH for
+  16 of 17 rowsets; the exception is `DBSCHEMA_COLUMNS`, where we serve the
+  28-column OLE DB set and eMondrian serves 13 of those columns, spelling
+  `COLUMN_HASDEFAULT` as `COLUMN_HAS_DEFAULT`. Left alone deliberately — no
+  captured client asks for it — but it is the rowset to reconcile if one ever
+  does.
+
+  **The pivot-cache refresh statement is a contract of its own.** Excel
+  refreshes a pivot cache with
+
+  ```
+  SELECT NON EMPTY Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All Products]})}))
+  DIMENSION PROPERTIES PARENT_UNIQUE_NAME ON COLUMNS FROM [Sales]
+  CELL PROPERTIES VALUE, FORMAT_STRING, LANGUAGE, BACK_COLOR, FORE_COLOR, FONT_FLAGS
+  ```
+
+  and three things in it were wrong here in turn: it failed to parse
+  (`Failed to parse MDX: … Hierarchize`, because `FORMAT_STRING` lexes as a
+  keyword and `DrilldownLevel` only accepted two arguments); it then returned
+  the children without the `(All)` tuple; and it returned **no cells** because
+  no axis named a measure. What the oracle capture
+  (`%TEMP%\x-mdset-ref2.xml`, 2026-11-07) pins:
+
+  - `Hierarchize` / `AddCalculatedMembers` are identity wrappers (no calculated
+    members exist, and the sets are already hierarchical), and the
+    one-argument `DrilldownLevel(set)` is the members **plus** their children —
+    the `(All)` tuple first, then the first real level, each child carrying
+    `PARENT_UNIQUE_NAME = [Product].[All Products]`.
+  - `DIMENSION PROPERTIES` and `CELL PROPERTIES` are read positionally, like a
+    rowset schema: `PARENT_UNIQUE_NAME` is declared in `HierarchyInfo`
+    **after** `DisplayInfo` and emitted on every member that has a parent (the
+    `(All)` member has none and omits the element); the requested cell
+    properties are declared in `CellInfo` in the order the client asked, and
+    only `Value`, `FormatString` and `FontFlags` are materialized per cell —
+    `Language`/`Back_COLOR`/`ForeColor` stay declared-only.
+  - a query with no measure on any axis evaluates the cube's default measure
+    (the first aggregatable one), so the cellset has one cell per tuple instead
+    of none. This is MDX semantics, not an Excel quirk.
+
 Before any desktop code change, write `docs/DISCOVERY.md` answering D-01→D-15
 in `plans/DESKTOP-UI-SPEC.md` §3.2.
 
@@ -481,7 +598,7 @@ commands prefixed `wsl -d rolap --` (see `crates/rolap-test-harness`
 docs for examples). **That distro does not exist here yet** — until
 someone creates it, use the Windows-native environment (§0 above), which
 is verified working. If you do create the `rolap` distro, update this
-section and `PLAN.md` to say so.
+section and `Task-List.md` to say so.
 
 ## Quick command reference
 
@@ -562,6 +679,24 @@ $cli = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 - `runtime_unavailable` ("Could not connect to the running Orca app") means the
   Orca app died. Relaunch `Orca.exe` and retry; it is not a permissions problem.
 
+**Orca not running? Use the two root scripts instead.** `scripts/capture-app-window.ps1`
+screenshots the live window with `PrintWindow` + `PW_RENDERFULLCONTENT` (works
+while occluded) and **never resizes it**; `scripts/app-window-click.ps1` clicks
+by pixel coordinate, with `-Pin -Width -Height` to put the window at `0,0` first
+so image coordinates equal screen coordinates.
+
+Two traps these scripts exist to kill, both observed here:
+
+- `capture-app-window.ps1` used to call `ShowWindow(SW_RESTORE)` before every
+  shot. Capturing therefore *un-maximized* the window: the picture showed a
+  1216x839 layout while the live window was 1936x1048, and a click computed from
+  that picture landed on a different control (it opened Settings instead of a
+  file row, which read as "the file is not selectable").
+- The Tauri window changes geometry between two commands, so a rect read in one
+  tool call and a click issued in the next disagree. Pin it, then act, then
+  capture — in one command — or take the coordinates from a capture whose
+  geometry you just asserted.
+
 **The WebView's DOM is not exposed to UIA.** The accessibility tree for
 `rolap-desktop` is generic `region` nodes with no buttons, labels or text, so
 element indexes are unavailable and `set-value` cannot target a field. Drive it
@@ -619,6 +754,13 @@ response in isolation. Capture the conversation instead:
   "which answer changes the client's behaviour" is guesswork.
 - `test-workspace/scripts/discover-probe.ps1` / `execute-probe.ps1` — replay one
   `Discover`/`Execute` against eMondrian and rolap-server, then diff.
+- `test-workspace/scripts/rowset-diff.ps1` — the whole surface at once: every
+  served rowset's column set against the oracle, reporting columns we **omit**
+  and columns we **invent**. Run it after any change to `discover.rs`.
+- `test-workspace/scripts/adomd-probe.ps1` — read every rowset through the real
+  ADOMD.NET client. Passing rules out auth/transport/XML problems; it does not
+  prove MSOLAP will accept the shape (ADOMD builds a `DataSet` from our own
+  schema), so pair it with `rowset-diff.ps1`.
 - `test-workspace/scripts/excel-vba-probe.ps1` — run the provider probe *inside*
   `EXCEL.EXE`. MSOLAP refuses `CreateInstance` from PowerShell here with
   `0xC1030001`, so a PowerShell-side ADO test measures nothing.

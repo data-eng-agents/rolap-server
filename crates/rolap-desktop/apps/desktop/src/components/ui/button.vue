@@ -1,7 +1,18 @@
 <script setup lang="ts">
-import { tv, type VariantProps } from 'tailwind-variants'
+import { tv } from 'tailwind-variants'
 import { cn } from '@/lib/utils'
 
+/**
+ * Variants are declared as literal unions, not
+ * `defineProps<Props extends VariantProps<typeof tv>>()`.
+ *
+ * `VariantProps` resolves to an imported generic alias, and Vue's compiler
+ * cannot see through it: the props are never registered, so `variant` and
+ * `size` fall into `$attrs` as plain attributes and every button renders with
+ * the `default`/`default` classes. The unions below are the same set the `tv()`
+ * config defines, and `buttonVariants`' own types keep them in sync - add a
+ * variant here and the mismatch surfaces in typecheck.
+ */
 const buttonVariants = tv({
   base: 'inline-flex items-center justify-center whitespace-nowrap rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]',
   variants: {
@@ -24,19 +35,21 @@ const buttonVariants = tv({
   defaultVariants: { variant: 'default', size: 'default' },
 })
 
-type ButtonVariants = VariantProps<typeof buttonVariants>
+type ButtonVariant = 'default' | 'destructive' | 'outline' | 'secondary' | 'ghost' | 'link'
+type ButtonSize = 'default' | 'sm' | 'lg' | 'xl' | 'icon'
 
-interface ButtonProps extends /* @vue-ignore */ ButtonVariants {
-  asChild?: boolean
+const props = defineProps<{
+  variant?: ButtonVariant
+  size?: ButtonSize
   class?: string
   disabled?: boolean
-}
-
-const props = defineProps<ButtonProps>()
+  type?: 'button' | 'submit' | 'reset'
+}>()
 </script>
 
 <template>
   <button
+    :type="props.type ?? 'button'"
     :class="cn(buttonVariants({ variant: props.variant, size: props.size }), props.class)"
     :disabled="props.disabled"
     v-bind="$attrs"

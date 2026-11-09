@@ -29,6 +29,26 @@ const emit = defineEmits<{
 
 const search = ref('')
 
+/**
+ * The rendered tree.
+ *
+ * Declared before the loader below because the loader assigns it: it used to
+ * only `emit('change', tree)`, and the Explorer page ignores that event, so
+ * the built tree was thrown away and the page rendered "No matches." even
+ * though the model had loaded. Emitting is still done for parents that supply
+ * `nodes`; the component owns its own copy otherwise.
+ */
+const localNodes = ref<ExplorerNode[]>([])
+
+// Props-driven mode: a caller that supplies nodes owns the tree.
+watch(
+  () => props.nodes,
+  (supplied) => {
+    if (supplied) localNodes.value = supplied
+  },
+  { immediate: true },
+)
+
 // Load the active schema's cube graph when no nodes are supplied.
 watch(
   () => store.activePath,
@@ -91,7 +111,7 @@ watch(
         sort: null,
         order: di,
       }))
-      emit('change', [
+      const tree: ExplorerNode[] = [
         {
           id: 'cube-0',
           label: cube.name,
@@ -102,21 +122,15 @@ watch(
           sort: null,
           order: 0,
         },
-      ])
+      ]
+      localNodes.value = tree
+      emit('change', tree)
     } catch (e: any) {
       toast.error(`Could not load model: ${String(e?.message ?? e)}`)
     }
   },
   { immediate: true },
 )
-
-const localNodes = ref<ExplorerNode[]>([])
-
-const nodes = computed(() => props.nodes ?? localNodes.value)
-
-watch(nodes, (n) => {
-  localNodes.value = n
-}, { immediate: true })
 
 const filtered = computed(() => filterBySearch(localNodes.value, search.value))
 

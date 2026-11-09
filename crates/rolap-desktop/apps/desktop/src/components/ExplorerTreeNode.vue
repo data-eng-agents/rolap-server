@@ -32,7 +32,17 @@ const iconMap: Record<string, any> = {
   Hash, Database, GitBranch, FileText,
 }
 
-const nodeIconComp = () => iconMap[nodeIcon(props.node.kind)] ?? Database
+/**
+ * Resolved component, never a bare lookup function.
+ *
+ * `nodeIcon()` returns a *kind*, and `iconMap` returns a component. Passing the
+ * lookup itself to `:is` (as this used to) makes Vue treat it as a functional
+ * component: it calls it with (props, slots), gets a component back instead of
+ * VNodes, and renders that function's source as text. Live rows therefore
+ * showed `(props, { slots }) => h(Icon, …)` before every label - a mock-only
+ * suite cannot see it, because the fixture never renders real lucide icons.
+ */
+const nodeIconComp = computed(() => iconMap[nodeIcon(props.node.kind)] ?? Database)
 
 const sortIconComp = computed(() => {
   if (props.node.sort === 'asc') return SortAsc

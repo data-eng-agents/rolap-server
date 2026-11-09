@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { tv, type VariantProps } from 'tailwind-variants'
+import { tv } from 'tailwind-variants'
 import { cn } from '@/lib/utils'
 
+/**
+ * Same reason as `button.vue`: `VariantProps<typeof tv(...)>` is an imported
+ * generic alias that Vue's compiler cannot resolve, so the prop was never
+ * registered and every badge rendered with `default` regardless of the
+ * `variant` it was given.
+ */
 const badgeVariants = tv({
   base: 'inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2',
   variants: {
@@ -15,17 +21,16 @@ const badgeVariants = tv({
   defaultVariants: { variant: 'default' },
 })
 
-type BadgeVariants = VariantProps<typeof badgeVariants>
+type BadgeVariant = 'default' | 'secondary' | 'destructive' | 'outline'
 
-interface BadgeProps extends /* @vue-ignore */ BadgeVariants {
+const props = defineProps<{
+  variant?: BadgeVariant
   class?: string
-}
-
-const props = defineProps<BadgeProps>()
+}>()
 </script>
 
 <template>
-  <span :class="cn(badgeVariants(props), props.class)" v-bind="$attrs">
+  <span :class="cn(badgeVariants({ variant: props.variant }), props.class)" v-bind="$attrs">
     <slot />
   </span>
 </template>

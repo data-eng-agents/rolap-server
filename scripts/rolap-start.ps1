@@ -178,6 +178,12 @@ if ($NoClient) {
     # Keep config discovery out of target\debug\, where the exe lives.
     $cfg = Join-Path $repoRoot 'crates\rolap-desktop\OlapAssist.yaml'
     if (Test-Path $cfg) { $env:ROLAP_ASSIST_CONFIG = $cfg }
+    # Schema paths in OlapAssist.yaml are relative to the repository root
+    # (`schema: schemas/examples/foodmart_cube.yaml`), and rolap-desktop resolves
+    # them against ROLAP_WORKSPACE_ROOT or the process working directory. Without
+    # this, launching from crates\rolap-desktop leaves Explorer and the Schema
+    # file list empty and logs "parent directory does not exist".
+    $env:ROLAP_WORKSPACE_ROOT = $repoRoot
 
     Say 'launching OlapAssist Studio'
     $client = Start-Process -FilePath $exe `

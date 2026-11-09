@@ -1,0 +1,215 @@
+# ROLAP — Task List
+
+Single index of the work in this repository. Every major task has a
+**PLAN** (how it is done, in what order) and a **SPEC** (what "done" means)
+under `plans/`, and appears here with links to both. Completed plans move to
+`plans/archive/` and are marked done rather than deleted — the reasoning is
+still worth reading.
+
+Legend: `[ ]` not started · `[~]` in progress · `[x]` done · `[!]` blocked
+
+Last updated: 2026-11-09.
+
+---
+
+## Active — Desktop UI milestones (M0–M7)
+
+PLAN: [`plans/DESKTOP-UI-PLAN.md`](plans/DESKTOP-UI-PLAN.md)
+SPEC: [`plans/DESKTOP-UI-SPEC.md`](plans/DESKTOP-UI-SPEC.md)
+
+`DESKTOP-UI-SPEC.md` is the normative design system (tokens, shell geometry,
+grid, accessibility); the plan sequences it into milestones. Visual direction
+follows `F:\MyProjects\DataVu` (dense data tool: compact chrome, document tabs,
+left explorer, status bar). A change that contradicts the spec is a spec
+question to settle first, not a styling preference to merge.
+
+One branch and one session per milestone, closing only when its P0 gate is
+green.
+
+| # | Milestone | Owner area | Status |
+|---|---|---|---|
+| M0 | Baseline & test harness, no visual change | `e2e/`, `docs/DISCOVERY.md` | `[x]` |
+| M1 | Design system: tokens, type ramp, `Button`/`Badge`/`Input` primitives | `src/assets/index.css`, `components/ui/` | `[x]` |
+| M2 | Results grid: TanStack v8 + virtualization, div-based, ARIA table roles | `pages/Query.vue`, `lib/columnKinds.ts` | `[x]` |
+| M3 | Application shell: 228 px sidebar (60 px collapsed), 44 px header with query tabs, 32 px trail, 26 px status bar | `layouts/default.vue`, `ui/sidebar.vue`, `tab-bar.vue`, `status-bar.vue` | `[x]` |
+| M4 | Data explorer: column kind glyphs, pointer reorder | `pages/Explorer.vue`, explorer components | `[x]` |
+| M5 | Filter builder: draft vs applied state, Apply-once | `components/FilterBuilder.vue` | `[x]` |
+| M6 | Profile, SQL panel, landing page | `pages/Index.vue`, `pages/Query.vue`, profile components | `[x]` |
+| M7 | Integration, polish, performance, packaged build | repo-wide | `[~]` |
+
+M7 stays open on the items that need a live stack or a packaged build:
+dead-code sweep, 5-viewport × 2-theme regression matrix, DPI check at
+100/125/150 %, manual packaged checklist, grid performance numbers, and the
+accessibility pass. The screenshot comparison half is done — before in
+`docs/baseline-current/`, after in `docs/ui-refresh/`.
+
+Live-run defects found and fixed (each is invisible to the mocked e2e suite,
+which is why they shipped):
+
+- `[x]` **Dashboard left dead space when maximized** — `mx-auto max-w-6xl`
+      capped the page at 1152 px; the recent-queries panel now takes the
+      remaining height (`flex min-h-full w-full flex-col`).
+- `[x]` **Settings stayed 768 px wide** — the last page still carrying
+      `max-w-3xl`. Cards now use an `xl:grid-cols-2` grid, so the window width
+      is used without stretching one input across it.
+- `[x]` **Log popover clipped behind the sidebar** — anchored to the header
+      button, it grew to 56 rem over the nav; now `fixed right-3 top-12` with a
+      viewport-bounded height.
+- `[x]` **Schema file shown but not selectable** — `workspace_root()` used the
+      process CWD, which is `crates/rolap-desktop`, so repository-relative
+      `schemas/…` paths resolved to nothing (`parent directory does not exist`
+      in the log). It now walks up to the directory holding `schemas/`, then
+      `.git`; `ROLAP_WORKSPACE_ROOT` still wins and both launch scripts set
+      it. Three unit tests cover the walk.
+- `[x]` **Schema summary read zeros** — the panel declared camelCase
+      `factTable` plus top-level `dimensions`/`edges`, while `get_cube_graph`
+      sends `fact_table` with dimensions nested inside each cube. The live
+      foodmart model now reports 1 cube / 2 dimensions / 2 joins.
+- `[x]` **Data Explorer rendered “No matches.”** — the loader only *emitted*
+      the tree to a parent that ignores the event; it now owns the tree it
+      renders. Cube → dimensions → hierarchies → levels → measures all appear
+      for the active schema.
+- `[x]` **Explorer rows printed icon source code as text** — the lucide lookup
+      was a plain function passed to `:is`, so Vue treated it as a functional
+      component and stringified its return value. Resolved as a `computed`.
+- `[x]` **Filter chips nested `<button>` inside `<button>`** — invalid DOM,
+      flagged by Vite; now one button per chip with an accessible name.
+- `[x]` **`e2e/journeys/explorer.spec.ts`** — Data Explorer had no journey at
+      all, which is how an empty tree reached the user.
+
+Tooling: `scripts/capture-app-window.ps1` no longer calls
+`ShowWindow(SW_RESTORE)` (it silently un-maximized the window on every shot, so
+a “maximized” screenshot and the rect a click used disagreed), and
+`scripts/app-window-click.ps1` pins the window to a known geometry so image
+coordinates equal screen coordinates.
+
+---
+
+## Active — Phase 3 closeout: Excel → ClickHouse, live
+
+PLAN: archived — [`plans/archive/PLAN.md`](plans/archive/PLAN.md)
+SPEC: archived — [`plans/archive/SPEC.md`](plans/archive/SPEC.md)
+
+The pair was archived on 2026-11-09: the query path, RLS, governor, DuckDB
+execution, the Excel wire conversation and a real PivotTable are live. What
+remains is T4 (corpus growth) and T8 (final gate and documentation truth); the
+concrete items moved here from the archived pair are listed after the table.
+Where this section and `AGENTS.md` § Desktop UI milestones disagree,
+`AGENTS.md` is newer.
+
+| # | Task | Status |
+|---|---|---|
+| T1 | MSOLAP handshake (rowset shape, column order, credentials) | `[x]` |
+| T2 | Query governor wired into every query | `[x]` |
+| T3 | Row-level security end to end (predicates injected in `rolap-ir`) | `[x]` |
+| T4 | Compatibility corpus growth | `[~]` |
+| T5 | DuckDB executes the corpus | `[x]` |
+| T6 | Prove the Excel wire conversation without Excel | `[x]` |
+| T7 | A real Excel PivotTable (the demo) | `[x]` |
+| T8 | Final gate and documentation truth | `[~]` |
+
+#### T4 — Compatibility corpus growth (`[~]`)
+
+Moved from archived `PLAN.md` T4 / `SPEC.md` §1.6 item 20:
+
+- [ ] Add a `compat` mode to `crates/rolap-test-harness/tests/xmla_compat.rs`
+      that runs every seed in `SEED_PATHS` against both servers and compares
+      the normalized MDDataSet.
+- [ ] Add the missing `capture_mdx!` goldens so every seed has an eMondrian
+      golden (`cargo insta review` locally; goldens committed).
+- [ ] Un-ignore `compat_crossjoin_year_product` first, then one seed per
+      commit; a failure is a real bug recorded in the commit message, never
+      silenced.
+- [ ] Keep the ignored set empty or justified per case. The two cases added in
+      the session below (`crossjoin-measures`, `where-measure`) still need
+      their live oracle comparison, not only registration.
+
+#### T8 — Final gate and documentation truth (`[~]`)
+
+Moved from archived `PLAN.md` T8 / `SPEC.md` §3:
+
+- [ ] `scripts/verify.ps1` green (fmt, clippy, Rust tests, `vue-tsc`,
+      frontend tests, build, Playwright).
+- [ ] Re-verify `plans/archive/SPEC.md` §3.1 against the current tree:
+      criteria 1–3, 5 and 6 were "No" on 2026-10-23, and T2/T3/T5/T6/T7 have
+      landed since. Record the new status in this list, not in the archive.
+- [ ] `docs/USER-JOURNEYS.md` #63 and `docs/TESTING.md` updated with the live
+      result.
+- [ ] `docs/EXCEL-PROVIDER-0xC1030001.md` gains a resolution/notes section if
+      a provider was installed.
+- [ ] `docs/ROADMAP.md` Phase 3 marked complete with the link to the demo.
+
+### Session 2026-11-08/09 — Excel's second measure (D1–D5)
+
+PLAN: [`plans/EXCEL-CELLSET-PARITY-PLAN.md`](plans/EXCEL-CELLSET-PARITY-PLAN.md)
+SPEC: [`plans/EXCEL-CELLSET-PARITY-SPEC.md`](plans/EXCEL-CELLSET-PARITY-SPEC.md)
+
+This pair is a child of the Phase 3 closeout above: the archived
+`plans/archive/PLAN.md`/`SPEC.md` remain the umbrella, and this pair exists
+because the fix spans `rolap-ir`, `rolap-xmla`, corpus and docs across two
+sessions.
+
+Adding a second measure to the PivotTable crashed Excel. The cause is
+server-side, in the cellset/MDDataSet layout, not Excel: MSOLAP can accept a
+200 OK and still die on a structurally wrong cellset (tuple space ≠ cell
+count). These five defects are part of the T4/T8 contract and must not
+regress:
+
+| # | Defect | Fix | Status |
+|---|---|---|---|
+| D1 | Axis tuples deduped only *consecutive* duplicates, so with two axes each tuple repeated once per row of the other axis (6 products became 12 row tuples) | distinct-tuple `build_axes` | `[x]` |
+| D2 | Cell ordinals assigned in SQL row order (axis 0 **slowest**), the opposite of the MDDataSet contract (axis 0 **fastest**) → transposed values | mixed-radix `build_cells` | `[x]` |
+| D3 | A measures set on an axis was dropped from the tuple while its values multiplied into cells → 2×12 tuple space with 12 cells; this is the reported crash | `axis_measure_position` + `expand_measures` | `[x]` |
+| D4 | A `WHERE` measure was not emitted as a SlicerAxis tuple nor declared in `AxesInfo` | `slicer_members` + `build_slicer` | `[x]` |
+| D5 | A `WHERE` measure was ignored by lowering (always used the cube default measure) | slicer measure collection in `lower()` | `[x]` |
+
+Remaining work for this session:
+
+| # | Task | Status |
+|---|---|---|
+| S1 | Fix `cellset::tests::measures_on_an_axis_are_tuple_members` measure aliases; `rolap-xmla --lib` 117 pass, `rolap-ir` 18+17+16 pass | `[x]` |
+| S2 | `cargo check --workspace --all-targets` — `RelPlan` gained `axis_measure_position`/`slicer_members` and `Cellset` changed shape, so every call site must be re-checked | `[ ]` |
+| S3 | Rebuild `rolap-server` and restart on :8081 with `studio`/`s3cret` and `ROLAP_CLICKHOUSE_ENDPOINT=127.0.0.1:9000` (stop the old `rolap-server.exe` first — Windows file lock) | `[ ]` |
+| S4 | Replay Excel's statements with `test-workspace/scripts/execute-probe.ps1` and diff axes / `HierarchyInfo` / tuple members / cell ordinals against `%TEMP%\x-crash3-ref.xml` and `%TEMP%\x-slicer2-ref.xml` | `[ ]` |
+| S5 | User retest in Excel: Brand → Rows, Unit Sales + Store Sales → Values (read `app.log.2026-11-07` on failure) | `[ ]` |
+| S6 | Update `AGENTS.md`, `test-workspace/README.md`, `docs/PHASE3-T4-MDXDATASET-PARITY.md` with D1–D5 and the cellset ordinal/tuple contract | `[ ]` |
+| S7 | Commit code + docs, including the two new corpus cases (`02-dimensions/crossjoin-measures.mdx`, `03-filters/where-measure.mdx`) | `[ ]` |
+| S8 | Finish `plans/archive/TASKS.md` §3d wording cleanup (stray `].`, lost backticks) and repair its lost arrows/em dashes | `[ ]` |
+
+---
+
+## Archived
+
+| Task | Plan / Spec | Outcome |
+|---|---|---|
+| Phase 3 closeout: Excel → ClickHouse, live | [`plans/archive/PLAN.md`](plans/archive/PLAN.md) · [`plans/archive/SPEC.md`](plans/archive/SPEC.md) | Archived 2026-11-09: T1–T3 and T5–T7 landed (MSOLAP handshake, governor, RLS, DuckDB execution, wire proof, real PivotTable). Remaining T4/T8 items moved into the active Phase 3 section above |
+| Desktop UI modernization pass (R1–R9) | [`plans/archive/UI-MODERNIZATION-PLAN.md`](plans/archive/UI-MODERNIZATION-PLAN.md) · [`plans/archive/UI-MODERNIZATION-SPEC.md`](plans/archive/UI-MODERNIZATION-SPEC.md) | Done 2026-11-09. Tokens, shell, dashboard, results grid and page polish landed on top of the M1–M6 design system. `typecheck` clean, `npm test` 119/119, `vite build` OK, 92 Playwright journeys green against the built bundle on `127.0.0.1:1421`. Found and fixed the CSV header bug (`[object Object]`) and the div grid's missing ARIA table roles. |
+| Desktop logging + Excel interop session list | [`plans/archive/TASKS.md`](plans/archive/TASKS.md) | Superseded: the UI log-folder setting and daily rotation shipped; interop traps promoted into `AGENTS.md` and `test-workspace/README.md`. §1a (server log dir/prefix) and §2a (size-based rotation) are still open — see Deferred |
+
+---
+
+## Deferred (tracked, not scheduled)
+
+Carried from `AGENTS.md` § Future work; each needs a PLAN/SPEC pair before it
+starts, and an ADR if it changes a crate boundary or storage decision.
+
+- `[ ]` True server-side query cancellation (`cancel_query` → ClickHouse query id).
+- `[ ]` Workspace persistence in `OlapAssist.yaml` (`get_workspace`/`save_workspace`).
+- `[ ]` Server-side pagination or a virtualized grid beyond the 500-row render cap.
+- `[ ]` `DBSCHEMA_COLUMNS` reconciliation with the eMondrian oracle (13 vs 28 columns).
+- `[ ]` Default log dir/prefix for the `rolap-server` binary — decide whether it is `%TEMP%\rolap-server.log.<date>` (dir `%TEMP%`, distinct prefix) rather than sharing `app.log`; surface the resolved default in Settings (archived `TASKS.md` §1a).
+- `[ ]` Size-based log rotation for a single busy day (`rolling::daily` has no cap; needs a custom appender) — only if asked (archived `TASKS.md` §2a).
+
+---
+
+## Gate for any task marked done
+
+1. `npm run typecheck` and `npm test` green in `crates/rolap-desktop/apps/desktop`.
+2. `npx vite build` succeeds.
+3. Playwright journeys green (`playwright.no-webserver.config.ts` against a
+   prebuilt `dist-e2e`, since the default `webServer` build exceeds its 300 s
+   timeout on this machine).
+4. Rust gate unchanged: `scripts/cargo.ps1 fmt --all -- --check`,
+   `clippy --workspace --all-targets -- -D warnings`, `test --workspace -j 2`.
+5. The evidence is written down — screenshots, log excerpts, or a report — not
+   just asserted in a commit message.

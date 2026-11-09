@@ -20,7 +20,7 @@ import { defineConfig, devices } from '@playwright/test'
  * `webServer` below for why.
  */
 const port = 1421
-const baseURL = `http://localhost:${port}`
+const baseURL = `http://127.0.0.1:${port}`
 
 export default defineConfig({
   testDir: './e2e',
@@ -52,7 +52,7 @@ export default defineConfig({
     command:
       'npm run typecheck && npx vite build --outDir dist-e2e && npx vite preview --outDir dist-e2e --port ' +
       port +
-      ' --strictPort',
+      ' --strictPort --host 127.0.0.1',
     url: baseURL,
     reuseExistingServer: !process.env.CI,
     // Generous, because the build is the slow part and happens here.

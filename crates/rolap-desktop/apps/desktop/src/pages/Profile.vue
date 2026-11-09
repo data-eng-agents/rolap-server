@@ -57,7 +57,7 @@ const loadProfile = async () => {
 <template>
   <div class="space-y-4">
     <div class="flex items-center justify-between">
-      <h1 class="text-2xl font-bold tracking-tight">Profile</h1>
+      <h1 class="text-lg font-semibold tracking-tight">Profile</h1>
       <p class="text-sm text-muted-foreground">
         Schema model — unavailable values are shown as “—”, never invented.
       </p>
@@ -67,9 +67,10 @@ const loadProfile = async () => {
       Loading profile…
     </div>
 
-    <ProfilePanel v-else :cubes="cubes" />
     <div v-else-if="cubes.length === 0 && !loading" class="p-6 text-center text-xs text-muted-foreground">
       No model available.
     </div>
+
+    <ProfilePanel v-else :cubes="cubes" />
   </div>
 </template>

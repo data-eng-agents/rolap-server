@@ -122,3 +122,101 @@ every direct probe, and earlier real Excel sessions (server-log SessionIds at
 in Excel, retry with the VPN off and give the PQ connector time to finish JIT;
 the Server field is the modern connector's and it needs `http://localhost:8081/xmla`
 then Basic `studio`/`s3cret`.
+
+## 3c. "The schema of the store declared that a column never contain null values" — RESOLVED
+
+The full text Excel showed was *"error on the rowset store. An unexpected error
+was detected. the schema of the store declared that a column never contain null
+values but a null value specified."* It names no rowset, so the log is the only
+way in: the last `xmla request` before the error is the one to inspect. Two
+different defects produced the identical message, one on each pass.
+
+1. **`DISCOVER_DATASOURCES` omitted two oracle columns** (`ProviderType`,
+   `AuthenticationMode`). That rowset is asked while the connection *opens*, so
+   the failure came before any cube metadata; the session stopped right after
+   it. MSOLAP's rowset store declares both non-nullable, so an absent element
+   is a null. Now `MDP` / `Authenticated` — `Authenticated` rather than the
+   oracle's `Unauthenticated` because this server answers 401 with a Basic
+   challenge. The invented `ProviderDataSource` column was dropped.
+
+2. **`MDSCHEMA_LEVELS` emitted `DESCRIPTION` out of `xsd:sequence` order.**
+   The schema declares `… LEVEL_TYPE, CUSTOM_ROLLUP_SETTINGS,
+   LEVEL_UNIQUE_SETTINGS, LEVEL_IS_VISIBLE, DESCRIPTION, LEVEL_ORIGIN …`, but
+   every dimension row emitted `DESCRIPTION` right after `LEVEL_TYPE`. The
+   client reads rows positionally against the schema it was served, so an empty
+   `DESCRIPTION` landed in the `xsd:int` column `CUSTOM_ROLLUP_SETTINGS` — a
+   null in a non-nullable column, one step later, when the pivot field list
+   asked for levels.
+
+Why this took two passes: `adomd-probe.ps1` reads every rowset through ADOMD.NET
+and reported all-OK, because ADOMD builds a `DataSet` from *our* schema and is
+therefore lenient. MSOLAP is not. An all-OK ADOMD run is necessary, not
+sufficient.
+
+Guard rails added in the same change:
+- `assert_rows_follow_xsd` + `every_served_rowset_emits_its_columns_in_xsd_order`
+  — every element a row emits must be declared and appear in `xsd:sequence`
+  order, for all 27 advertised rowsets.
+- `assert_oracle_shape` — exact column set and order for `DISCOVER_DATASOURCES`,
+  `MDSCHEMA_MEMBERS`, `MDSCHEMA_MEASUREGROUP_DIMENSIONS`.
+- `MDSCHEMA_MEMBERS` and `MDSCHEMA_MEASUREGROUP_DIMENSIONS` aligned to the
+  oracle's column sets (dropped `DIMENSION_NAME`, `HIERARCHY_NAME`,
+  `LEVEL_NAME`, `MEMBER_KEY`, `IS_PLACEHOLDER`, `IS_DATAMEMBER`,
+  `DIMENSION_IS_DEGENERATE`; added `MEMBER_GUID`, `TREE_OP`).
+- Tools promoted: `test-workspace/scripts/rowset-diff.ps1` (column sets both
+  ways, every rowset) and `test-workspace/scripts/adomd-probe.ps1` (ADOMD run
+  with full exception chains). Both replace ad-hoc `%TEMP%` scripts.
+
+109 `rolap-xmla` lib tests pass. Verified live: `MDSCHEMA_LEVELS` now returns
+`CUSTOM_ROLLUP_SETTINGS` before `DESCRIPTION` in all 8 rows, and
+`rowset-diff.ps1` reports **MATCH for 16 of 17 rowsets**. Confirmed by the user
+in Excel on 2026-11-07 — the PivotTable connects, lists the cube, and shows
+Product/Time members.
+
+The one remaining difference is `DBSCHEMA_COLUMNS`: we serve the 28-column OLE
+DB set and eMondrian serves 13 of those columns, spelling `COLUMN_HASDEFAULT`
+as `COLUMN_HAS_DEFAULT`. It is deliberately left alone — no client in the
+captured sessions asks for it, both spellings are defensible, and "fixing" it
+without a client that needs it would be guessing. If a future session does see
+a `DBSCHEMA_COLUMNS` request in the log, that is the rowset to reconcile.
+## 3d. The pivot-cache refresh statement — RESOLVED
+
+After the rowset fixes above, the pivot connected and listed members, but
+dragging a field onto it failed with a SOAP fault *inside* HTTP 200:
+`Failed to parse MDX: … Hierarchize`. Excel's pivot-cache refresh sends one
+statement, and four things in it were wrong here in turn:
+
+1. **FORMAT_STRING lexes as a keyword.** The lexer needs a FormatString
+   token for WITH MEMBER … FORMAT_STRING = '…', and CELL PROPERTIES …,
+   FORMAT_STRING, … sent it back into a parser that only knew keywords.
+   Property names now accept identifiers *and* the keyword tokens that spell
+   them.
+2. **DrilldownLevel had no one-argument form, and Hierarchize /
+   AddCalculatedMembers had no production at all.**
+3. **The drilled (All) row was crossed away.** A set literal resolves to a
+   Tuple that owns no dimension, so lowering read {[Product].[All
+   Products]} as a multi-dimension tuple instead of a union and kept only the
+   children. child_dim is now recursive (a Tuple takes the dimension all its
+   children agree on).
+4. **A query with no measure on any axis returned no cells.** MDX evaluates the
+   cube's default measure in that case; Cube::default_measure (first
+   aggregatable measure, calculated ones skipped) now supplies it.
+
+Plus the property contract, pinned against the eMondrian capture of the same
+statement: DIMENSION PROPERTIES PARENT_UNIQUE_NAME is declared in
+HierarchyInfo after DisplayInfo and carried on every member that has a
+parent (the (All) member omits it), and CELL PROPERTIES are declared in
+CellInfo in the asked order with only Value, FormatString and FontFlags
+materialized per cell.
+
+The statement is a corpus case
+(	est-workspace/tests/mdx/04-functions/hierarchize-addcalculatedmembers.mdx)
+and is registered in both harness suites, so the grammar, the lowered plan
+(lower_seed__excel_pivot_refresh) and the MDDataSet shape cannot regress
+silently. Verified live server-side: the answer now carries the
+[Product].[All Products] tuple first, then [Product].[Brand A]… with
+PARENT_UNIQUE_NAME = [Product].[All Products] on each, and one cell per tuple.
+The user has not re-tested Excel against this build yet.
+
+DisplayInfo stays   (decided in docs/PHASE3-T4-MDXDATASET-PARITY.md
+item 4); our values 0 vs the oracle's 65539/1/131074 is the one known gap.

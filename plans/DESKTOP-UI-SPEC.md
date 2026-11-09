@@ -1,6 +1,6 @@
 # Desktop UI Spec — OlapAssist Studio
 
-> Companion to `SPEC.md` (v1 product spec) and `DESKTOP_SPEC.md` (control-plane
+> Companion to `docs/SPEC.md` (v1 product spec) and `DESKTOP_SPEC.md` (control-plane
 > HTTP layer). Covers only the Tauri 2 + Vue 3 desktop shell: chrome, results
 > grid, explorer, filters, SQL panel, landing page, tests.
 >
@@ -181,7 +181,7 @@ Defect IDs from DataVu's screenshot-audit method, applied to ROLAP:
 
 ## 5. Out of scope
 
-- Rust engine changes (XMLA, MDX, IR, SQL compiler, connectors) — governed by `AGENTS.md` hard rules and `PLAN.md` Phase 3 closeout.
+- Rust engine changes (XMLA, MDX, IR, SQL compiler, connectors) - governed by `AGENTS.md` hard rules and the archived `plans/archive/PLAN.md` Phase 3 closeout.
 - Doris backend (Phase 4), Power BI/DAX (Phase 6).
 - Licensing/entitlement (`docs/LICENSING.md`).
 - Packaged-app installers (`tauri build`) — manual checklist item, not spec scope.

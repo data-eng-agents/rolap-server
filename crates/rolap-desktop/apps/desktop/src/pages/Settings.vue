@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from 'vue'
-import { Server, Database, Save, RefreshCw, Trash2 } from '@lucide/vue'
+import { Server, Database, Save, RefreshCw, Trash2, FolderOpen } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
@@ -39,6 +39,15 @@ const queriesExecuted = ref(0)
 const version = ref('')
 const backend = ref('')
 
+// Log folder settings (OlapAssist.yaml `logging.dir`)
+const logDir = ref('')
+const configuredLogDir = ref('')
+const projectRoot = ref('')
+const projectLogDir = ref('')
+const tempDir = ref('')
+const tempDirSource = ref('')
+const savingLogDir = ref(false)
+
 const saveSettings = async () => {
     try {
       // Credentials are sent only when the user has typed something, so opening
@@ -57,6 +66,18 @@ const saveSettings = async () => {
       await testConnection()
     } catch (e) {
       toast.error(`Save failed: ${typeof e === 'string' ? e : String(e)}`)
+    }
+  }
+
+const saveLogDir = async () => {
+    savingLogDir.value = true
+    try {
+      const dir = await invoke<{ dir: string }>('set_log_dir', { dir: logDir.value })
+      toast.success(`Logs now written to ${dir.dir}`)
+    } catch (e: any) {
+      toast.error(`Save failed: ${typeof e === 'string' ? e : String(e)}`)
+    } finally {
+      savingLogDir.value = false
     }
   }
 
@@ -155,7 +176,30 @@ onMounted(() => {
   const store = useQueryTabsStore()
   queriesExecuted.value = store.history.length
   syncBreadcrumbs()
+  loadLoggingSettings()
 })
+
+const loadLoggingSettings = async () => {
+  try {
+    const s = await invoke<{
+      dir?: string
+      configured_dir?: string
+      project_root?: string
+      project_log_dir?: string
+      temp_dir?: string
+      temp_dir_source?: string
+    }>('get_logging_settings', {})
+    logDir.value = s.dir ?? ''
+    configuredLogDir.value = s.configured_dir ?? ''
+    projectRoot.value = s.project_root ?? ''
+    projectLogDir.value = s.project_log_dir ?? ''
+    tempDir.value = s.temp_dir ?? ''
+    tempDirSource.value = s.temp_dir_source ?? ''
+  } catch (e: any) {
+    // Non-fatal: Settings still works without log dir info.
+    console.warn('Could not load logging settings:', e)
+  }
+}
 
 /**
  * `Settings > OlapAssistServer` or `Settings > ... (offline)`.
@@ -178,12 +222,21 @@ watch([version, backend], syncBreadcrumbs)
 </script>
 
 <template>
-  <div class="space-y-6 max-w-3xl">
+  <!--
+    Fills the window, like every other page.
+
+    This page used `max-w-3xl`: on a maximized window every card stayed 768 px
+    wide against ~1600 px of empty space, which reads as a broken layout rather
+    than a deliberate form width. Cards now sit in a responsive grid so the
+    width is used without stretching a single input to the full window.
+  -->
+  <div class="w-full space-y-6">
     <div>
-      <h1 class="text-3xl font-bold tracking-tight">Settings</h1>
+      <h1 class="text-lg font-semibold tracking-tight">Settings</h1>
       <p class="text-muted-foreground">The XMLA endpoint this app talks to.</p>
     </div>
 
+    <div class="grid grid-cols-1 items-start gap-6 xl:grid-cols-2">
     <Card>
       <div class="p-4 border-b flex items-center gap-2">
         <Server class="h-5 w-5 text-primary" />
@@ -236,6 +289,51 @@ watch([version, backend], syncBreadcrumbs)
           <Badge :variant="version && version !== 'unknown' ? 'default' : 'destructive'">
             {{ version && version !== 'unknown' ? 'Connected' : 'Disconnected' }}
           </Badge>
+        </div>
+      </div>
+    </Card>
+
+    <Card>
+      <div class="p-4 border-b flex items-center gap-2">
+        <FolderOpen class="h-5 w-5 text-primary" />
+        <h2 class="font-medium">Log Folder</h2>
+      </div>
+      <div class="p-4 space-y-4">
+        <div class="space-y-2">
+          <Label for="logDir">Log directory</Label>
+          <div class="flex items-center gap-1">
+            <Input id="logDir" v-model="logDir" type="text" placeholder="<project>/logs or an absolute path" />
+            <Button size="sm" class="h-8 px-2 text-xs" :disabled="savingLogDir" @click="saveLogDir">
+              Save
+            </Button>
+          </div>
+        </div>
+        <p class="text-xs text-muted-foreground">
+          Where `app.log.&lt;date&gt;` JSON lines are written. Resolution order:
+          this setting → `ROLAP_LOG_DIR` env var → project folder's `logs/`
+          → `%TEMP%\olap-assist`. Persisted to `OlapAssist.yaml`.
+        </p>
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
+          <div>
+            <p class="text-muted-foreground">Current dir</p>
+            <p class="font-mono truncate">{{ logDir || 'loading...' }}</p>
+          </div>
+          <div v-if="configuredLogDir">
+            <p class="text-muted-foreground">From OlapAssist.yaml</p>
+            <p class="font-mono truncate">{{ configuredLogDir }}</p>
+          </div>
+          <div v-if="projectRoot">
+            <p class="text-muted-foreground">Project folder</p>
+            <p class="font-mono truncate">{{ projectRoot }}</p>
+          </div>
+          <div v-if="projectLogDir">
+            <p class="text-muted-foreground">Project logs dir</p>
+            <p class="font-mono truncate">{{ projectLogDir }}</p>
+          </div>
+          <div v-if="tempDir">
+            <p class="text-muted-foreground">Temp fallback</p>
+            <p class="font-mono truncate">{{ tempDirSource }} → {{ tempDir }}</p>
+          </div>
         </div>
       </div>
     </Card>
@@ -306,5 +404,6 @@ watch([version, backend], syncBreadcrumbs)
         </Button>
       </div>
     </Card>
+    </div>
   </div>
 </template>

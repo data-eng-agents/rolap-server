@@ -198,18 +198,38 @@ export const RESPONSES: Record<string, unknown> = {
   restore_schema_archive: { success: true, archivedCurrent: true },
 
   reload_schema: { reloaded: true },
+  /**
+   * The real `get_cube_graph` wire shape: snake_case, dimensions nested inside
+   * the cube, and joins on each dimension. The mock previously returned
+   * camelCase `factTable` plus top-level `dimensions`/`edges`, which no command
+   * produces - so Schema Studio's summary read zeros against the real server
+   * while the test passed against the mock.
+   */
   get_cube_graph: {
     cubes: [
       {
-        id: 'sales',
         name: 'sales',
-        factTable: 'sales_fact',
-        grain: 'store_id',
-        measures: [{ name: 'sales_amount', aggregation: 'sum' }],
+        description: null,
+        datasource: 'clickhouse_prod',
+        fact_table: 'sales_fact',
+        grain: 'one row per order line',
+        source_file: SCHEMA_FILE,
+        measures: [
+          { name: 'sales_amount', column: 'net_amount', aggregation: 'sum', expression: null },
+          { name: 'freight_cost', column: 'freight', aggregation: 'sum', expression: null },
+        ],
+        dimensions: [
+          {
+            name: 'store',
+            table: 'store_dim',
+            ref: null,
+            join: { fact_column: 'store_id', dim_column: 'store_id', relationship: 'many_to_one' },
+            hierarchies: [{ name: 'Store', levels: [{ name: 'Store Name', column: 'store_name' }] }],
+          },
+        ],
+        roles: [],
       },
     ],
-    dimensions: [{ id: 'store', name: 'store', table: 'store_dim' }],
-    edges: [{ source: 'sales', target: 'store' }],
     notes: [],
   },
 

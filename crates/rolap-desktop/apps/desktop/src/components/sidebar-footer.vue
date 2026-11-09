@@ -30,44 +30,44 @@ const navigate = (path: string) => {
 </script>
 
 <template>
-  <div class="border-t p-2">
+  <div class="shrink-0 border-t p-1.5">
     <DropdownMenu v-model:open="open">
       <DropdownMenuTrigger as-child>
-        <button class="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground">
-          <div class="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-primary-foreground text-xs font-bold">
+        <button class="flex w-full items-center gap-2.5 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-sidebar-accent">
+          <div class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
             OA
           </div>
-          <div class="flex-1 text-left">
-            <div class="text-sm font-medium">OlapAssist</div>
-            <div class="text-xs text-muted-foreground">v0.1.0</div>
+          <div class="min-w-0 flex-1 leading-tight">
+            <div class="truncate text-xs font-medium">OlapAssist</div>
+            <div class="text-[10px] text-fg-tertiary">v0.1.0 · local</div>
           </div>
-          <ChevronsUpDown class="h-4 w-4 text-muted-foreground" />
+          <ChevronsUpDown class="h-3.5 w-3.5 shrink-0 text-fg-tertiary" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuPortal>
-      <DropdownMenuContent align="start" :side-offset="4" class="z-50 w-56 overflow-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md">
-        <DropdownMenuLabel>
-          <div class="flex items-center gap-2">
-            <div class="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-primary-foreground text-xs font-bold">
-              OA
+        <DropdownMenuContent align="start" :side-offset="6" class="z-50 w-56 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-popover">
+          <DropdownMenuLabel>
+            <div class="flex items-center gap-2 px-1 py-1">
+              <div class="flex h-7 w-7 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
+                OA
+              </div>
+              <div>
+                <div class="text-xs font-medium">OlapAssist</div>
+                <div class="text-[10px] text-fg-tertiary">v0.1.0</div>
+              </div>
             </div>
-            <div>
-              <div class="text-sm font-medium">OlapAssist</div>
-              <div class="text-xs text-muted-foreground">v0.1.0</div>
-            </div>
-          </div>
-        </DropdownMenuLabel>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          v-for="item in menuItems"
-          :key="item.label"
-          @click="navigate(item.path)"
-          class="relative flex cursor-pointer select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none transition-colors hover:bg-accent hover:text-accent-foreground"
-        >
-          <component :is="item.icon" class="mr-2 h-4 w-4" />
-          <span>{{ item.label }}</span>
-        </DropdownMenuItem>
-      </DropdownMenuContent>
+          </DropdownMenuLabel>
+          <DropdownMenuSeparator class="-mx-1 my-1 h-px bg-border" />
+          <DropdownMenuItem
+            v-for="item in menuItems"
+            :key="item.label"
+            @click="navigate(item.path)"
+            class="relative flex cursor-pointer select-none items-center rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent hover:text-accent-foreground"
+          >
+            <component :is="item.icon" class="mr-2 h-3.5 w-3.5 text-fg-tertiary" />
+            <span>{{ item.label }}</span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
       </DropdownMenuPortal>
     </DropdownMenu>
   </div>

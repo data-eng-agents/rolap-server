@@ -53,13 +53,40 @@ impl SchemaKind {
 
 /// Workspace root for schema file resolution.
 ///
-/// `ROLAP_WORKSPACE_ROOT` wins (tests, dev); otherwise the process working
-/// directory. Never used for the archive base directly — see
-/// [`archive_base_for`] (F11).
+/// `ROLAP_WORKSPACE_ROOT` wins (tests, dev). Otherwise the process working
+/// directory is walked upwards to the first ancestor with a `schemas/`
+/// directory, then to the repository root (`.git`), and only then does it
+/// fall back to the working directory itself.
+///
+/// The walk matters: `schema:` paths in `OlapAssist.yaml` are repository
+/// relative (`schemas/examples/foodmart_cube.yaml`), while the desktop is
+/// normally launched from `crates/rolap-desktop`. Using the bare working
+/// directory left Schema Studio's file list empty and logged
+/// "parent directory does not exist: ...\\crates\\rolap-desktop\\schemas\\examples"
+/// from `get_cube_graph` - a loaded model with nothing selectable.
+///
+/// Never used for the archive base directly — see [`archive_base_for`] (F11).
 pub fn workspace_root() -> PathBuf {
-    std::env::var("ROLAP_WORKSPACE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    if let Ok(explicit) = std::env::var("ROLAP_WORKSPACE_ROOT") {
+        return PathBuf::from(explicit);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    discover_workspace_root(&cwd)
+}
+
+/// Pure half of [`workspace_root`], so the ancestor walk is testable.
+pub fn discover_workspace_root(start: &Path) -> PathBuf {
+    for ancestor in start.ancestors() {
+        if ancestor.join("schemas").is_dir() {
+            return ancestor.to_path_buf();
+        }
+    }
+    for ancestor in start.ancestors() {
+        if ancestor.join(".git").exists() {
+            return ancestor.to_path_buf();
+        }
+    }
+    start.to_path_buf()
 }
 
 /// Resolve a user-supplied path to a canonical absolute path inside `root`.
@@ -463,7 +490,7 @@ fn check_xml(
 
     macro_rules! check_element {
         ($e:expr) => {{
-            let raw = String::from_utf8_lossy($e.name().as_ref()).to_string();
+            let raw = $e.name().as_ref().to_string();
             let local = raw.rsplit(':').next().unwrap_or(&raw).to_string();
             if root.is_none() {
                 root = Some(local.clone());
@@ -471,12 +498,7 @@ fn check_xml(
             let attrs: Vec<(String, String)> = $e
                 .attributes()
                 .flatten()
-                .map(|a| {
-                    (
-                        String::from_utf8_lossy(a.key.as_ref()).to_string(),
-                        String::from_utf8_lossy(&a.value).to_string(),
-                    )
-                })
+                .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
                 .collect();
             let attr = |k: &str| attrs.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
             match local.as_str() {
@@ -542,7 +564,7 @@ fn check_xml(
                 check_element!(e);
             }
             Ok(Event::End(e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let raw = e.name().as_ref().to_string();
                 let local = raw.rsplit(':').next().unwrap_or(&raw).to_string();
                 if stack.last().map(|s| s == &local).unwrap_or(false) {
                     stack.pop();
@@ -1102,6 +1124,49 @@ mod tests {
         let mut f = std::fs::File::create(&p).unwrap();
         f.write_all(content.as_bytes()).unwrap();
         p
+    }
+
+    /// Regression: the desktop is launched from `crates/rolap-desktop`, so
+    /// using the bare working directory as the workspace root found no
+    /// `schemas/` directory there. Schema Studio then listed nothing while the
+    /// server still reported a loaded model - "shown but not selectable".
+    #[test]
+    fn workspace_root_walks_up_to_the_directory_holding_schemas() {
+        let root = tmp_root("walk-up");
+        let nested = root.join("crates/rolap-desktop");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        assert_eq!(discover_workspace_root(&nested), root);
+    }
+
+    #[test]
+    fn workspace_root_prefers_schemas_over_a_deeper_git_directory() {
+        let root = tmp_root("walk-preference");
+        std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+        let nested = root.join("nested/work");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // `schemas/` is the schema-specific marker and wins, even though the
+        // `nested/.git` directory is closer to the start.
+        assert_eq!(discover_workspace_root(&nested), root);
+    }
+
+    #[test]
+    fn workspace_root_falls_back_to_the_repository_root_then_the_start() {
+        let base = std::env::temp_dir().join(format!("rolap-schema-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let nested = repo.join("crates/desktop");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        // No `schemas/` anywhere, but `.git` marks the repository root.
+        assert_eq!(discover_workspace_root(&nested), repo);
+
+        // Neither marker: the start directory is the honest answer, and the
+        // commands that use it report the missing root rather than guessing.
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        assert_eq!(discover_workspace_root(&nested), nested);
     }
 
     const GOOD_YAML: &str = r#"cube:

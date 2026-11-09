@@ -83,6 +83,12 @@ Write-Host '  logs: ~/OlapAssistant/logs/app.log.<YYYY-MM-DD>  (JSON lines)'
 Write-Host '  view them in-app via the bug icon in the header, or /logs'
 Write-Host ''
 
+# Schema paths in OlapAssist.yaml are relative to the repository root
+# (`schema: schemas/examples/foodmart_cube.yaml`); rolap-desktop resolves them
+# against ROLAP_WORKSPACE_ROOT or the working directory. Launching with
+# -WorkingDirectory $crateDir alone leaves Explorer and the Schema file list
+# empty and logs "parent directory does not exist".
+$env:ROLAP_WORKSPACE_ROOT = (Split-Path -Parent (Split-Path -Parent $crateDir))
 $proc = Start-Process -FilePath $exe -WorkingDirectory $crateDir -PassThru
 Write-Host "pid: $($proc.Id)"
 

@@ -182,16 +182,11 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         v-for="f in state.applied"
         :key="f.id"
         @click="doRemove(f.id)"
+        :aria-label="`Remove filter ${chipLabel(f)}`"
         class="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs text-fg-tertiary hover:bg-accent"
       >
         <span class="truncate max-w-[200px]">{{ chipLabel(f) }}</span>
-        <button
-          @click.stop="doRemove(f.id)"
-          class="ml-1 p-0.5 rounded hover:bg-destructive/10 text-destructive hover:text-destructive"
-          aria-label="Remove filter"
-        >
-          <span class="h-2.5 w-2.5">✕</span>
-        </button>
+        <span class="ml-1 h-2.5 w-2.5 text-destructive" aria-hidden="true">✕</span>
       </button>
       <span v-if="state.applied.length === 0" class="text-xs text-fg-tertiary italic">none</span>
     </div>

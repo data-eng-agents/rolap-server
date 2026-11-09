@@ -457,7 +457,7 @@ onUnmounted(() => {
             <span class="text-xs text-muted-foreground">{{ activeFile?.kind }}</span>
           </div>
           <div class="flex items-center gap-1">
-            <Button @click="copyContent" variant="ghost" size="icon" class="h-7 w-7">
+            <Button @click="copyContent" variant="ghost" size="icon" class="h-7 w-7" aria-label="Copy schema content">
               <Copy class="h-3.5 w-3.5" />
             </Button>
           </div>

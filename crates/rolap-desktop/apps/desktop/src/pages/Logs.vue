@@ -259,8 +259,9 @@ watch(
       <Card class="p-3">
         <div class="flex items-end gap-3 flex-wrap">
           <div>
-            <label class="text-xs font-medium mb-1 block">Level</label>
+            <label class="text-xs font-medium mb-1 block" for="level-filter">Level</label>
             <select
+              id="level-filter"
               :value="store.level"
               class="h-8 rounded border bg-background px-2 text-xs"
               @change="store.setLevel(($event.target as HTMLSelectElement).value)"

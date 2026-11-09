@@ -48,7 +48,11 @@ M7 progress:
 - [ ] DPI check at 100/125/150 % Windows scaling
 - [ ] Full manual packaged-app checklist (T-MAN-01…25)
 - [ ] Performance report on results grid (open/page/sort/scroll/heap)
-- [ ] Accessibility pass (axe, keyboard-only walkthrough)
+- [x] Accessibility pass (axe, keyboard-only walkthrough): axe-core/playwright
+      added as dev dep; e2e/regressions/accessibility.spec.ts covers 9 pages
+      × 2 themes (18 tests), zero critical/serious violations in light and
+      dark. Fixed tab-bar.vue (role=tablist/tab composition), Schema.vue
+      (button-name), Logs.vue (select-name). Committed.
 - [ ] Update README: desktop shortcuts, how to run UI tests
 
 The screenshot comparison half is done — before in

@@ -8,6 +8,7 @@ import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
 import { kindOf } from '@/lib/columnKinds'
 import { buildCsv } from '@/lib/csv'
+import { formatSql } from '@/lib/sqlFormat'
 import { formatCell } from '@/lib/formatCell'
 import { computeColumnWidths } from '@/lib/computeColumnWidths'
 import Editor from '@/components/QueryEditor.vue'
@@ -71,6 +72,12 @@ const pagedHistory = computed(() => {
 const totalHistoryPages = computed(() => Math.ceil(filteredHistory.value.length / historyPageSize))
 
 const activeTab = computed(() => store.activeTab)
+
+// The generated statement is shown through the deterministic formatter
+// (`sqlFormat.ts`, T-UNIT-09): the warehouse receives the raw one-liner, but a
+// human reads a clause-per-line statement. `copySql` still copies the raw text —
+// a formatted copy would no longer be the statement that ran.
+const formattedSql = computed(() => formatSql(activeTab.value?.result?.sql ?? ''))
 
 /**
  * `Query Console > <tab title> > <state>`.
@@ -732,7 +739,7 @@ onUnmounted(() => {
                 'flex-1 p-3 font-mono text-xs leading-relaxed' +
                 (wrapSql ? ' whitespace-pre-wrap break-words' : ' whitespace-pre overflow-x-auto')
               "
-            >{{ activeTab.result.sql }}</pre>
+            >{{ formattedSql }}</pre>
             <p v-else class="p-4 text-xs text-muted-foreground">
               This server did not report the generated SQL. It is returned in the
               <code>x-rolap-generated-sql</code> response header; update rolap-server to see it here.

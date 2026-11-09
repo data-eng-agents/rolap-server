@@ -40,3 +40,23 @@ test('quoted strings preserved', () => {
   const out = formatSql("select * from t where name = 'foo'")
   assert.ok(out.includes("'foo'"))
 })
+
+test('function calls keep the parenthesis attached', () => {
+  // The e2e SQL panel asserts on `sum("unit_sales")`; `sum ("unit_sales")`
+  // would be a silent regression that still looks formatted.
+  const out = formatSql('select sum("unit_sales") from t')
+  assert.ok(out.includes('sum("unit_sales")'), out)
+  assert.ok(!out.includes('sum ('), out)
+})
+
+test('qualified names have no spaces around the dot', () => {
+  const out = formatSql('select t.a from t')
+  assert.ok(out.includes('t.a'), out)
+})
+
+test('group by and order by each open a new line', () => {
+  const out = formatSql('select a from t group by a order by a')
+  const lines = out.split('\n').map((l) => l.trim())
+  assert.ok(lines.some((l) => l === 'GROUP BY a'), out)
+  assert.ok(lines.some((l) => l === 'ORDER BY a'), out)
+})

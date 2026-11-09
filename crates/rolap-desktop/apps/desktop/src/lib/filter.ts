@@ -40,8 +40,6 @@ export interface FilterState {
   draft: Filter | null
 }
 
-export const NULL_LABEL = '(null)'
-
 /** Per-kind operator matrix. */
 const OPERATORS: Record<FilterKind, FilterOp[]> = {
   text: ['eq', 'ne', 'contains', 'startsWith', 'endsWith', 'in', 'isNull', 'isNotNull'],

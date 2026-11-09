@@ -1,1 +1,0 @@
-<script setup lang="ts">import { cn } from '@/lib/utils'</script><template><div class="animate-pulse rounded-md bg-muted" v-bind="$attrs" :class="cn($attrs.class)" /></template>

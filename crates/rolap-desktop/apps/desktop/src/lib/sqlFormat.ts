@@ -14,9 +14,10 @@ const KEYWORDS = new Set([
   'end', 'union', 'all', 'exists', 'between', 'asc', 'desc',
 ])
 
+// Single-word clause starters. `GROUP BY` / `ORDER BY` are handled in the
+// word loop as two-token clauses, because the tokeniser splits on whitespace.
 const CLAUSE_KEYWORDS = new Set([
-  'select', 'from', 'where', 'group by', 'having', 'order by', 'limit',
-  'union', 'all',
+  'select', 'from', 'where', 'having', 'limit', 'union', 'all',
 ])
 
 /** Tokenise SQL into words, quoted strings and single-char punctuation. */
@@ -68,50 +69,70 @@ export function formatSql(sql: string): string {
     line = ''
   }
 
-  const isClauseStart = (word: string) =>
-    CLAUSE_KEYWORDS.has(word.toLowerCase())
+  // Append a token, inserting a space only where SQL reads better with one.
+  // No space after an opening bracket, a dot, or another opening bracket:
+  // `sum(x)` and `a.b` must survive formatting unchanged, and the e2e suite
+  // asserts on `sum("unit_sales")`.
+  const append = (text: string) => {
+    const last = line.slice(-1)
+    const needsSpace = line.trim().length > 0 && !/[(.[]/.test(last)
+    line += (needsSpace ? ' ' : '') + text
+  }
 
-  for (const t of tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]
+
     if (t.type === 'string') {
-      if (line.trim().length > 0) line += ' '
-      line += t.value
+      append(t.value)
       continue
     }
+
     if (t.type === 'punct') {
       if (t.value === ',') {
         line += ','
         flush() // comma-separated items each on their own line
       } else if (t.value === '(') {
-        line += ' ('
+        // Function calls keep the parenthesis attached: `sum(x)`, not `sum (x)`.
+        const last = line.slice(-1)
+        line += /[\w"')\]]/.test(last) ? '(' : line.trim() ? ' (' : '('
       } else if (t.value === ')') {
         line += ')'
         indent = Math.max(0, indent - 1)
       } else if (t.value === ';') {
         line += ';'
         flush()
+      } else if (t.value === '.') {
+        line += '.' // qualified names have no spaces around the dot
       } else {
-        // operators like = . * > <
-        if (line.trim().length > 0) line += ' '
-        line += t.value
+        // operators like = * > <
+        append(t.value)
       }
       continue
     }
-    // word
-    const upper = t.value.toUpperCase()
-    const isKeyword = KEYWORDS.has(t.value.toLowerCase())
-    const isClause = isClauseStart(t.value)
 
-    if (isClause && line.trim().length > 0) {
-      flush()
-      if (t.value.toLowerCase() === 'select') indent = 0
+    // word
+    const lower = t.value.toLowerCase()
+
+    // Two-word clause starters: GROUP BY / ORDER BY each open a new line.
+    if (
+      (lower === 'group' || lower === 'order') &&
+      tokens[i + 1]?.type === 'word' &&
+      tokens[i + 1].value.toLowerCase() === 'by'
+    ) {
+      if (line.trim().length > 0) flush()
+      line = lower === 'group' ? 'GROUP BY' : 'ORDER BY'
+      i++ // consume the `by`
+      continue
     }
-    if (isKeyword) {
-      if (line.trim().length > 0) line += ' '
-      line += upper
-    } else {
-      if (line.trim().length > 0) line += ' '
-      line += t.value
+
+    if (CLAUSE_KEYWORDS.has(lower)) {
+      if (line.trim().length > 0) flush()
+      if (lower === 'select') indent = 0
+      line = t.value.toUpperCase()
+      continue
     }
+
+    append(KEYWORDS.has(lower) ? t.value.toUpperCase() : t.value)
   }
   flush()
   return out.join('\n')

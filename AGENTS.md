@@ -800,6 +800,17 @@ so pixels are action coordinates unchanged.
 - The window title is **"ROLAP Manager"** (from `tauri.conf.json`'s
   `productName`), while the UI and the config file say "OlapAssist Studio".
   Select the app by `pid:<id>` or the `rolap-desktop` name, not by that title.
+- **`crates/rolap-desktop/OlapAssist.yaml` is the tracked, documented template;
+  the app never writes it.** The app rewrites its config on every Settings
+  change (`serde_yaml` drops all comments and stores credentials in clear text),
+  so pointing `ROLAP_ASSIST_CONFIG` at the tracked file left the working tree
+  permanently dirty and put `studio`/`s3cret` one `git add -A` away from
+  version control. Both dev launchers (`scripts/rolap-start.ps1`,
+  `crates/rolap-desktop/scripts/run-desktop.ps1`) now seed
+  `crates/rolap-desktop/OlapAssist.local.yaml` from the template and point the
+  app there; that file is gitignored. Do not "fix" a dirty `OlapAssist.yaml`
+  by committing it — restore it with `git checkout --` and keep local edits in
+  `OlapAssist.local.yaml`.
 
 This is worth the effort: driving the real window is what found that the
 dashboard reports **Offline against a running server** (no `credentials` block in

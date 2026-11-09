@@ -176,8 +176,20 @@ if ($NoClient) {
     Start-Sleep -Seconds 1
 
     # Keep config discovery out of target\debug\, where the exe lives.
-    $cfg = Join-Path $repoRoot 'crates\rolap-desktop\OlapAssist.yaml'
-    if (Test-Path $cfg) { $env:ROLAP_ASSIST_CONFIG = $cfg }
+    #
+    # The app *rewrites* this file on every Settings change - serde drops the
+    # comments and writes credentials in clear text - so it must not be the
+    # tracked template. `OlapAssist.yaml` stays the documented, versioned
+    # template; the runtime copy is `OlapAssist.local.yaml` (gitignored),
+    # seeded from the template once.
+    $template = Join-Path $repoRoot 'crates\rolap-desktop\OlapAssist.yaml'
+    $cfg = Join-Path $repoRoot 'crates\rolap-desktop\OlapAssist.local.yaml'
+    if (-not (Test-Path $cfg)) {
+        if (-not (Test-Path $template)) { Die "no OlapAssist.yaml template at $template" }
+        Copy-Item $template $cfg
+        Say 'seeded OlapAssist.local.yaml from the tracked template'
+    }
+    $env:ROLAP_ASSIST_CONFIG = $cfg
     # Schema paths in OlapAssist.yaml are relative to the repository root
     # (`schema: schemas/examples/foodmart_cube.yaml`), and rolap-desktop resolves
     # them against ROLAP_WORKSPACE_ROOT or the process working directory. Without

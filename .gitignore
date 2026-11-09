@@ -67,3 +67,10 @@ crates/rolap-desktop/apps/desktop/.playwright/
 # The embedded control-plane/query-log database is created at runtime and must
 # not be versioned. Keep the working files on disk; only stop tracking them.
 /rolap.db*
+
+# --- desktop runtime config ---
+# The app rewrites its config on every Settings change (serde drops comments and
+# writes real credentials), so it must never point at the tracked template
+# `crates/rolap-desktop/OlapAssist.yaml`. Both dev launchers seed this copy from
+# that template on first run; the template itself stays clean and documented.
+crates/rolap-desktop/OlapAssist.local.yaml

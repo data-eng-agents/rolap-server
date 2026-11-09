@@ -21,7 +21,9 @@ param(
     [switch]$SkipBuild,
     # Point the shell at the Vite dev server instead of the embedded dist.
     [switch]$Dev,
-    [string]$Config = (Join-Path $PSScriptRoot '..\OlapAssist.yaml')
+    # Runtime config, not the tracked template: the app rewrites this file on
+    # every Settings change (comments are lost, credentials go in clear text).
+    [string]$Config = (Join-Path $PSScriptRoot '..\OlapAssist.local.yaml')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +52,13 @@ function Invoke-Cargo([string[]]$CargoArgs, [string]$Label) {
 }
 
 # Keep config discovery out of target\debug\, where the exe lives.
+# Seed the runtime copy from the tracked, documented template on first run:
+# writing into the template would leave the repo dirty and version credentials.
+$template = Join-Path $PSScriptRoot '..\OlapAssist.yaml'
+if (-not (Test-Path $Config) -and (Test-Path $template)) {
+    Copy-Item $template $Config
+    Write-Host "Seeded $(Split-Path -Leaf $Config) from the tracked template"
+}
 if (Test-Path $Config) {
     $env:ROLAP_ASSIST_CONFIG = (Resolve-Path $Config).Path
     Write-Host "Config: $($env:ROLAP_ASSIST_CONFIG)"

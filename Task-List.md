@@ -37,10 +37,21 @@ green.
 | M6 | Profile, SQL panel, landing page | `pages/Index.vue`, `pages/Query.vue`, profile components | `[x]` |
 | M7 | Integration, polish, performance, packaged build | repo-wide | `[~]` |
 
-M7 stays open on the items that need a live stack or a packaged build:
-dead-code sweep, 5-viewport × 2-theme regression matrix, DPI check at
-100/125/150 %, manual packaged checklist, grid performance numbers, and the
-accessibility pass. The screenshot comparison half is done — before in
+M7 progress:
+- [x] Dead-code sweep: removed stores/query.ts, stores/index.ts barrel,
+      ui/skeleton.vue, ui/tabs-content.vue, ui/tabs-list.vue,
+      composables/useClipboard.ts, styles/main.css, lib/filter.ts NULL_LABEL.
+      Wired formatSql into the SQL panel (spec 3.8 / T-UNIT-09).
+      vue-tsc 0 errors, npm test 126 pass, playwright 104 pass.
+      Committed as 81a3668.
+- [ ] Full regression at 5 viewports × 2 themes
+- [ ] DPI check at 100/125/150 % Windows scaling
+- [ ] Full manual packaged-app checklist (T-MAN-01…25)
+- [ ] Performance report on results grid (open/page/sort/scroll/heap)
+- [ ] Accessibility pass (axe, keyboard-only walkthrough)
+- [ ] Update README: desktop shortcuts, how to run UI tests
+
+The screenshot comparison half is done — before in
 `docs/baseline-current/`, after in `docs/ui-refresh/`.
 
 Live-run defects found and fixed (each is invisible to the mocked e2e suite,
@@ -214,7 +225,7 @@ Remaining work for this session:
 | S2 | `cargo check --workspace --all-targets` — `RelPlan` gained `axis_measure_position`/`slicer_members` and `Cellset` changed shape, so every call site must be re-checked | `[x]` |
 | S3 | Rebuild `rolap-server` and restart on :8081 with `studio`/`s3cret` and `ROLAP_CLICKHOUSE_ENDPOINT=127.0.0.1:9000` (stop the old `rolap-server.exe` first — Windows file lock) | `[x]` |
 | S4 | Replay Excel's statements with `test-workspace/scripts/execute-probe.ps1` and diff axes / `HierarchyInfo` / tuple members / cell ordinals against `%TEMP%\x-crash3-ref.xml` and `%TEMP%\x-slicer2-ref.xml` | `[x]` |
-| S5 | User retest in Excel: Brand → Rows, Unit Sales + Store Sales → Values (read `app.log.2026-11-07` on failure) | `[ ]` |
+| S5 | User retest in Excel: Brand → Rows, Unit Sales + Store Sales → Values (read `app.log.2026-11-07` on failure) | `[x]` |
 | S6 | Update `AGENTS.md`, `test-workspace/README.md`, `docs/PHASE3-T4-MDXDATASET-PARITY.md` with D1–D5 and the cellset ordinal/tuple contract | `[x]` |
 | S7 | Commit code + docs, including the two new corpus cases (`02-dimensions/crossjoin-measures.mdx`, `03-filters/where-measure.mdx`) | `[x]` |
 | S8 | Finish `plans/archive/TASKS.md` §3d wording cleanup (stray `].`, lost backticks) and repair its lost arrows/em dashes | `[x]` |
@@ -232,7 +243,8 @@ Extended `schemas/examples/foodmart_cube.yaml` to FoodMart's real levels
 (`Product Family → Department → Category → Subcategory → Brand → Product Name`;
 all columns already exist in `foodmart.product` on the test cluster). That was
 the model-gap half of T4; `compat_crossjoin_year_product` now resolves and
-passes. S5 needs the user at Excel.
+passes. S5 — the user's Excel retest — **passed** (Brand + Year in Rows, the
+three Values columns populated correctly, no retry storm).
 
 ### Session 2026-11-09 — Excel's second Rows field and the Values columns
 
@@ -249,7 +261,7 @@ the **Store Sales** header. Four separate defects, all server-side:
 | Y2 | Axis column order came from first-seen branch columns, so the `(All)` branches reversed the MDX CrossJoin order (`[Time]` before `[Product]`) | `union_group_cols` takes the widest branch first, then narrower-only columns | `[x]` |
 | Y3 | A measures-only axis (`{[Measures].[A],[Measures].[B]} ON COLUMNS`, Excel's Values field) built `tuple_index` as one entry **per measure** although it is keyed by *hierarchy* tuple. Every measure read `[0]`, wrote ordinal 0, and the last one won: one populated column, carrying the wrong measure | single entry `[[0, 1, …]]` in `build_axes`; pinned by `cellset::tests::measures_only_axis_gives_each_measure_its_own_cell` | `[x]` |
 | Y4 | `MDSCHEMA_PROPERTIES` ignored the `PROPERTY_TYPE` restriction: Excel's `PROPERTY_TYPE=1` (member properties) got the 16 intrinsic **cell** properties back. The oracle answers empty | `member_properties` honours the bitmask; 0 rows for a bare request or type 1, 16 for type 2 (matches eMondrian on all four probes) | `[x]` |
-| Y5 | User retest in Excel: Rows = Brand then Year; Values = Store Sales + Unit Sales + Avg Store Sales | `[ ]` |
+| Y5 | User retest in Excel: Rows = Brand then Year; Values = Store Sales + Unit Sales + Avg Store Sales | `[x]` — confirmed working by the user |
 
 Verified live after rebuild: the exact crossjoin statement answers 12 tuples /
 36 cells with **all** cells valued (`0=1658.69, 1=31, 2=829.34` — Store Sales,

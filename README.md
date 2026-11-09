@@ -54,6 +54,38 @@ A Tauri 2 + Vue 3 desktop application for managing OlapAssist servers:
 
 **Backend:** Tauri commands forward to the server's `/xmla` endpoint over HTTP (reqwest, no-proxy). MDDataSet responses are parsed into `{columns, rows}` grids in `crates/rolap-desktop/src/xmla.rs`.
 
+#### Keyboard shortcuts (desktop app)
+
+| Shortcut | Action |
+|----------|--------|
+| `Ctrl+N` | New query tab |
+| `Ctrl+Shift+C` | Close query tab |
+| `Ctrl+Enter` | Run query |
+| `Ctrl+Shift+C` (SQL panel open) | Copy formatted SQL |
+| `F1` / `?` | Keyboard help |
+| `Tab` / `Shift+Tab` | Move focus between controls (results grid uses ARIA table roles) |
+
+#### Running the desktop UI tests
+
+The frontend lives in `crates/rolap-desktop/apps/desktop`. The suite runs the real Vue components against a pre-built bundle served by `vite preview` on port 1421 — Playwright's own webServer is intentionally not used because `vite build` alone takes >4 min on this machine.
+
+```
+cd crates/rolap-desktop/apps/desktop
+npm run typecheck   # 0 errors
+npm test            # unit + jest (jest-equivalent via node:test)
+npm run build       # builds dist/
+npx vite preview --outDir dist --port 1421 --strictPort --host 127.0.0.1
+# then, in another shell:
+npx playwright test --config playwright.no-webserver.config.ts   # 104 tests
+```
+
+Regression matrices (M7):
+
+- Viewport × theme: `npx playwright test --config playwright.viewport-matrix.config.ts` (5 viewports × light/dark)
+- DPI scaling: `npx playwright test --config playwright.dpi.config.ts` (100/125/150 % via `devicePixelRatio`)
+
+The real app window (debug build loads `devUrl` on 1420) needs Vite running first: `scripts/start-vite.ps1`, then `scripts/run-desktop.ps1`. Never drive two desktop instances at once — they lock `rolap.db` (libSQL).
+
 ### Core Server Crates
 
 | Crate | Purpose |

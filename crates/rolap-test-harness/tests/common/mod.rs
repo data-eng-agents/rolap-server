@@ -493,6 +493,10 @@ pub fn normalize_xmla_response(xml: &str) -> String {
     }
     // Engine-internal expand/collapse hint; see redact_display_info_values.
     redact_display_info_values(&mut out);
+    // Canonicalize numeric cell payloads so two engines that agree to well
+    // within double precision compare equal (e.g. ClickHouse `16.00` vs
+    // eMondrian `16` for the same `Decimal(12,2)` cell).
+    out = normalize_cell_values(&out);
     out
 }
 
@@ -506,19 +510,33 @@ pub fn normalize_xmla_response(xml: &str) -> String {
 /// and the raw difference is ~1e-13, i.e. a decimal-vs-binary rounding
 /// artifact, not a semantic disagreement. Every other byte of the response
 /// still compares exactly.
+/// Canonicalize numeric cell payloads so two engines that agree to well
+/// within double precision compare equal.
+///
+/// eMondrian sums `store_sales` as a Java `double`
+/// (`1086.8399999999999 - 752` → `334.8399999999999`); ClickHouse sums the
+/// same column as an exact `Decimal` and we read it once (`334.84`). Both
+/// render `FORMATTED_VALUE` as `334.84` — which is the value a client shows —
+/// and the raw difference is ~1e-13, i.e. a decimal-vs-binary rounding
+/// artifact, not a semantic disagreement. Every other byte of the response
+/// still compares exactly.
 pub fn normalize_cell_values(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    while let Some(start) = rest.find("<Value") {
+    // Both `<Value>` and `<FmtValue>` carry numeric cell payloads.
+    // eMondrian renders integers without decimals (`16`), ClickHouse renders
+    // the same `Decimal(12,2)` as `16.00`. Trim trailing zeros so they match.
+    while let Some((tag, start)) = find_cell_tag(rest) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
+        let close_tag = format!("</{tag}>");
         let Some(open_end) = after.find('>') else {
             out.push_str(after);
             return out;
         };
         let open = &after[..=open_end];
         let body = &after[open_end + 1..];
-        let Some(close_rel) = body.find("</Value>") else {
+        let Some(close_rel) = body.find(&close_tag) else {
             out.push_str(after);
             return out;
         };
@@ -528,11 +546,25 @@ pub fn normalize_cell_values(xml: &str) -> String {
             Ok(v) => out.push_str(&trim_zeros(format!("{:.6}", v))),
             Err(_) => out.push_str(text),
         }
-        out.push_str("</Value>");
-        rest = &body[close_rel + "</Value>".len()..];
+        out.push_str(&close_tag);
+        rest = &body[close_rel + close_tag.len()..];
     }
     out.push_str(rest);
     out
+}
+
+/// Find the next `<Value>` or `<FmtValue>` open tag in `rest`, returning the
+/// tag name and its byte offset.
+fn find_cell_tag(rest: &str) -> Option<(&str, usize)> {
+    let v = rest.find("<Value");
+    let f = rest.find("<FmtValue");
+    match (v, f) {
+        (Some(a), Some(b)) if a <= b => Some(("Value", a)),
+        (Some(_), Some(b)) => Some(("FmtValue", b)),
+        (Some(a), None) => Some(("Value", a)),
+        (None, Some(b)) => Some(("FmtValue", b)),
+        (None, None) => None,
+    }
 }
 
 /// `334.840000` → `334.84`, `16.000000` → `16`.

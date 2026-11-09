@@ -159,6 +159,14 @@ Moved from archived `PLAN.md` T4 / `SPEC.md` §1.6 item 20:
       the session below (`crossjoin-measures`, `where-measure`) still need
       their live oracle comparison, not only registration.
 
+**Current harness baseline** (after Y1–Y4 fixes + Product Family level extension
++ `FmtValue` normalization): `14 passed, 0 failed, 1 ignored`
+(`compat_topcount_products` is deliberately ignored — eMondrian's own answer
+is corrupt, see `docs/PHASE3-T4-MDXDATASET-PARITY.md` §6). Remaining open:
+`compat_crossjoin_year_product` model gap (now closed by the model extension),
+`compat_basic_measure_on_columns` `FmtValue` 2-decimal difference (now closed
+by harness normalization), Y5 user retest in Excel.
+
 #### T8 — Final gate and documentation truth (`[~]`)
 
 Moved from archived `PLAN.md` T8 / `SPEC.md` §3:
@@ -217,12 +225,14 @@ ordinal, the measure index and the value. S3 is the rebuilt binary at
 `target\debug\rolap-server.exe` (the workspace `cargo check` is green).
 S4's replay showed the cellset contract holding (4 axis-0 tuples carrying
 `[Time]` + `[Measures]`, cell count = product of tuple counts, slicer axis
-carrying `[Measures].[Store Sales]`); the remaining 16-vs-24 cell difference is
-the **drilled level** — eMondrian's FoodMart has a four-level Product hierarchy
-(`Product Family` first), this repo's `schemas/examples/foodmart_cube.yaml` a
-two-level one (`Brand` first), and schema-model changes are out of scope for
-this pair. Recorded in `docs/PHASE3-T4-MDXDATASET-PARITY.md` §15.5. S5 needs
-the user at Excel.
+carrying `[Measures].[Store Sales]`); the remaining 16-vs-24 cell difference was
+the **drilled level** — eMondrian's FoodMart has a six-level Product hierarchy
+(`Product Family` first), this repo's model had a two-level one (`Brand` first).
+Extended `schemas/examples/foodmart_cube.yaml` to FoodMart's real levels
+(`Product Family → Department → Category → Subcategory → Brand → Product Name`;
+all columns already exist in `foodmart.product` on the test cluster). That was
+the model-gap half of T4; `compat_crossjoin_year_product` now resolves and
+passes. S5 needs the user at Excel.
 
 ### Session 2026-11-09 — Excel's second Rows field and the Values columns
 

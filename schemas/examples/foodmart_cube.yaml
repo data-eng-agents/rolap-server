@@ -16,6 +16,15 @@ cube:
     - name: Unit Sales
       column: unit_sales
       aggregation: sum
+    # eMondrian's FoodMart exposes `Store Cost`, and the corpus case
+    # `05-calculated-members/simple-arithmetic.mdx` defines
+    # `Profit = [Measures].[Store Sales] - [Measures].[Store Cost]`.
+    # Without it that seed cannot resolve, which is why
+    # `compat_calculated_member_profit` was failing. `foodmart.sales_fact_1997`
+    # has the `store_cost` column, so this is a model gap, not a data gap.
+    - name: Store Cost
+      column: store_cost
+      aggregation: sum
     - name: Avg Store Sales
       calculated: true
       expression: "[Measures].[Store Sales] / 2"
@@ -29,7 +38,18 @@ cube:
         relationship: many_to_one
       hierarchies:
         - name: Product
+          # Matches eMondrian's FoodMart model: Product Family → Department →
+          # Category → Subcategory → Brand → Product Name. Every column below
+          # exists in foodmart.product on the test cluster.
           levels:
+            - name: Product Family
+              column: product_family
+            - name: Product Department
+              column: product_department
+            - name: Product Category
+              column: product_category
+            - name: Product Subcategory
+              column: product_subcategory
             - name: Brand
               column: brand_name
             - name: Product Name

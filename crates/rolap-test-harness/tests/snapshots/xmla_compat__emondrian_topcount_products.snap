@@ -1,6 +1,5 @@
 ---
 source: crates/rolap-test-harness/tests/xmla_compat.rs
-assertion_line: 207
 expression: normalize_xmla_response(& response)
 ---
 <?xml version="1.0" encoding="UTF-8"?>
@@ -341,11 +340,11 @@ expression: normalize_xmla_response(& response)
         </Cell>
         <Cell CellOrdinal="6">
           <Value xsi:type="xsd:double">34.9</Value>
-          <FmtValue>34.90</FmtValue>
+          <FmtValue>34.9</FmtValue>
         </Cell>
         <Cell CellOrdinal="7">
           <Value xsi:type="xsd:double">49.9</Value>
-          <FmtValue>49.90</FmtValue>
+          <FmtValue>49.9</FmtValue>
         </Cell>
         <Cell CellOrdinal="8">
           <Value xsi:type="xsd:double">1499.97</Value>

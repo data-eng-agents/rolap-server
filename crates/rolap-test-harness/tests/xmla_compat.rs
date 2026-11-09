@@ -328,6 +328,7 @@ const SEED_PATHS: &[&str] = &[
     "01-basic/select-two-measures.mdx",
     "02-dimensions/crossjoin-year-product.mdx",
     "02-dimensions/crossjoin-measures.mdx",
+    "02-dimensions/crossjoin-two-drilldowns.mdx",
     "02-dimensions/product-category-members.mdx",
     "03-filters/where-country-usa.mdx",
     "03-filters/where-year-1997.mdx",

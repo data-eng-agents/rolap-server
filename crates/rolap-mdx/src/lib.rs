@@ -9,7 +9,9 @@
 //! NON EMPTY
 //! ```
 
+use chumsky::input::IterInput;
 use chumsky::prelude::*;
+use chumsky::span::SimpleSpan;
 
 pub mod ast;
 pub mod error;
@@ -23,25 +25,24 @@ pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::parser;
 
 /// Parse an MDX query string into an AST.
-/// Returns a vector of errors if parsing fails (parser recovers).
+/// Returns a vector of errors if parsing fails.
 pub fn parse_mdx(input: &str) -> Result<SelectStatement, Vec<MdxError>> {
-    let tokens = Lexer::new(input).collect::<Vec<_>>();
-    let (ast, errors) = parser().parse_recovery(tokens);
-    if let Some(ast) = ast {
-        if errors.is_empty() {
-            Ok(ast)
-        } else {
-            Err(errors
-                .into_iter()
-                .map(|e| {
-                    MdxError::custom(e.to_string(), Span::new(e.span().start, e.span().end, 0, 0))
-                })
-                .collect())
-        }
-    } else {
-        Err(errors
+    let tokens = Lexer::new(input)
+        .map(|t| {
+            let span = SimpleSpan::new((), t.span.0..t.span.1);
+            (t, span)
+        })
+        .collect::<Vec<_>>();
+    let input = IterInput::new(tokens.into_iter(), SimpleSpan::new((), 0..0));
+    let result = parser().parse(input);
+    match result.into_result() {
+        Ok(ast) => Ok(ast),
+        Err(errors) => Err(errors
             .into_iter()
-            .map(|e| MdxError::custom(e.to_string(), Span::new(e.span().start, e.span().end, 0, 0)))
-            .collect())
+            .map(|e| {
+                let span = e.span();
+                MdxError::custom(e.to_string(), Span::new(span.start, span.end, 0, 0))
+            })
+            .collect()),
     }
 }

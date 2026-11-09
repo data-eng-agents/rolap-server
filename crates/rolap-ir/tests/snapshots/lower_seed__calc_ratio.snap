@@ -1,6 +1,6 @@
 ---
 source: crates/rolap-ir/tests/lower_seed.rs
-assertion_line: 88
+assertion_line: 96
 expression: plan.render()
 ---
 cube: Sales
@@ -9,6 +9,7 @@ axis[0]: (none)
 axis[1]: foodmart.time_by_day.the_year as [Time].[Year], foodmart.time_by_day.quarter as [Time].[Quarter]
 hierarchy[0]: [Measures]
 hierarchy[1]: Time
+axis[0]: measures at member 0
 measures: Store Sales, Margin Ratio
 Project [foodmart.time_by_day.the_year AS foodmart.time_by_day.the_year, foodmart.time_by_day.quarter AS foodmart.time_by_day.quarter, Store Sales AS Store Sales, (((Store Sales Sub Store Cost)) Div Store Sales) AS Margin Ratio]
   Aggregate by [foodmart.time_by_day.the_year, foodmart.time_by_day.quarter] measures [Sum(foodmart.sales_fact_1997.store_sales) AS Store Sales, Sum(foodmart.sales_fact_1997.store_cost) AS Store Cost]

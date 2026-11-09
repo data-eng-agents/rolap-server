@@ -141,6 +141,25 @@ pub struct AxisColumnMeta {
     pub level_name: String,
 }
 
+/// One member of the query's slicer (the `WHERE` clause).
+///
+/// The MDDataSet answer reports it on the SlicerAxis: eMondrian declares
+/// the member's hierarchy in `AxesInfo` and emits one tuple carrying it.
+/// Without it the client's slicer is invisible in the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlicerMember {
+    /// Hierarchy (dimension) the member belongs to, bracketed (`[Product]`).
+    pub hierarchy: String,
+    /// Member unique name (`[Product].[Brand A]`).
+    pub unique_name: String,
+    /// Member caption (`Brand A`).
+    pub caption: String,
+    /// Level unique name (`[Product].[Brand]`).
+    pub level_name: String,
+    /// Level number, 1-based; `0` for the `(All)` member.
+    pub level_number: u32,
+}
+
 /// A fully lowered relational plan plus its metadata: which cube, which
 /// axes (qualified output columns in axis order), and measures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,8 +174,39 @@ pub struct RelPlan {
     pub axis_column_meta: Vec<Vec<AxisColumnMeta>>,
     /// Hierarchy (dimension) name per axis, for MDDataSet encoding.
     pub axis_hierarchies: Vec<String>,
+    /// Position of the `[Measures]` hierarchy in each axis's tuple member
+    /// list, when that axis names measures.
+    ///
+    /// `CrossJoin({[Time].[All Times]}, {[Measures].[Unit Sales]})` is a
+    /// tuple of a hierarchy **and** the measures hierarchy: the MDDataSet
+    /// answer emits one `<Member Hierarchy="[Measures]">` per tuple, next
+    /// to the hierarchy member, and declares `[Measures]` in that axis's
+    /// `HierarchyInfo`. `None` means the axis carries no measures, so the
+    /// measure applies globally (slicer or cube default).
+    ///
+    /// The position is the member index in the tuple, counting only the
+    /// legs that are hierarchies before it (`CrossJoin(Measures, A)` → 0,
+    /// `CrossJoin(A, Measures)` → 1).
+    #[serde(default)]
+    pub axis_measure_position: Vec<Option<usize>>,
+    /// Members of the query's slicer (`WHERE`), in the order the client
+    /// wrote them. The MDDataSet answer declares them on the SlicerAxis.
+    #[serde(default)]
+    pub slicer_members: Vec<SlicerMember>,
+    /// `DIMENSION PROPERTIES` requested per axis, as sent by the client.
+    /// The MDDataSet answer declares each of these in `HierarchyInfo` and
+    /// carries it on every member of that axis.
+    #[serde(default)]
+    pub axis_properties: Vec<Vec<String>>,
     /// Measure output aliases in projection order.
     pub measure_columns: Vec<String>,
+    /// `CELL PROPERTIES` the client asked for, as sent. The MDDataSet answer
+    /// declares exactly these in `CellInfo` (in the asked order) and
+    /// materializes the ones that have a value. Empty means the client sent no
+    /// `CELL PROPERTIES` clause, which Mondrian answers with `VALUE` +
+    /// `FORMATTED_VALUE`.
+    #[serde(default)]
+    pub cell_properties: Vec<String>,
     /// Parallel to `measure_columns`: the measure's Excel number format
     /// (`#,###`, `#,###.00`), when the schema declares one. `None` for a
     /// query-time calculated member and for a measure the schema does not
@@ -180,7 +230,12 @@ impl RelPlan {
             } else {
                 let labeled: Vec<String> = axis
                     .iter()
-                    .zip(self.axis_column_meta.get(i).map(Vec::as_slice).unwrap_or(&[]))
+                    .zip(
+                        self.axis_column_meta
+                            .get(i)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                    )
                     .map(|(c, m)| format!("{c} as [{}].[{}]", m.hierarchy, m.level_name))
                     .collect();
                 let text = if labeled.len() == axis.len() {
@@ -194,6 +249,14 @@ impl RelPlan {
         for (i, h) in self.axis_hierarchies.iter().enumerate() {
             out.push_str(&format!("hierarchy[{i}]: {}\n", h));
         }
+        for (i, p) in self.axis_measure_position.iter().enumerate() {
+            if let Some(p) = p {
+                out.push_str(&format!("axis[{i}]: measures at member {p}\n"));
+            }
+        }
+        for m in &self.slicer_members {
+            out.push_str(&format!("slicer: {} ({})\n", m.unique_name, m.level_name));
+        }
         out.push_str(&format!("measures: {}\n", self.measure_columns.join(", ")));
         out.push_str(&render_node(&self.root, 0));
         out
@@ -204,7 +267,12 @@ fn render_node(node: &RelNode, depth: usize) -> String {
     let pad = "  ".repeat(depth);
     match node {
         RelNode::Scan { table } => format!("{pad}Scan {table}\n"),
-        RelNode::Join { left, right, keys, kind } => {
+        RelNode::Join {
+            left,
+            right,
+            keys,
+            kind,
+        } => {
             let k = keys
                 .iter()
                 .map(|(l, r)| format!("{l}={r}"))

@@ -72,7 +72,8 @@ expression: normalize_ir(&ir)
               "order_dir": null,
               "filter_expr": null
             },
-            "non_empty": false
+            "non_empty": false,
+            "dimension_properties": []
           },
           {
             "name": "Rows",
@@ -111,9 +112,11 @@ expression: normalize_ir(&ir)
               "order_dir": null,
               "filter_expr": null
             },
-            "non_empty": false
+            "non_empty": false,
+            "dimension_properties": []
           }
-        ]
+        ],
+        "cell_properties": []
       }
     },
     "predicate": {

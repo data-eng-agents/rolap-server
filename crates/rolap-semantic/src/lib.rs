@@ -100,6 +100,17 @@ pub struct Join {
     pub relationship: Relationship,
 }
 
+/// The caption of a dimension's `(All)` member: `All Products`, `All Times`.
+///
+/// One definition, because three layers must agree on it: `MDSCHEMA_MEMBERS`
+/// advertises the member, MDX resolves `[Product].[All Products]` against it,
+/// and the cellset emits it as the axis tuple a drill-down query returns
+/// first. A disagreement between any two of them is a member that cannot be
+/// joined to its own hierarchy.
+pub fn all_member_caption(dimension: &str) -> String {
+    format!("All {dimension}s")
+}
+
 /// A dimension: table + join + hierarchies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dimension {
@@ -108,6 +119,58 @@ pub struct Dimension {
     pub join: Join,
     #[serde(default)]
     pub hierarchies: Vec<Hierarchy>,
+}
+
+impl Dimension {
+    /// The levels of one hierarchy, or of the dimension's only hierarchy
+    /// when `hierarchy` is `None` (v1 assumes one hierarchy per dimension).
+    /// Ambiguous or unknown hierarchies yield `None` rather than a guess.
+    pub fn levels(&self, hierarchy: Option<&str>) -> Option<&[Level]> {
+        match hierarchy {
+            Some(h) => self
+                .hierarchies
+                .iter()
+                .find(|x| x.name == h)
+                .map(|x| x.levels.as_slice()),
+            None => match self.hierarchies.as_slice() {
+                [only] => Some(only.levels.as_slice()),
+                _ => None,
+            },
+        }
+    }
+
+    /// The caption of this dimension's `(All)` member (`All Products`,
+    /// `All Times`). See [`all_member_caption`].
+    pub fn all_member_name(&self) -> String {
+        all_member_caption(&self.name)
+    }
+
+    /// The level *values* a member unique-name assigns, in level order.
+    ///
+    /// `[Store].[Store Country].[USA]` → `["USA"]`, `[Product].[Brand].[Brand
+    /// A]` → `["Brand A"]`, and `[Product].[All Products]` → `[]`. The empty
+    /// case is the important one: the `(All)` member assigns no level value, so
+    /// it must lower to an unfiltered aggregate, not to a filter on a member
+    /// literally named "All Products" (which matches no row and silently
+    /// returns an empty cellset).
+    ///
+    /// Dimension name, hierarchy names, level names and the `(All)` member are
+    /// all skipped; everything else fills the next level in sequence.
+    pub fn member_values<'a>(&self, levels: &[Level], unique_name: &'a str) -> Vec<&'a str> {
+        let all = self.all_member_name();
+        unique_name
+            .split('.')
+            .map(|s| s.trim().trim_matches(|c| c == '[' || c == ']'))
+            .filter(|s| !s.is_empty())
+            .skip(1)
+            .filter(|s| {
+                *s != all
+                    && *s != "(All)"
+                    && !levels.iter().any(|l| l.name == *s)
+                    && !self.hierarchies.iter().any(|h| h.name == *s)
+            })
+            .collect()
+    }
 }
 
 /// A measure: plain (`column` + `aggregation`) or `calculated` (opaque
@@ -240,6 +303,22 @@ impl Cube {
     /// Find a measure by name (what the resolver calls for `[Measures].[X]`).
     pub fn measure(&self, name: &str) -> Option<&Measure> {
         self.measures.iter().find(|m| m.name == name)
+    }
+
+    /// The cube's default measure: the first aggregatable one.
+    ///
+    /// MDX evaluates a query that names no measure against the cube's default
+    /// measure. Excel sends exactly that shape on a pivot-cache refresh
+    /// (`DrilldownLevel({[Product].[All Products]})` ON COLUMNS, no measures on
+    /// any axis), so a plan with no measure column renders an empty cellset and
+    /// the pivot shows no values at all. SSAS/Mondrian both resolve this to the
+    /// first measure the cube declares; a calculated one is skipped because it
+    /// is derived and would make the default self-referential.
+    pub fn default_measure(&self) -> Option<&Measure> {
+        self.measures
+            .iter()
+            .find(|m| !m.calculated)
+            .or_else(|| self.measures.first())
     }
 
     /// All dimensions of this cube.
@@ -627,5 +706,58 @@ mod tests {
         let cube = model.cube("Sales").unwrap();
         assert_eq!(cube.row_predicate("RegionalManager"), Some("true"));
         assert_eq!(cube.row_predicate("Nobody"), None);
+    }
+
+    #[test]
+    fn all_member_caption_is_the_plural_the_oracle_uses() {
+        // `MDSCHEMA_MEMBERS` advertises `All Products` / `All Times`, so MDX
+        // `[Product].[All Products]` has to resolve against the same name the
+        // member rowset publishes.
+        assert_eq!(all_member_caption("Product"), "All Products");
+        assert_eq!(all_member_caption("Time"), "All Times");
+        let dim = &example_cube().dimensions[0];
+        assert_eq!(dim.all_member_name(), "All Products");
+    }
+
+    #[test]
+    fn levels_accepts_an_explicit_or_the_only_hierarchy() {
+        let dim = &example_cube().dimensions[0];
+        let explicit = dim.levels(Some("Product")).expect("named hierarchy");
+        assert_eq!(explicit.len(), 2);
+        let implicit = dim.levels(None).expect("only hierarchy");
+        assert_eq!(implicit, explicit);
+        assert!(dim.levels(Some("Nope")).is_none());
+
+        let mut ambiguous = dim.clone();
+        ambiguous.hierarchies.push(Hierarchy {
+            name: "Other".to_string(),
+            levels: vec![],
+        });
+        assert!(
+            ambiguous.levels(None).is_none(),
+            "two hierarchies with no qualifier must not guess"
+        );
+    }
+
+    #[test]
+    fn member_values_maps_a_unique_name_onto_level_values() {
+        let dim = &example_cube().dimensions[0];
+        let levels = dim.levels(None).unwrap();
+        // The `(All)` member assigns no level value: lowering it to a filter
+        // on a member literally named "All Products" matches no row, which is
+        // how every Excel pivot-cache refresh returned an empty cellset.
+        assert!(dim
+            .member_values(levels, "[Product].[All Products]")
+            .is_empty());
+        assert!(dim.member_values(levels, "[Product].[(All)]").is_empty());
+        // Hierarchy and level segments are skipped; only values remain.
+        assert_eq!(
+            dim.member_values(levels, "[Product].[Category].[Beverages]"),
+            vec!["Beverages"]
+        );
+        assert_eq!(
+            dim.member_values(levels, "[Product].[Beverages].[Cola]"),
+            vec!["Beverages", "Cola"]
+        );
     }
 }

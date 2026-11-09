@@ -3,7 +3,7 @@
 # Tables/columns verified against system.tables and system.columns on
 # foodmart @ 127.0.0.1:8123.
 cube:
-  name: FoodMartSales
+  name: Sales
   description: "Store sales facts, one row per store x product x day."
   datasource: foodmart
   fact_table: foodmart.sales_fact_1997
@@ -22,7 +22,7 @@ cube:
 
   dimensions:
     - name: Product
-      table: foodmart.product
+      table: product
       join:
         fact_column: product_id
         dim_column: product_id
@@ -36,7 +36,7 @@ cube:
               column: product_name
 
     - name: Time
-      table: foodmart.time_by_day
+      table: time_by_day
       join:
         fact_column: time_id
         dim_column: time_id

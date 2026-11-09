@@ -14,7 +14,6 @@
 //! are eMondrian/Mondrian-internal state, not schema facts).
 
 use arrow::array::{Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, UInt16Array, UInt32Array, UInt64Array};
-use arrow::record_batch::RecordBatch;
 use rolap_connector::{DatabaseConnector, Error};
 use rolap_semantic::{Aggregation, Cube, SemanticModel};
 
@@ -306,7 +305,7 @@ pub async fn rowset(
         "MDSCHEMA_HIERARCHIES" => hierarchies(&mut out, cube),
         "MDSCHEMA_LEVELS" => levels(&mut out, cube),
         "MDSCHEMA_MEMBERS" => members(&mut out, cube, restrictions, connector).await?,
-        "MDSCHEMA_PROPERTIES" => member_properties(&mut out, cube),
+        "MDSCHEMA_PROPERTIES" => member_properties(&mut out, restrictions),
         "MDSCHEMA_SETS" => sets(&mut out, cube),
         "MDSCHEMA_MEASUREGROUPS" => measure_groups(&mut out, cube),
         "MDSCHEMA_MEASUREGROUP_DIMENSIONS" => measure_group_dimensions(&mut out, cube),
@@ -485,13 +484,26 @@ const DATASOURCES_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/X
     <xsd:element sql:field="URL" name="URL" type="xsd:string" minOccurs="0"/>
     <xsd:element sql:field="DataSourceInfo" name="DataSourceInfo" type="xsd:string" minOccurs="0"/>
     <xsd:element sql:field="ProviderName" name="ProviderName" type="xsd:string" minOccurs="0"/>
-    <xsd:element sql:field="ProviderDataSource" name="ProviderDataSource" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="ProviderType" name="ProviderType" type="xsd:string" minOccurs="0"/>
+    <xsd:element sql:field="AuthenticationMode" name="AuthenticationMode" type="xsd:string" minOccurs="0"/>
     </xsd:sequence>
     </xsd:complexType>
 </xsd:schema>
 "#;
 
 /// Catalog enumeration, so a client can pick a data source.
+///
+/// The column set is the eMondrian oracle's, and the two columns this used to
+/// omit are load-bearing: MSOLAP's own rowset store declares `ProviderType`
+/// and `AuthenticationMode` as non-nullable, so a row without them is rejected
+/// with "the schema of the store declared that a column never contain null
+/// values but a null value specified" -- an error raised while the connection
+/// is being opened, before any cube metadata is requested.
+///
+/// `ProviderType` is `MDP` (multidimensional: MDX over a cube, not tabular).
+/// `AuthenticationMode` is `Authenticated`, not the oracle's
+/// `Unauthenticated`: this server answers 401 with a Basic challenge, so a
+/// client that believed no credentials were needed would retry in a storm.
 fn datastores_rows(catalog: &str) -> String {
     let mut out = String::new();
     row_open(&mut out);
@@ -500,7 +512,8 @@ fn datastores_rows(catalog: &str) -> String {
     field(&mut out, "URL", "/xmla");
     field(&mut out, "DataSourceInfo", "rolap");
     field(&mut out, "ProviderName", "MSOLAP");
-    field(&mut out, "ProviderDataSource", "rolap-server");
+    field(&mut out, "ProviderType", "MDP");
+    field(&mut out, "AuthenticationMode", "Authenticated");
     out.push_str("</row>\n");
     out
 }
@@ -981,8 +994,20 @@ fn schema_rowsets_rows() -> String {
 ///
 /// These are OLE DB standard properties every provider reports, not cube
 /// facts, so the list is fixed. Values are the oracle's: `PROPERTY_TYPE` 2 is
-/// `MD_PROPERTY_TYPE_MEMBER`, and `DATA_TYPE` uses the OLE DB type codes
+/// `MD_PROPERTY_TYPE_CELL`, and `DATA_TYPE` uses the OLE DB type codes
 /// (`12` variant, `19` unsigned int, `3` int, `130` string, `1009` string).
+///
+/// The `PROPERTY_TYPE` restriction is honoured, not merely accepted: the
+/// oracle answers this rowset only when the client restricts by property type,
+/// and only for the type these rows carry. An unrestricted request, or one
+/// with `PROPERTY_TYPE=1` (`MD_PROPERTY_TYPE_MEMBER`, which Excel sends once
+/// per hierarchy while filling the pivot field list), is an **empty** rowset.
+/// Returning the list anyway would hand a client that asked for member
+/// properties a set of cell properties it cannot bind — the same class of
+/// shape error as the cellset positional mismatches, one rowset over.
+/// `HIERARCHY_UNIQUE_NAME` does *not* narrow it: the oracle answers 16 rows
+/// for `[Time].[Time]` + type 2 as well, because the intrinsic properties are
+/// not hierarchy-scoped.
 const PROPERTIES_MDS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:sql="urn:schemas-microsoft-com:xml-sql" targetNamespace="urn:schemas-microsoft-com:xml-analysis:rowset" elementFormDefault="qualified">
     <xsd:element name="root">
     <xsd:complexType>
@@ -1034,8 +1059,21 @@ const MEMBER_PROPERTIES: &[(&str, &str)] = &[
     ("UPDATEABLE", "19"),
 ];
 
-fn member_properties(out: &mut String, _cube: &Cube) {
+fn member_properties(out: &mut String, restrictions: &[(&str, &str)]) {
     out.push_str(PROPERTIES_MDS_XSD);
+    // Honour the `PROPERTY_TYPE` restriction like the oracle: answer the
+    // intrinsic cell properties only when `PROPERTY_TYPE=2` (bitmask), and
+    // otherwise an empty rowset. `HIERARCHY_UNIQUE_NAME` does not narrow it.
+    let wanted = match restrictions.iter().find(|(k, _)| *k == "PROPERTY_TYPE") {
+        Some((_, v)) => v,
+        None => return,
+    };
+    let Ok(mask) = wanted.trim().parse::<u16>() else {
+        return;
+    };
+    if mask & 2 == 0 {
+        return;
+    }
     for (name, data_type) in MEMBER_PROPERTIES {
         row_open(out);
         field(out, "PROPERTY_TYPE", "2");
@@ -1133,8 +1171,7 @@ fn measure_group_dimensions(out: &mut String, cube: &Cube) {
         ("DIMENSION_UNIQUE_NAME", "string"),
         ("DIMENSION_CARDINALITY", "string"),
         ("DIMENSION_IS_VISIBLE", "boolean"),
-        ("DIMENSION_IS_FACT_DIMENSION", "int"),
-        ("DIMENSION_IS_DEGENERATE", "boolean"),
+        ("DIMENSION_IS_FACT_DIMENSION", "boolean"),
         ("DIMENSION_PATH", "string"),
         ("DIMENSION_GRANULARITY", "string"),
     ]));
@@ -1149,7 +1186,6 @@ fn measure_group_dimensions(out: &mut String, cube: &Cube) {
         field(out, "DIMENSION_CARDINALITY", "MANY");
         field(out, "DIMENSION_IS_VISIBLE", "true");
         field(out, "DIMENSION_IS_FACT_DIMENSION", if fact { "1" } else { "0" });
-        field(out, "DIMENSION_IS_DEGENERATE", "false");
         field(out, "DIMENSION_PATH", "");
         field(out, "DIMENSION_GRANULARITY", "");
         out.push_str("</row>\n");
@@ -1261,6 +1297,12 @@ fn empty_rowset_schema(request_type: &str) -> Option<String> {
             ("TABLE_TYPE", "string"),
             ("TABLE_GUID", "string"),
             ("DESCRIPTION", "string"),
+            // Served so the column set matches the oracle. The rowset itself is
+            // empty (this server has no relational tables to enumerate), but an
+            // omitted column is still a null in a client's store.
+            ("TABLE_PROPID", "unsignedInt"),
+            ("DATE_CREATED", "dateTime"),
+            ("DATE_MODIFIED", "dateTime"),
         ],
         "DBSCHEMA_TABLES_INFO" => vec![
             ("TABLE_CATALOG", "string"),
@@ -1520,12 +1562,11 @@ fn hierarchy_unique_name(dimension: &str, hierarchy: &str, index: usize) -> Stri
     }
 }
 
-/// Caption of the `(All)` member, matching the oracle's plural form
-/// (`All Products`, `All Times`, `All Customers`).
-fn all_member_name(dimension: &str) -> String {
-    format!("All {dimension}s")
-}
-
+/// The `(All)` member's caption comes from
+/// [`rolap_semantic::Dimension::all_member_name`] so the member rowset and the
+/// cellset cannot drift apart: MSOLAP joins a member to its hierarchy by unique
+/// name, so `[Product].[All Products]` in one answer and `[Product].[All
+/// Product]` in another reads as "the dimension has no members".
 fn hierarchies(out: &mut String, cube: &Cube) {
     out.push_str(HIERARCHIES_XSD);
 
@@ -1569,7 +1610,7 @@ fn hierarchies(out: &mut String, cube: &Cube) {
     for (ordinal, d) in cube.dimensions.iter().enumerate() {
         for (index, h) in d.hierarchies.iter().enumerate() {
             let unique = hierarchy_unique_name(&d.name, &h.name, index);
-            let all_member = format!("[{}].[{}]", d.name, all_member_name(&d.name));
+            let all_member = format!("[{}].[{}]", d.name, d.all_member_name());
             row_open(out);
             field(out, "CATALOG_NAME", "FoodMart");
             field(out, "SCHEMA_NAME", "FoodMart");
@@ -1653,10 +1694,10 @@ fn levels(out: &mut String, cube: &Cube) {
             field(out, "LEVEL_NUMBER", "0");
             field(out, "LEVEL_CARDINALITY", "1");
             field(out, "LEVEL_TYPE", "1");
-            field_opt(out, "DESCRIPTION", None);
             field(out, "CUSTOM_ROLLUP_SETTINGS", "0");
             field(out, "LEVEL_UNIQUE_SETTINGS", "0");
             field(out, "LEVEL_IS_VISIBLE", "true");
+            field_opt(out, "DESCRIPTION", None);
             field(out, "LEVEL_ORIGIN", "0");
             field(out, "CUBE_SOURCE", "1");
             field(out, "LEVEL_VISIBILITY", "1");
@@ -1674,10 +1715,10 @@ fn levels(out: &mut String, cube: &Cube) {
                 field(out, "LEVEL_NUMBER", &(i + 1).to_string());
                 field(out, "LEVEL_CARDINALITY", &(h.levels.len() + 1).to_string());
                 field(out, "LEVEL_TYPE", "0");
-                field_opt(out, "DESCRIPTION", None);
                 field(out, "CUSTOM_ROLLUP_SETTINGS", "0");
                 field(out, "LEVEL_UNIQUE_SETTINGS", "0");
                 field(out, "LEVEL_IS_VISIBLE", "true");
+                field_opt(out, "DESCRIPTION", None);
                 field(out, "LEVEL_ORIGIN", "0");
                 field(out, "CUBE_SOURCE", "1");
                 field(out, "LEVEL_VISIBILITY", "1");
@@ -1720,30 +1761,24 @@ async fn members(
                         // number of members beneath it at the first level.
                         let children: usize = batches.iter().map(|b| b.column(0).len()).sum();
                         let unique = hierarchy_unique_name(&dim.name, &hierarchy.name, 0);
-                        let all_name = all_member_name(&dim.name);
+                        let all_name = dim.all_member_name();
                         row_open(out);
                         field(out, "CATALOG_NAME", "FoodMart");
                         field(out, "SCHEMA_NAME", "FoodMart");
                         field(out, "CUBE_NAME", &cube.name);
-                        field(out, "DIMENSION_NAME", &dim.name);
                         field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
-                        field(out, "HIERARCHY_NAME", &hierarchy.name);
                         field(out, "HIERARCHY_UNIQUE_NAME", &unique);
-                        field(out, "LEVEL_NAME", "(All)");
                         field(out, "LEVEL_UNIQUE_NAME", &format!("{unique}.[(All)]"));
                         field(out, "LEVEL_NUMBER", "0");
+                        field(out, "MEMBER_ORDINAL", "0");
                         field(out, "MEMBER_NAME", &all_name);
                         field(out, "MEMBER_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, all_name));
-                        field(out, "MEMBER_CAPTION", &all_name);
                         field(out, "MEMBER_TYPE", "2");
-                        field(out, "MEMBER_ORDINAL", "0");
+                        field(out, "MEMBER_CAPTION", &all_name);
                         field(out, "CHILDREN_CARDINALITY", &children.to_string());
                         field(out, "PARENT_LEVEL", "0");
                         field(out, "PARENT_COUNT", "0");
                         field(out, "DEPTH", "0");
-                        field(out, "MEMBER_KEY", "0");
-                        field(out, "IS_PLACEHOLDER", "false");
-                        field(out, "IS_DATAMEMBER", "false");
                         out.push_str("</row>\n");
                         let mut ordinal = 0u32;
                         for batch in &batches {
@@ -1759,26 +1794,20 @@ async fn members(
                                 field(out, "CATALOG_NAME", "FoodMart");
                                 field(out, "SCHEMA_NAME", "FoodMart");
                                 field(out, "CUBE_NAME", &cube.name);
-                                field(out, "DIMENSION_NAME", &dim.name);
                                 field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
-                                field(out, "HIERARCHY_NAME", &hierarchy.name);
                                 field(out, "HIERARCHY_UNIQUE_NAME", &unique);
-                                field(out, "LEVEL_NAME", &level.name);
                                 field(out, "LEVEL_UNIQUE_NAME", &format!("{unique}.[{}]", level.name));
                                 field(out, "LEVEL_NUMBER", "1");
+                                field(out, "MEMBER_ORDINAL", &ordinal.to_string());
                                 field(out, "MEMBER_NAME", &value);
                                 field(out, "MEMBER_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, value));
-                                field(out, "MEMBER_CAPTION", &value);
                                 field(out, "MEMBER_TYPE", "1");
-                                field(out, "MEMBER_ORDINAL", &ordinal.to_string());
+                                field(out, "MEMBER_CAPTION", &value);
                                 field(out, "CHILDREN_CARDINALITY", "0");
                                 field(out, "PARENT_LEVEL", "0");
                                 field(out, "PARENT_UNIQUE_NAME", &format!("[{}].[{}]", dim.name, all_name));
                                 field(out, "PARENT_COUNT", "0");
                                 field(out, "DEPTH", "1");
-                                field(out, "MEMBER_KEY", &value);
-                                field(out, "IS_PLACEHOLDER", "false");
-                                field(out, "IS_DATAMEMBER", "false");
                                 out.push_str("</row>\n");
                             }
                         }
@@ -1791,34 +1820,28 @@ async fn members(
             // No dimension restriction: serve measure members (existing behavior).
             // This is the set Excel needs to populate the Measures area
             // without a query.
-            for m in &cube.measures {
+            for (ordinal, m) in cube.measures.iter().enumerate() {
                 row_open(out);
                 field(out, "CATALOG_NAME", "FoodMart");
                 field(out, "SCHEMA_NAME", "FoodMart");
                 field(out, "CUBE_NAME", &cube.name);
-                field(out, "DIMENSION_NAME", "Measures");
                 field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
-                field(out, "HIERARCHY_NAME", "Measures");
                 field(out, "HIERARCHY_UNIQUE_NAME", "[Measures]");
-                field(out, "LEVEL_NAME", "MeasuresLevel");
                 field(out, "LEVEL_UNIQUE_NAME", "[Measures].[MeasuresLevel]");
                 field(out, "LEVEL_NUMBER", "0");
+                field(out, "MEMBER_ORDINAL", &ordinal.to_string());
                 field(out, "MEMBER_NAME", &m.name);
                 field(
                     out,
                     "MEMBER_UNIQUE_NAME",
                     &format!("[Measures].[{}]", m.name),
                 );
-                field(out, "MEMBER_CAPTION", &m.name);
                 field(out, "MEMBER_TYPE", "1");
-                field(out, "MEMBER_ORDINAL", "0");
+                field(out, "MEMBER_CAPTION", &m.name);
                 field(out, "CHILDREN_CARDINALITY", "0");
                 field(out, "PARENT_LEVEL", "0");
                 field(out, "PARENT_COUNT", "0");
                 field(out, "DEPTH", "0");
-                field(out, "MEMBER_KEY", &m.name);
-                field(out, "IS_PLACEHOLDER", "false");
-                field(out, "IS_DATAMEMBER", "false");
                 out.push_str("</row>\n");
             }
             Ok(())
@@ -2119,26 +2142,22 @@ const MEMBERS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSc
 <xsd:element sql:field="CATALOG_NAME" name="CATALOG_NAME" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="SCHEMA_NAME" name="SCHEMA_NAME" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="CUBE_NAME" name="CUBE_NAME" type="xsd:string"/>
-<xsd:element sql:field="DIMENSION_NAME" name="DIMENSION_NAME" type="xsd:string"/>
 <xsd:element sql:field="DIMENSION_UNIQUE_NAME" name="DIMENSION_UNIQUE_NAME" type="xsd:string"/>
-<xsd:element sql:field="HIERARCHY_NAME" name="HIERARCHY_NAME" type="xsd:string"/>
 <xsd:element sql:field="HIERARCHY_UNIQUE_NAME" name="HIERARCHY_UNIQUE_NAME" type="xsd:string"/>
-<xsd:element sql:field="LEVEL_NAME" name="LEVEL_NAME" type="xsd:string"/>
 <xsd:element sql:field="LEVEL_UNIQUE_NAME" name="LEVEL_UNIQUE_NAME" type="xsd:string"/>
 <xsd:element sql:field="LEVEL_NUMBER" name="LEVEL_NUMBER" type="xsd:unsignedInt"/>
+<xsd:element sql:field="MEMBER_ORDINAL" name="MEMBER_ORDINAL" type="xsd:unsignedInt"/>
 <xsd:element sql:field="MEMBER_NAME" name="MEMBER_NAME" type="xsd:string"/>
 <xsd:element sql:field="MEMBER_UNIQUE_NAME" name="MEMBER_UNIQUE_NAME" type="xsd:string"/>
-<xsd:element sql:field="MEMBER_CAPTION" name="MEMBER_CAPTION" type="xsd:string"/>
 <xsd:element sql:field="MEMBER_TYPE" name="MEMBER_TYPE" type="xsd:int"/>
-<xsd:element sql:field="MEMBER_ORDINAL" name="MEMBER_ORDINAL" type="xsd:unsignedInt"/>
+<xsd:element sql:field="MEMBER_GUID" name="MEMBER_GUID" type="uuid" minOccurs="0"/>
+<xsd:element sql:field="MEMBER_CAPTION" name="MEMBER_CAPTION" type="xsd:string"/>
 <xsd:element sql:field="CHILDREN_CARDINALITY" name="CHILDREN_CARDINALITY" type="xsd:unsignedInt"/>
 <xsd:element sql:field="PARENT_LEVEL" name="PARENT_LEVEL" type="xsd:unsignedInt"/>
 <xsd:element sql:field="PARENT_UNIQUE_NAME" name="PARENT_UNIQUE_NAME" type="xsd:string" minOccurs="0"/>
 <xsd:element sql:field="PARENT_COUNT" name="PARENT_COUNT" type="xsd:unsignedInt"/>
-<xsd:element sql:field="DEPTH" name="DEPTH" type="xsd:unsignedInt"/>
-<xsd:element sql:field="MEMBER_KEY" name="MEMBER_KEY" type="xsd:string"/>
-<xsd:element sql:field="IS_PLACEHOLDER" name="IS_PLACEHOLDER" type="xsd:boolean"/>
-<xsd:element sql:field="IS_DATAMEMBER" name="IS_DATAMEMBER" type="xsd:boolean"/>
+<xsd:element sql:field="TREE_OP" name="TREE_OP" type="xsd:string" minOccurs="0"/>
+<xsd:element sql:field="DEPTH" name="DEPTH" type="xsd:int" minOccurs="0"/>
 </xsd:sequence>
 </xsd:complexType>
 </xsd:schema>
@@ -2437,35 +2456,7 @@ mod tests {
     #[tokio::test]
     async fn advertised_rowsets_are_exactly_answerable_rowsets() {
         // The 27 rowsets our pivot cache must survive, in the oracle's order.
-        const WALKED: &[&str] = &[
-            "DBSCHEMA_CATALOGS",
-            "DBSCHEMA_COLUMNS",
-            "DBSCHEMA_PROVIDER_TYPES",
-            "DBSCHEMA_SCHEMATA",
-            "DBSCHEMA_SOURCE_TABLES",
-            "DBSCHEMA_TABLES",
-            "DBSCHEMA_TABLES_INFO",
-            "DISCOVER_DATASOURCES",
-            "DISCOVER_ENUMERATORS",
-            "DISCOVER_KEYWORDS",
-            "DISCOVER_LITERALS",
-            "DISCOVER_PROPERTIES",
-            "DISCOVER_SCHEMA_ROWSETS",
-            "DISCOVER_XML_METADATA",
-            "MDSCHEMA_ACTIONS",
-            "MDSCHEMA_CUBES",
-            "MDSCHEMA_DIMENSIONS",
-            "MDSCHEMA_FUNCTIONS",
-            "MDSCHEMA_HIERARCHIES",
-            "MDSCHEMA_KPIS",
-            "MDSCHEMA_LEVELS",
-            "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
-            "MDSCHEMA_MEASUREGROUPS",
-            "MDSCHEMA_MEASURES",
-            "MDSCHEMA_MEMBERS",
-            "MDSCHEMA_PROPERTIES",
-            "MDSCHEMA_SETS",
-        ];
+        const WALKED: &[&str] = SERVED_ROWSETS;
 
         let list = rowset_mc(&model(), "DISCOVER_SCHEMA_ROWSETS", &[]).await.unwrap();
         for name in WALKED {
@@ -2593,10 +2584,18 @@ mod tests {
     /// vocabulary (`VALUE`, `FORMATTED_VALUE`, `BACK_COLOR`, …), which MSOLAP
     /// asks for immediately after `DISCOVER_SCHEMA_ROWSETS`. They are OLE DB
     /// standard properties, not cube facts, so the same set applies to every
-    /// deployment.
+    /// deployment. The oracle answers this rowset only when `PROPERTY_TYPE=2`
+    /// (cell properties) is present — without it, or with type 1, the rowset is
+    /// empty — so the test restricts by it.
     #[tokio::test]
     async fn mdschema_properties_reports_the_intrinsic_properties() {
-        let xml = rowset_mc(&model(), "MDSCHEMA_PROPERTIES", &[("CUBE_NAME", "Sales")]).await.unwrap();
+        let xml = rowset_mc(
+            &model(),
+            "MDSCHEMA_PROPERTIES",
+            &[("CUBE_NAME", "Sales"), ("PROPERTY_TYPE", "2")],
+        )
+        .await
+        .unwrap();
         for name in [
             "VALUE",
             "FORMATTED_VALUE",
@@ -3175,6 +3174,273 @@ mod tests {
         assert!(
             xml.contains("<MEMBER_UNIQUE_NAME>[Measures].[Unit Sales]</MEMBER_UNIQUE_NAME>"),
             "{xml}"
+        );
+    }
+
+    /// `MDSCHEMA_MEMBERS`, column for column, as eMondrian serves it.
+    const ORACLE_MEMBER_COLUMNS: [&str; 19] = [
+        "CATALOG_NAME",
+        "SCHEMA_NAME",
+        "CUBE_NAME",
+        "DIMENSION_UNIQUE_NAME",
+        "HIERARCHY_UNIQUE_NAME",
+        "LEVEL_UNIQUE_NAME",
+        "LEVEL_NUMBER",
+        "MEMBER_ORDINAL",
+        "MEMBER_NAME",
+        "MEMBER_UNIQUE_NAME",
+        "MEMBER_TYPE",
+        "MEMBER_GUID",
+        "MEMBER_CAPTION",
+        "CHILDREN_CARDINALITY",
+        "PARENT_LEVEL",
+        "PARENT_UNIQUE_NAME",
+        "PARENT_COUNT",
+        "TREE_OP",
+        "DEPTH",
+    ];
+
+    /// `MDSCHEMA_MEASUREGROUP_DIMENSIONS`, column for column, as eMondrian
+    /// serves it. Note the absence of `DIMENSION_IS_DEGENERATE`: it is an
+    /// OLE DB column the oracle does not serve, and inventing columns is the
+    /// same class of bug as omitting one.
+    const ORACLE_MEASUREGROUP_DIMENSION_COLUMNS: [&str; 11] = [
+        "CATALOG_NAME",
+        "SCHEMA_NAME",
+        "CUBE_NAME",
+        "MEASUREGROUP_NAME",
+        "MEASUREGROUP_CARDINALITY",
+        "DIMENSION_UNIQUE_NAME",
+        "DIMENSION_CARDINALITY",
+        "DIMENSION_IS_VISIBLE",
+        "DIMENSION_IS_FACT_DIMENSION",
+        "DIMENSION_PATH",
+        "DIMENSION_GRANULARITY",
+    ];
+
+    /// `DISCOVER_DATASOURCES`, column for column, as eMondrian serves it.
+    const ORACLE_DATASOURCE_COLUMNS: [&str; 7] = [
+        "DataSourceName",
+        "DataSourceDescription",
+        "URL",
+        "DataSourceInfo",
+        "ProviderName",
+        "ProviderType",
+        "AuthenticationMode",
+    ];
+
+    /// The `sql:field` names of a served rowset's outermost
+    /// `xsd:complexType name="row"` sequence, in declaration order.
+    ///
+    /// Only the outer level: a rowset may nest a composite column
+    /// (`DISCOVER_SCHEMA_ROWSETS.Restrictions` has `Name`/`Type` children) and
+    /// those children are not row-level columns.
+    fn declared_columns(xml: &str) -> Vec<String> {
+        let start = xml.find("<xsd:complexType name=\"row\">").unwrap_or(0);
+        let mut depth = 0i32;
+        let mut cols = Vec::new();
+        let mut rest = &xml[start..];
+        while let Some(i) = rest.find('<') {
+            let after = &rest[i..];
+            if after.starts_with("<xsd:complexType") {
+                depth += 1;
+            } else if after.starts_with("</xsd:complexType") {
+                depth -= 1;
+            } else if depth == 1 && after.starts_with("<xsd:element") {
+                let end = after.find('>').unwrap_or(after.len());
+                let tag = &after[..end];
+                if let Some(fi) = tag.find("sql:field=\"") {
+                    let value = &tag[fi + "sql:field=\"".len()..];
+                    let ve = value.find('"').unwrap_or(0);
+                    cols.push(value[..ve].to_string());
+                }
+            }
+            rest = &after[1..];
+        }
+        cols
+    }
+
+    /// Every `sql:field` name the schema declares anywhere, nested children
+    /// included: the set a row is allowed to emit.
+    fn declared_fields(xml: &str) -> Vec<String> {
+        let mut cols = Vec::new();
+        let mut rest = xml;
+        while let Some(i) = rest.find("sql:field=\"") {
+            let after = &rest[i + "sql:field=\"".len()..];
+            let end = after.find('"').expect("unterminated sql:field");
+            cols.push(after[..end].to_string());
+            rest = &after[end..];
+        }
+        cols
+    }
+
+    /// Element names a single `<row>` emits, in order.
+    fn row_elements(row: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = row;
+        while let Some(i) = rest.find('<') {
+            let after = &rest[i + 1..];
+            let end = match after.find(|c: char| c == '>' || c == '/' || c.is_whitespace()) {
+                Some(e) => e,
+                None => break,
+            };
+            let name = &after[..end];
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                names.push(name.to_string());
+            }
+            rest = &after[end..];
+        }
+        names
+    }
+
+    /// Assert a served rowset is a byte-shape copy of the oracle: the same
+    /// columns, declared in the same order, and nothing in a row that the
+    /// schema does not declare.
+    ///
+    /// This is the invariant that was missing when Excel failed with "the
+    /// schema of the store declared that a column never contain null values
+    /// but a null value specified": `DISCOVER_DATASOURCES` omitted
+    /// `ProviderType` and `AuthenticationMode`, which MSOLAP's own rowset
+    /// store declares non-nullable, so the connection died while opening --
+    /// before a single cube rowset was requested.
+    fn assert_oracle_shape(xml: &str, oracle_columns: &[&str], label: &str) {
+        let cols = declared_columns(xml);
+        assert_eq!(
+            cols,
+            oracle_columns.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "{label}: XSD columns must be the oracle's, in the oracle's order"
+        );
+        assert_rows_follow_xsd(xml, label);
+        assert!(
+            xml.contains("<row>"),
+            "{label}: expected at least one row, got a schema only"
+        );
+    }
+
+    /// Every element a row emits must be declared, and must appear in the
+    /// order the rowset's own `xsd:sequence` declares.
+    ///
+    /// MSOLAP's rowset store reads a row **positionally** against the schema
+    /// it was served, so an out-of-order element lands in the wrong column.
+    /// `MDSCHEMA_LEVELS` emitted `DESCRIPTION` before
+    /// `CUSTOM_ROLLUP_SETTINGS`, which fed an empty string to an `xsd:int`
+    /// column and surfaced as "the schema of the store declared that a column
+    /// never contain null values but a null value specified" the moment the
+    /// pivot field list asked for levels.
+    fn assert_rows_follow_xsd(xml: &str, label: &str) {
+        let cols = declared_columns(xml);
+        let declared = declared_fields(xml);
+        for row in xml.split("<row>").skip(1) {
+            let row = row.split("</row>").next().unwrap_or("");
+            let mut last = 0usize;
+            for name in row_elements(row) {
+                assert!(
+                    declared.contains(&name),
+                    "{label}: row emits undeclared column {name}: {row}"
+                );
+                // A nested composite's children (`Restrictions` > `Name`) are
+                // declared but are not row-level columns, so they take no part
+                // in the sequence order.
+                let pos = match cols.iter().position(|c| *c == name) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                assert!(
+                    pos >= last,
+                    "{label}: {name} emitted out of xsd:sequence order: {row}"
+                );
+                last = pos;
+            }
+        }
+    }
+
+    /// The rowsets this server advertises and must therefore answer, in the
+    /// oracle's order (see `advertised_rowsets_are_exactly_answerable_rowsets`).
+    const SERVED_ROWSETS: &[&str] = &[
+        "DBSCHEMA_CATALOGS",
+        "DBSCHEMA_COLUMNS",
+        "DBSCHEMA_PROVIDER_TYPES",
+        "DBSCHEMA_SCHEMATA",
+        "DBSCHEMA_SOURCE_TABLES",
+        "DBSCHEMA_TABLES",
+        "DBSCHEMA_TABLES_INFO",
+        "DISCOVER_DATASOURCES",
+        "DISCOVER_ENUMERATORS",
+        "DISCOVER_KEYWORDS",
+        "DISCOVER_LITERALS",
+        "DISCOVER_PROPERTIES",
+        "DISCOVER_SCHEMA_ROWSETS",
+        "DISCOVER_XML_METADATA",
+        "MDSCHEMA_ACTIONS",
+        "MDSCHEMA_CUBES",
+        "MDSCHEMA_DIMENSIONS",
+        "MDSCHEMA_FUNCTIONS",
+        "MDSCHEMA_HIERARCHIES",
+        "MDSCHEMA_KPIS",
+        "MDSCHEMA_LEVELS",
+        "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
+        "MDSCHEMA_MEASUREGROUPS",
+        "MDSCHEMA_MEASURES",
+        "MDSCHEMA_MEMBERS",
+        "MDSCHEMA_PROPERTIES",
+        "MDSCHEMA_SETS",
+    ];
+
+    /// The order check, applied to every rowset we serve rather than only the
+    /// three with an oracle column list. This is the cheap test that would
+    /// have caught the `DESCRIPTION` misplacement before Excel did.
+    #[tokio::test]
+    async fn every_served_rowset_emits_its_columns_in_xsd_order() {
+        for rt in SERVED_ROWSETS {
+            let xml = rowset(&model(), &BinaryMembersConnector, rt, &[])
+                .await
+                .unwrap_or_else(|e| panic!("{rt} did not answer: {e:?}"));
+            assert_rows_follow_xsd(&xml, rt);
+        }
+    }
+
+
+    #[tokio::test]
+    async fn datasources_rowset_is_a_byte_shape_copy_of_the_oracle() {
+        let xml = rowset_mc(&model(), "DISCOVER_DATASOURCES", &[]).await.unwrap();
+        assert_oracle_shape(&xml, &ORACLE_DATASOURCE_COLUMNS, "DISCOVER_DATASOURCES");
+        // MSOLAP uses ProviderType to pick the MDX dialect and
+        // AuthenticationMode to decide whether to send credentials; an empty
+        // value is as fatal as a missing one.
+        assert!(xml.contains("<ProviderType>MDP</ProviderType>"), "{xml}");
+        assert!(
+            xml.contains("<AuthenticationMode>Authenticated</AuthenticationMode>"),
+            "this server answers 401 with a Basic challenge, so it must not \
+             advertise Unauthenticated: {xml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn members_rowset_is_a_byte_shape_copy_of_the_oracle() {
+        let xml = rowset(
+            &model(),
+            &BinaryMembersConnector,
+            "MDSCHEMA_MEMBERS",
+            &[("CUBE_NAME", "Sales"), ("DIMENSION_NAME", "Product")],
+        )
+        .await
+        .unwrap();
+        assert_oracle_shape(&xml, &ORACLE_MEMBER_COLUMNS, "MDSCHEMA_MEMBERS");
+    }
+
+    #[tokio::test]
+    async fn measuregroup_dimensions_rowset_is_a_byte_shape_copy_of_the_oracle() {
+        let xml = rowset_mc(
+            &model(),
+            "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
+            &[("CUBE_NAME", "Sales")],
+        )
+        .await
+        .unwrap();
+        assert_oracle_shape(
+            &xml,
+            &ORACLE_MEASUREGROUP_DIMENSION_COLUMNS,
+            "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
         );
     }
 

@@ -47,7 +47,8 @@ use rolap_semantic::{
 
 use super::olap::{Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr};
 use super::rel::{
-    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, SortDir,
+    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, SlicerMember,
+    SortDir,
 };
 
 /// Lowering failures. Every variant names what could not be lowered and why
@@ -139,6 +140,26 @@ pub fn lower(
         axes_branches.push(merge_union(expand_set(&axis.set, &mut ctx)?));
         collect_measures(&axis.set, &mut measure_refs);
     }
+    // A measure in the slicer (`WHERE ([Measures].[Unit Sales])`) selects the
+    // measure the query evaluates. Excel sends exactly that shape on a
+    // pivot-cache refresh (the measure is on the slicer, not on an axis), and
+    // ignoring it would answer every cell with the cube's default measure
+    // instead of the one the client asked for.
+    if let Some(s) = q.slicer {
+        collect_measures(s, &mut measure_refs);
+    }
+
+    // MDX evaluates a query that names no measure against the cube's default
+    // measure. Excel sends exactly that shape on a pivot-cache refresh (the
+    // corpus case `04-functions/hierarchize-addcalculatedmembers.mdx`:
+    // `DrilldownLevel({[Product].[All Products]})` ON COLUMNS, nothing on a
+    // measures axis), and without this every cell comes back empty.
+    let mut measure_refs: Vec<String> = measure_refs;
+    if measure_refs.is_empty() {
+        if let Some(default) = cube.default_measure() {
+            measure_refs.push(format!("[Measures].[{}]", default.name));
+        }
+    }
 
     let resolved = resolve_measures(&measure_refs, &ctx)?;
     let measure_columns: Vec<String> = resolved.outputs.iter().map(|o| o.alias.clone()).collect();
@@ -181,6 +202,20 @@ pub fn lower(
             })
         })
         .collect();
+
+    // Where the `[Measures]` hierarchy sits in each axis's tuple, when the
+    // axis names measures. `CrossJoin({[Time].[All Times]},
+    // {[Measures].[Unit Sales]})` is a two-member tuple: the cellset must
+    // emit the measures member, not fold it into the cells (that mismatch is
+    // what crashed Excel on a second measure).
+    let axis_measure_position: Vec<Option<usize>> =
+        axes.iter().map(|a| measure_leg_position(&a.set)).collect();
+
+    // Slicer members (`WHERE`), reported on the MDDataSet SlicerAxis.
+    let slicer_members = match q.slicer {
+        Some(s) => collect_slicer_members(s, &ctx)?,
+        None => Vec::new(),
+    };
 
     // Cross product of per-axis branches: every axis combination is a group.
     let mut combined = vec![Branch::empty()];
@@ -250,6 +285,13 @@ pub fn lower(
         axis_columns,
         axis_column_meta,
         axis_hierarchies,
+        axis_measure_position,
+        slicer_members,
+        axis_properties: axes
+            .iter()
+            .map(|a| a.dimension_properties.clone())
+            .collect(),
+        cell_properties: q.cell_properties.to_vec(),
         measure_formats,
         measure_columns,
         fact_table: cube.fact_table.clone(),
@@ -264,6 +306,8 @@ struct Query<'a> {
     with_members: Vec<&'a CalculatedMember>,
     slicer: Option<&'a MemberSet>,
     axes: Vec<&'a Axis>,
+    /// `CELL PROPERTIES` as the client sent them (empty = none sent).
+    cell_properties: &'a [String],
 }
 
 /// Unwrap the resolver's fixed nesting (any order) into its layers. Anything
@@ -275,6 +319,7 @@ fn destructure(ir: &OlapIr) -> Result<Query<'_>, LowerError> {
         with_members: Vec::new(),
         slicer: None,
         axes: Vec::new(),
+        cell_properties: &[],
     };
     let mut node = ir;
     loop {
@@ -299,13 +344,18 @@ fn destructure(ir: &OlapIr) -> Result<Query<'_>, LowerError> {
                 q.slicer = Some(slicer);
                 node = source;
             }
-            OlapIr::Project { source, axes } => {
+            OlapIr::Project {
+                source,
+                axes,
+                cell_properties,
+            } => {
                 if !q.axes.is_empty() {
                     return Err(LowerError::UnsupportedShape(
                         "nested axis projects".to_string(),
                     ));
                 }
                 q.axes.extend(axes.iter());
+                q.cell_properties = cell_properties;
                 node = source;
             }
             OlapIr::CubeScan { cube, .. } => {
@@ -458,9 +508,26 @@ fn and_all_opt(filters: &[Expr]) -> Option<Expr> {
     }
 }
 
-/// Ordered union of group columns across branches (first-seen order).
+/// Group columns for an axis (or for a union's padded projection), in **MDX
+/// order**.
+///
+/// The order must come from the widest branch, not from the first branch that
+/// happens to group anything. A drilled hierarchy contributes an `(All)`
+/// branch that groups nothing on it, so with
+/// `CrossJoin(DrilldownLevel(Product), DrilldownLevel(Time))` the branches
+/// arrive as `[]`, `[time]`, `[product]`, `[product, time]`: taking first-seen
+/// columns across branches put `[Time]` before `[Product]` and the whole axis
+/// — `HierarchyInfo` and every tuple — came out reversed against the MDX and
+/// the eMondrian oracle. The widest branch is the only one that knows the
+/// relative order of every hierarchy the axis groups; columns that only a
+/// narrower branch groups are appended after it.
 fn union_group_cols(branches: &[Branch]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let widest = branches
+        .iter()
+        .max_by_key(|b| b.group_cols.len())
+        .map(|b| b.group_cols.clone())
+        .unwrap_or_default();
+    let mut out = widest;
     for b in branches {
         for c in &b.group_cols {
             if !out.contains(c) {
@@ -540,7 +607,7 @@ fn expand_set(set: &MemberSet, ctx: &mut LowerCtx) -> Result<Vec<Branch>, LowerE
             let (dim, levels) = dimension_levels(ctx.cube, dimension, set.hierarchy.as_deref())?;
             let (mut group_cols, filters) = member_path(dim, levels, &m.unique_name)?;
             let child = levels
-                .get(group_value_depth(&m.unique_name, levels))
+                .get(group_value_depth(dim, levels, &m.unique_name))
                 .ok_or_else(|| LowerError::UnknownLevel {
                     dimension: dimension.clone(),
                     level: format!("child of {}", m.unique_name),
@@ -597,7 +664,13 @@ fn expand_set(set: &MemberSet, ctx: &mut LowerCtx) -> Result<Vec<Branch>, LowerE
             let mut branches = expand_set(inner, ctx)?;
             let own_cols: BTreeSet<String> = levels.iter().map(|l| qual(dim, &l.column)).collect();
             for b in &mut branches {
-                if !b.group_cols.iter().any(|c| own_cols.contains(c)) {
+                // A branch that groups other dimensions but not this one is a
+                // different query shape; a branch that groups *nothing* is the
+                // `(All)` member (`DrilldownLevel({[Product].[All Products]})`),
+                // which is exactly the case that must drill into the first
+                // level rather than fail.
+                let groups_other_dims = b.group_cols.iter().any(|c| !own_cols.contains(c));
+                if groups_other_dims && !b.group_cols.iter().any(|c| own_cols.contains(c)) {
                     return Err(LowerError::UnsupportedShape(format!(
                         "DrilldownLevel inner set does not contain dimension '{dimension}'"
                     )));
@@ -650,11 +723,171 @@ fn single_child(set: &MemberSet) -> Result<&MemberSet, LowerError> {
 }
 
 /// The dimension a set child belongs to, if it is single-dimension.
+///
+/// A set literal resolves to a `Tuple` that carries no dimension of its own,
+/// so the answer is derived from its children — all of them must agree, or the
+/// set spans several dimensions and is a true tuple (cross product) rather than
+/// a union. `DrilldownLevel({[Product].[All Products]})` depends on this: its
+/// inner set literal is a `Tuple` whose only dimension comes from the member
+/// inside it, and reading it as a multi-dimension tuple silently drops the
+/// `(All)` row that Excel renders as the hierarchy root.
 fn child_dim(set: &MemberSet) -> Option<String> {
-    match &set.member {
-        Some(m) => m.dimension.clone(),
-        None => set.dimension.clone(),
+    if let Some(d) = set.dimension.as_deref() {
+        return Some(d.to_string());
     }
+    if let Some(d) = set.member.as_ref().and_then(|m| m.dimension.clone()) {
+        return Some(d);
+    }
+    let mut found: Option<String> = None;
+    for child in &set.children {
+        match child_dim(child) {
+            Some(d) => match &found {
+                Some(prev) if *prev != d => return None,
+                Some(_) => {}
+                None => found = Some(d),
+            },
+            None => return None,
+        }
+    }
+    found
+}
+
+/// One leg of an axis's tuple: a hierarchy, or the measures pseudo-hierarchy.
+///
+/// `CrossJoin(A, B)` contributes one leg per child; a measures set is a leg of
+/// its own because MDX treats `[Measures]` as a hierarchy that can appear in a
+/// tuple (`CrossJoin({[Time].[All Times]}, {[Measures].[Unit Sales]})`).
+enum Leg {
+    Hierarchy,
+    Measures,
+}
+
+/// Is this set a set of measures (`{[Measures].[A], [Measures].[B]}`)?
+///
+/// The resolver represents a set literal as a `Tuple` of `Explicit` children,
+/// so a two-measure set is a `Tuple`, not a single `Explicit` member.
+fn set_is_measures(set: &MemberSet) -> bool {
+    match set.kind {
+        MemberSetKind::Explicit => set.member.as_ref().is_some_and(is_measures),
+        MemberSetKind::Tuple => {
+            !set.children.is_empty() && set.children.iter().all(set_is_measures)
+        }
+        _ => false,
+    }
+}
+
+/// The legs an axis's set contributes, in tuple order.
+///
+/// Mirrors [`expand_set`]: a crossjoin is a product of its children's legs; a
+/// tuple over one dimension is a union (one leg), while one spanning
+/// dimensions is a product (one leg per member); every other set kind is one
+/// hierarchy leg, and the identity wrappers (`Hierarchize`, `NonEmpty`,
+/// `Order`, `TopCount`) pass their child's legs through.
+fn set_legs(set: &MemberSet) -> Vec<Leg> {
+    match set.kind {
+        MemberSetKind::CrossJoin => {
+            let mut legs = Vec::new();
+            for child in &set.children {
+                legs.extend(set_legs(child));
+            }
+            legs
+        }
+        MemberSetKind::Tuple => {
+            let dims: Vec<Option<String>> = set.children.iter().map(child_dim).collect();
+            let uniform = !dims.is_empty() && dims.iter().all(|d| d.is_some() && *d == dims[0]);
+            if uniform {
+                if set_is_measures(set) {
+                    vec![Leg::Measures]
+                } else {
+                    vec![Leg::Hierarchy]
+                }
+            } else {
+                let mut legs = Vec::new();
+                for child in &set.children {
+                    legs.extend(set_legs(child));
+                }
+                legs
+            }
+        }
+        MemberSetKind::Explicit => {
+            if set_is_measures(set) {
+                vec![Leg::Measures]
+            } else {
+                vec![Leg::Hierarchy]
+            }
+        }
+        MemberSetKind::Members | MemberSetKind::Children | MemberSetKind::Filter => {
+            vec![Leg::Hierarchy]
+        }
+        MemberSetKind::Drilldown
+        | MemberSetKind::Order
+        | MemberSetKind::TopCount
+        | MemberSetKind::NonEmpty => set
+            .children
+            .first()
+            .map(set_legs)
+            .unwrap_or_else(|| vec![Leg::Hierarchy]),
+    }
+}
+
+/// Position of the `[Measures]` hierarchy in the axis's tuple member list.
+///
+/// The position counts the hierarchy legs before the measures leg, which is
+/// exactly the member index the cellset inserts the measures member at.
+fn measure_leg_position(set: &MemberSet) -> Option<usize> {
+    set_legs(set)
+        .iter()
+        .position(|l| matches!(l, Leg::Measures))
+}
+
+/// The members of the slicer (`WHERE`), as the MDDataSet SlicerAxis reports
+/// them: one per member in the order the client wrote them.
+fn collect_slicer_members(
+    set: &MemberSet,
+    ctx: &LowerCtx,
+) -> Result<Vec<SlicerMember>, LowerError> {
+    let mut out = Vec::new();
+    collect_slicer_members_into(set, ctx, &mut out)?;
+    Ok(out)
+}
+
+fn collect_slicer_members_into(
+    set: &MemberSet,
+    ctx: &LowerCtx,
+    out: &mut Vec<SlicerMember>,
+) -> Result<(), LowerError> {
+    if let Some(m) = &set.member {
+        if is_measures(m) {
+            out.push(SlicerMember {
+                hierarchy: "[Measures]".to_string(),
+                unique_name: m.unique_name.clone(),
+                caption: m.name.clone(),
+                level_name: "[Measures].[MeasuresLevel]".to_string(),
+                level_number: 0,
+            });
+        } else if let Some(dimension) = m.dimension.as_ref() {
+            let (dim, levels) = dimension_levels(ctx.cube, dimension, None)?;
+            let depth = group_value_depth(dim, levels, &m.unique_name);
+            let (level_name, level_number) = if depth == 0 {
+                // The `(All)` member sits at level 0, below the first level.
+                (format!("[{}].[(All)]", dim.name), 0)
+            } else {
+                let level = &levels[depth - 1];
+                (format!("[{}].[{}]", dim.name, level.name), depth as u32)
+            };
+            out.push(SlicerMember {
+                hierarchy: format!("[{}]", dim.name),
+                unique_name: m.unique_name.clone(),
+                caption: m.name.clone(),
+                level_name,
+                level_number,
+            });
+        }
+    }
+    for child in &set.children {
+        collect_slicer_members_into(child, ctx, out)?;
+    }
+    Ok(())
 }
 
 fn sort_dir(dir: Option<OrderDirection>) -> SortDir {
@@ -762,20 +995,14 @@ fn member_path(
     levels: &[Level],
     unique_name: &str,
 ) -> Result<(Vec<String>, Vec<Expr>), LowerError> {
-    let segs = split_segments(unique_name);
-    let mut values: Vec<String> = Vec::new();
-    for s in segs.iter().skip(1) {
-        if levels.iter().any(|l| l.name == *s) {
-            continue;
-        }
-        if dim.hierarchies.iter().any(|h| h.name == *s) {
-            continue;
-        }
-        values.push(s.clone());
-    }
-    if values.is_empty() || values.len() > levels.len() {
+    let values = dim.member_values(levels, unique_name);
+    if values.len() > levels.len() {
         return Err(LowerError::UnknownMember(unique_name.to_string()));
     }
+    // No values is the `(All)` member: the whole dimension, no grouping and no
+    // filter. It must not become a filter on a member literally named "All
+    // Products" — that matches no row, so every query naming the All member
+    // (and Excel's pivot-cache refresh always does) returned an empty cellset.
     let mut cols = Vec::with_capacity(values.len());
     let mut filters = Vec::with_capacity(values.len());
     for (i, v) in values.iter().enumerate() {
@@ -791,12 +1018,8 @@ fn member_path(
 }
 
 /// How many level values a member path assigns (drives `Children`).
-fn group_value_depth(unique_name: &str, levels: &[Level]) -> usize {
-    let segs = split_segments(unique_name);
-    segs.iter()
-        .skip(1)
-        .filter(|s| !levels.iter().any(|l| l.name == **s))
-        .count()
+fn group_value_depth(dim: &Dimension, levels: &[Level], unique_name: &str) -> usize {
+    dim.member_values(levels, unique_name).len()
 }
 
 /// Numeric-looking literals become `Num`, everything else `Str`.
@@ -1115,7 +1338,9 @@ fn expr_columns(e: &Expr) -> Vec<&str> {
 
 /// Find the dimension that owns `col` (qualified as `table.column`).
 fn dimension_for_col<'a>(cube: &'a Cube, col: &str) -> Option<&'a Dimension> {
-    cube.dimensions.iter().find(|d| col.starts_with(&format!("{}.", d.table)))
+    cube.dimensions
+        .iter()
+        .find(|d| col.starts_with(&format!("{}.", d.table)))
 }
 
 /// All group columns in `branch` belong to the same dimension? Return it.
@@ -1124,7 +1349,11 @@ fn single_axis_dimension<'a>(cube: &'a Cube, branch: &Branch) -> Option<&'a Dime
         return None;
     }
     let first = dimension_for_col(cube, &branch.group_cols[0])?;
-    if branch.group_cols.iter().all(|c| dimension_for_col(cube, c) == Some(first)) {
+    if branch
+        .group_cols
+        .iter()
+        .all(|c| dimension_for_col(cube, c) == Some(first))
+    {
         Some(first)
     } else {
         None
@@ -1237,7 +1466,11 @@ fn spine_eligible<'a>(branch: &Branch, parts: &'a PlanParts) -> Option<&'a Dimen
     Some(dim)
 }
 
-fn build_branch_fact_driven(branch: &Branch, parts: &PlanParts, projection: &Projection) -> RelNode {
+fn build_branch_fact_driven(
+    branch: &Branch,
+    parts: &PlanParts,
+    projection: &Projection,
+) -> RelNode {
     let mut node = parts.base.clone();
     let mut axis_filters = parts.slicer.clone();
     axis_filters.extend(branch.filters.iter().cloned());
@@ -1496,7 +1729,10 @@ mod tests {
         let p = parts(&cube, Vec::new(), None);
         let plan = build_branch(&branch, &p, &Projection::Single);
 
-        let RelNode::Aggregate { source, group_by, .. } = plan else {
+        let RelNode::Aggregate {
+            source, group_by, ..
+        } = plan
+        else {
             panic!("expected Aggregate at the top, got {plan:#?}");
         };
         assert_eq!(group_by, vec!["foodmart.time_by_day.quarter".to_string()]);
@@ -1504,7 +1740,13 @@ mod tests {
         let RelNode::Filter { source: inner, .. } = *source else {
             panic!("expected Filter above the join, got {source:#?}");
         };
-        let RelNode::Join { left, right, keys, kind } = *inner else {
+        let RelNode::Join {
+            left,
+            right,
+            keys,
+            kind,
+        } = *inner
+        else {
             panic!("expected Join below the filter, got {inner:#?}");
         };
         assert_eq!(kind, JoinKind::Left);

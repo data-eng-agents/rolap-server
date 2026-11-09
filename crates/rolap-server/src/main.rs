@@ -24,6 +24,21 @@ async fn main() -> anyhow::Result<()> {
         Some(&rolap_logging::default_log_dir()),
         rolap_logging::DEFAULT_RETENTION_DAYS,
     );
+    // Route any Rust panic into the same log file so a crash leaves a trace
+    // instead of vanishing silently (a C segfault still can't be caught here,
+    // but this catches anything Rust-side).
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info.location();
+        let loc_str = loc.map_or("<unknown>".to_string(), |l| format!("{}:{}", l.file(), l.line()));
+        let payload = info.payload();
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            tracing::error!(target: "panic", location = %loc_str, panic = %s, "server panic");
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            tracing::error!(target: "panic", location = %loc_str, panic = %s, "server panic");
+        } else {
+            tracing::error!(target: "panic", location = %loc_str, panic = "non-string payload", "server panic");
+        }
+    }));
     tracing::info!(
         target: "startup",
         log_dir = %log_dir.display(),

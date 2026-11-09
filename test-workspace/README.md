@@ -10,7 +10,8 @@ not the `crates/rolap-test-harness` workspace member: the scaffold crate is
 still an empty stub (its `capture_*`/`compat_*` tests get built in
 Phases 2–3 against `rolap-server`). When that happens, consolidate — either
 promote this workspace in, or keep it as the environment while the member
-crate holds only server-diff tests. See root `PLAN.md`.
+crate holds only server-diff tests. See `plans/archive/PLAN.md`; remaining
+work is tracked in `Task-List.md`.
 
 Spec background: [`test-suit.md`](test-suit.md) (original build spec).
 
@@ -173,12 +174,83 @@ could not run at all.
 | Script | Question it answers |
 |---|---|
 | `scripts/xmla-proxy.py` (repo root) | What exactly does the client send, in what order, and what did the server answer? Optionally answers one `RequestType` with a captured body. |
+| `test-workspace/scripts/rowset-diff.ps1` | Which rowsets differ from the oracle, column by column — both columns we omit and columns we invent? |
+| `test-workspace/scripts/adomd-probe.ps1` | Does the real ADOMD.NET client accept every rowset we serve, and if not, what is the exception chain? |
 | `test-workspace/scripts/discover-probe.ps1` | For one `Discover`, how does our answer differ from eMondrian's? |
 | `test-workspace/scripts/execute-probe.ps1` | For one `Execute`, how does our answer differ from eMondrian's? |
 | `test-workspace/scripts/excel-vba-probe.ps1` | Does MSOLAP itself work from inside `EXCEL.EXE`, and what is the raw HRESULT? |
 | `test-workspace/scripts/excel-pivot-probe.ps1` | Which step of building an OLAP PivotTable fails, for one call variant per run? |
 | `test-workspace/scripts/excel-pivot-e2e.ps1` | The acceptance test: a real PivotTable with real members from ClickHouse. |
 | `scripts/test-excel-compat.ps1` (repo root) | The Excel gate: MSOLAP preflight, an eMondrian control, then MDX through `/xmla`. |
+
+### Rowset shape is part of the contract
+
+The client builds its rowset store from the `xsd:schema` we send, and it reads
+each row **positionally** against that schema. Two consequences, both of which
+cost a debugging session:
+
+- **A column the oracle serves and we omit is a null**, and a null in a column
+  the client declares non-nullable fails the whole connection with
+  *"the schema of the store declared that a column never contain null values
+  but a null value specified"*. `DISCOVER_DATASOURCES` was missing
+  `ProviderType` and `AuthenticationMode`, so the connection died while
+  opening, before any cube rowset was requested.
+- **A column emitted out of `xsd:sequence` order lands in the wrong column.**
+  `MDSCHEMA_LEVELS` emitted `DESCRIPTION` before `CUSTOM_ROLLUP_SETTINGS`, which
+  fed an empty string to an `xsd:int` column — the same error message, one step
+  later, when the pivot field list asked for levels.
+
+So a rowset is only correct when it is a byte-shape copy of the oracle:
+same columns, same order, nothing invented, every row emitting them in
+declaration order. `rowset-diff.ps1` checks the column sets both ways;
+`rolap-xmla`'s `every_served_rowset_emits_its_columns_in_xsd_order` checks the
+order on every served rowset, and `assert_oracle_shape` pins the exact column
+set of the three rowsets we compare against the oracle
+(`DISCOVER_DATASOURCES`, `MDSCHEMA_MEMBERS`,
+`MDSCHEMA_MEASUREGROUP_DIMENSIONS`).
+
+ADOMD accepting a rowset proves less than it looks like: ADOMD builds a
+`DataSet` from *our* schema, so it tolerates what MSOLAP rejects. Run
+`adomd-probe.ps1` to rule out auth/transport/XML, then `rowset-diff.ps1` to
+compare shape — do not read an all-OK ADOMD run as "the client will accept it".
+
+### Cellset shape is a positional contract too
+
+The same positional rule applies to an `Execute` answer, and there it costs
+Excel outright: a cellset whose **tuple space does not equal its cell count**
+crashes MSOLAP while the server answers 200 with a well-formed SOAP body. A
+second measure (`Unit Sales` + `Store Sales`) was the case that exposed it.
+
+```powershell
+$mdx = Get-Content test-workspace/tests/mdx/02-dimensions/crossjoin-measures.mdx -Raw
+powershell -ExecutionPolicy Bypass -File test-workspace/scripts/execute-probe.ps1 `
+  -Name crash3 -Statement $mdx `
+  -ExtraProperties "<Format>Native</Format><Dialect>MDX</Dialect>"
+# %TEMP%\crash3-ref.xml (eMondrian) vs %TEMP%\crash3-ours.xml (ours)
+
+$mdx = Get-Content test-workspace/tests/mdx/03-filters/where-measure.mdx -Raw
+powershell -ExecutionPolicy Bypass -File test-workspace/scripts/execute-probe.ps1 `
+  -Name slicer2 -Statement $mdx `
+  -ExtraProperties "<Format>Native</Format><Dialect>MDX</Dialect>"
+```
+
+Compare, in this order:
+
+1. `HierarchyInfo` on each axis, including `[Measures]` at the position the MDX
+   `CrossJoin` gives it.
+2. Tuple count per axis — the **number of distinct combinations**, not of SQL
+   rows.
+3. `<Cell>` count = product of the axis tuple counts, with `CellOrdinal`
+   assigning axis 0 the fastest variation.
+4. `SlicerAxis`: present with one tuple for `WHERE ([Measures].[X])`, absent
+   (and an empty `<AxisInfo name="SlicerAxis"/>` in `AxesInfo`) without a
+   `WHERE`.
+
+`crates/rolap-xmla`'s `measures_on_an_axis_are_tuple_members`,
+`two_axes_place_cells_with_axis_zero_fastest` and
+`slicer_member_becomes_the_slicer_axis` pin the same properties in unit tests,
+so a live replay should only be needed when the shape changed on purpose.
+
 
 ### `scripts/xmla-proxy.py`
 
@@ -236,6 +308,36 @@ process instead. It also needs `HKCU\Software\Microsoft\Office\16.0\Excel\Securi
 Kill stray `EXCEL.EXE` before a run: a modal *Analysis Services Connection*
 dialog left by a previous attempt blocks the next one, and a leaked COM
 instance keeps the workbook locked.
+
+### What the pivot-cache refresh actually asks for
+
+Dragging a dimension field onto a PivotTable sends exactly one statement, and
+it is worth reading in full because it exercises four things at once (corpus
+case `tests/mdx/04-functions/hierarchize-addcalculatedmembers.mdx`):
+
+```
+SELECT NON EMPTY Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All Products]})}))
+DIMENSION PROPERTIES PARENT_UNIQUE_NAME ON COLUMNS FROM [Sales]
+CELL PROPERTIES VALUE, FORMAT_STRING, LANGUAGE, BACK_COLOR, FORE_COLOR, FONT_FLAGS
+```
+
+eMondrian's answer (`x-mdset-ref2.xml`, the same statement) pins all four:
+
+- `Hierarchize` and `AddCalculatedMembers` are identity wrappers here; the
+  one-argument `DrilldownLevel(set)` is the members **plus** their children, so
+  the answer starts with the `[Product].[All Products]` tuple and then lists
+  the first real level. A server that returns only the children has lost the
+  hierarchy root the pivot UI reads.
+- `DIMENSION PROPERTIES` declares `PARENT_UNIQUE_NAME` in `HierarchyInfo`
+  **after** `DisplayInfo`, and every member that has a parent carries it —
+  the `(All)` member has none and omits the element.
+- `CELL PROPERTIES` are declared in `CellInfo` in the order the client asked;
+  only `Value`, `FormatString` (the measure's number format, not the formatted
+  value) and `FontFlags` are materialized per cell.
+- No axis names a measure, so the query evaluates the cube's default one.
+  `DrilldownLevel({[Product].[All Products]}) DIMENSION PROPERTIES …` is
+  therefore also a regression test for the default-measure rule: without it the
+  answer has tuples and no cells, and the pivot renders empty.
 
 ## Environment notes (learned the hard way)
 

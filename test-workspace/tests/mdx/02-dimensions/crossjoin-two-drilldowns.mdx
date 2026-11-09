@@ -1,0 +1,1 @@
+SELECT NON EMPTY CrossJoin(Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All Products]})})),Hierarchize(AddCalculatedMembers({DrilldownLevel({[Time].[All Times]})}))) DIMENSION PROPERTIES PARENT_UNIQUE_NAME ON COLUMNS  FROM [Sales] WHERE ([Measures].[Unit Sales]) CELL PROPERTIES VALUE, FORMAT_STRING, LANGUAGE, BACK_COLOR, FORE_COLOR, FONT_FLAGS

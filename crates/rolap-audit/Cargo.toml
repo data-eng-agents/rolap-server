@@ -18,13 +18,13 @@ chrono = { version = "0.4", features = ["serde"] }
 # Default control-plane store: embedded, pure-Rust, no server process.
 # See docs/OBSERVABILITY.md §2 for why this is the default and where its
 # limits are (single-writer-per-file; not a fit for multi-node HA).
-turso = { version = "0.4", optional = true }
+turso = { version = "0.8", optional = true }
 
 # Opt-in control-plane store for Business/Enterprise multi-node HA, where
 # several rolap-server processes need to write query_log concurrently — a
 # constraint an embedded, single-writer-per-file engine can't satisfy
 # without depending on a hosted sync service. See docs/OBSERVABILITY.md §2.
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono"], optional = true }
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "uuid", "chrono"], optional = true }
 
 [features]
 default = ["turso"]

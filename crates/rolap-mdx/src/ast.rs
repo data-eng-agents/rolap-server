@@ -58,6 +58,14 @@ pub struct AxisSpec {
     pub non_empty: bool,
     pub set_expression: SetExpression,
     pub axis_name: AxisName,
+    /// `DIMENSION PROPERTIES <p>[, <p>...]` of this axis, as sent.
+    ///
+    /// Excel asks for `PARENT_UNIQUE_NAME` on every axis it refreshes. The
+    /// MDDataSet answer must then declare the property in `HierarchyInfo` and
+    /// carry it on each member, or the client has no parent link for the
+    /// member it just read.
+    #[serde(default)]
+    pub dimension_properties: Vec<String>,
 }
 
 /// Axis name: COLUMNS (0), ROWS (1), PAGE (2), CHAPTER (3), SECTIONS (4), or integer.
@@ -151,12 +159,31 @@ pub enum SetExpression {
         count: u32,
         measure: String,
     },
-    /// DRILLDOWNLEVEL(set, level) — corpus-driven (drilldown-*.mdx); not in
-    /// the SPEC §4 function list, supported because the corpus uses it
+    /// DRILLDOWNLEVEL(set[, level]) — corpus-driven (drilldown-*.mdx,
+    /// `04-functions/hierarchize-addcalculatedmembers.mdx`); not in the
+    /// SPEC §4 function list, supported because the corpus uses it
     /// (corpus-driven scope per docs/TESTING.md §2).
+    ///
+    /// `level: None` is the single-argument form Excel sends when a field is
+    /// dropped on an axis (`DrilldownLevel({[Product].[All Products]})`): drill
+    /// one level below each member's own level.
     DrilldownLevel {
         set: Box<SetExpression>,
-        level: MemberReference,
+        level: Option<MemberReference>,
+    },
+    /// A set function this engine treats as the identity of its argument:
+    /// `HIERARCHIZE(set)` (orders a set; every set we build is already in
+    /// hierarchical order) and `ADDCALCULATEDMEMBERS(set)` (adds a
+    /// hierarchy's calculated members; this engine has none).
+    ///
+    /// Excel wraps every axis set in both, so rejecting them rejects every
+    /// PivotTable refresh: `SELECT NON EMPTY
+    /// Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All
+    /// Products]})})) ...`. The wrapper name is kept so `Display` and the IR
+    /// round-trip the query the client actually sent.
+    Identity {
+        function: String,
+        set: Box<SetExpression>,
     },
     /// NONEMPTY(set, measure?)
     NonEmpty {
@@ -303,7 +330,15 @@ impl fmt::Display for AxisSpec {
         if self.non_empty {
             write!(f, "NON EMPTY ")?;
         }
-        write!(f, "{} ON {}", self.set_expression, self.axis_name)
+        write!(f, "{}", self.set_expression)?;
+        if !self.dimension_properties.is_empty() {
+            write!(
+                f,
+                " DIMENSION PROPERTIES {}",
+                self.dimension_properties.join(", ")
+            )?;
+        }
+        write!(f, " ON {}", self.axis_name)
     }
 }
 
@@ -433,8 +468,13 @@ impl fmt::Display for SetExpression {
                 write!(f, "TopCount({set}, {count}, {measure})")
             }
             SetExpression::DrilldownLevel { set, level } => {
-                write!(f, "DrilldownLevel({set}, {level})")
+                write!(f, "DrilldownLevel({set}")?;
+                if let Some(l) = level {
+                    write!(f, ", {l}")?;
+                }
+                write!(f, ")")
             }
+            SetExpression::Identity { function, set } => write!(f, "{function}({set})"),
             SetExpression::NonEmpty { set, measure } => {
                 write!(f, "NonEmpty({set}")?;
                 if let Some(m) = measure {

@@ -104,6 +104,9 @@ fn mark_used(used: &mut Vec<String>, cap: &str) {
 
 // ── Spine compiler ───────────────────────────────────────────────────
 
+/// `(kind, table, on-keys)` for one join in plan order.
+type JoinSpec = (rolap_ir::JoinKind, String, Vec<(String, String)>);
+
 /// One flat SELECT under construction.
 #[derive(Default)]
 struct Select {
@@ -117,7 +120,7 @@ struct Select {
     select: Option<Vec<(Expr, String)>>,
     from: Option<String>,
     /// `(kind, table, on-keys)` joins, in plan order.
-    joins: Vec<(rolap_ir::JoinKind, String, Vec<(String, String)>)>,
+    joins: Vec<JoinSpec>,
     /// `(below_aggregation, predicate_sql)`: a filter visited before any
     /// `Aggregate` sits *above* it in the tree (`HAVING`) unless the plan
     /// has no aggregation at all — checked at render time.
@@ -214,9 +217,7 @@ fn has_outer_join(node: &RelNode) -> bool {
     match node {
         RelNode::Join {
             left, right, kind, ..
-        } => {
-            *kind == rolap_ir::JoinKind::Left || has_outer_join(left) || has_outer_join(right)
-        }
+        } => *kind == rolap_ir::JoinKind::Left || has_outer_join(left) || has_outer_join(right),
         RelNode::Filter { source, .. }
         | RelNode::Aggregate { source, .. }
         | RelNode::Project { source, .. }
@@ -349,12 +350,7 @@ fn render_select(sel: &Select) -> Result<String, SqlError> {
     let items: Vec<String> = match (&sel.select, sel.aggregated) {
         (Some(cols), _) => cols
             .iter()
-            .map(|(e, a)| {
-                format!(
-                    "{} AS {a}",
-                    render_project_expr(e, &sel.agg_exprs)
-                )
-            })
+            .map(|(e, a)| format!("{} AS {a}", render_project_expr(e, &sel.agg_exprs)))
             .collect(),
         (None, true) => {
             let mut items: Vec<String> = sel
@@ -594,9 +590,12 @@ mod tests {
                 ),
             ],
         };
-        let sql = compile(&plan, "clickhouse", &caps_exact()).expect("calc-member plan must compile");
+        let sql =
+            compile(&plan, "clickhouse", &caps_exact()).expect("calc-member plan must compile");
         assert!(
-            sql.contains("sum(\"foodmart\".\"sales_fact_1997\".\"store_sales\") AS \"Store Sales\""),
+            sql.contains(
+                "sum(\"foodmart\".\"sales_fact_1997\".\"store_sales\") AS \"Store Sales\""
+            ),
             "{sql}"
         );
         assert!(
@@ -612,7 +611,9 @@ mod tests {
         );
         // The dimension column is a plain reference, not substituted.
         assert!(
-            sql.contains("\"foodmart\".\"time_by_day\".\"quarter\" AS \"foodmart.time_by_day.quarter\""),
+            sql.contains(
+                "\"foodmart\".\"time_by_day\".\"quarter\" AS \"foodmart.time_by_day.quarter\""
+            ),
             "{sql}"
         );
     }

@@ -36,6 +36,8 @@ pub fn log_cmd<T>(target: &str, r: Result<T, String>) -> Result<T, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_log::Builder::default().build())
         .setup(|app| {
             let assist_config = config::AssistConfig::load()?;
 

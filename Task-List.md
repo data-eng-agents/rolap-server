@@ -203,13 +203,48 @@ Remaining work for this session:
 | # | Task | Status |
 |---|---|---|
 | S1 | Fix `cellset::tests::measures_on_an_axis_are_tuple_members` measure aliases; `rolap-xmla --lib` 117 pass, `rolap-ir` 18+17+16 pass | `[x]` |
-| S2 | `cargo check --workspace --all-targets` — `RelPlan` gained `axis_measure_position`/`slicer_members` and `Cellset` changed shape, so every call site must be re-checked | `[ ]` |
-| S3 | Rebuild `rolap-server` and restart on :8081 with `studio`/`s3cret` and `ROLAP_CLICKHOUSE_ENDPOINT=127.0.0.1:9000` (stop the old `rolap-server.exe` first — Windows file lock) | `[ ]` |
-| S4 | Replay Excel's statements with `test-workspace/scripts/execute-probe.ps1` and diff axes / `HierarchyInfo` / tuple members / cell ordinals against `%TEMP%\x-crash3-ref.xml` and `%TEMP%\x-slicer2-ref.xml` | `[ ]` |
+| S2 | `cargo check --workspace --all-targets` — `RelPlan` gained `axis_measure_position`/`slicer_members` and `Cellset` changed shape, so every call site must be re-checked | `[x]` |
+| S3 | Rebuild `rolap-server` and restart on :8081 with `studio`/`s3cret` and `ROLAP_CLICKHOUSE_ENDPOINT=127.0.0.1:9000` (stop the old `rolap-server.exe` first — Windows file lock) | `[x]` |
+| S4 | Replay Excel's statements with `test-workspace/scripts/execute-probe.ps1` and diff axes / `HierarchyInfo` / tuple members / cell ordinals against `%TEMP%\x-crash3-ref.xml` and `%TEMP%\x-slicer2-ref.xml` | `[x]` |
 | S5 | User retest in Excel: Brand → Rows, Unit Sales + Store Sales → Values (read `app.log.2026-11-07` on failure) | `[ ]` |
-| S6 | Update `AGENTS.md`, `test-workspace/README.md`, `docs/PHASE3-T4-MDXDATASET-PARITY.md` with D1–D5 and the cellset ordinal/tuple contract | `[ ]` |
-| S7 | Commit code + docs, including the two new corpus cases (`02-dimensions/crossjoin-measures.mdx`, `03-filters/where-measure.mdx`) | `[ ]` |
-| S8 | Finish `plans/archive/TASKS.md` §3d wording cleanup (stray `].`, lost backticks) and repair its lost arrows/em dashes | `[ ]` |
+| S6 | Update `AGENTS.md`, `test-workspace/README.md`, `docs/PHASE3-T4-MDXDATASET-PARITY.md` with D1–D5 and the cellset ordinal/tuple contract | `[x]` |
+| S7 | Commit code + docs, including the two new corpus cases (`02-dimensions/crossjoin-measures.mdx`, `03-filters/where-measure.mdx`) | `[x]` |
+| S8 | Finish `plans/archive/TASKS.md` §3d wording cleanup (stray `].`, lost backticks) and repair its lost arrows/em dashes | `[x]` |
+
+S2's only failure was `rolap-cli`, which still printed one line per SQL-row
+vector after `Cellset::cells` became a dense `Vec<Cell>`; it now prints the
+ordinal, the measure index and the value. S3 is the rebuilt binary at
+`target\debug\rolap-server.exe` (the workspace `cargo check` is green).
+S4's replay showed the cellset contract holding (4 axis-0 tuples carrying
+`[Time]` + `[Measures]`, cell count = product of tuple counts, slicer axis
+carrying `[Measures].[Store Sales]`); the remaining 16-vs-24 cell difference is
+the **drilled level** — eMondrian's FoodMart has a four-level Product hierarchy
+(`Product Family` first), this repo's `schemas/examples/foodmart_cube.yaml` a
+two-level one (`Brand` first), and schema-model changes are out of scope for
+this pair. Recorded in `docs/PHASE3-T4-MDXDATASET-PARITY.md` §15.5. S5 needs
+the user at Excel.
+
+### Session 2026-11-09 — Excel's second Rows field and the Values columns
+
+Same PLAN/SPEC pair as above (`plans/EXCEL-CELLSET-PARITY-{PLAN,SPEC}.md`).
+
+Dragging a second field (Year) into Rows reproduced the old null-column crash;
+the follow-up screenshot (`E:\shot2.png`) showed the crash gone but only one of
+three Values columns populated — and it held *Avg Store Sales* numbers under
+the **Store Sales** header. Four separate defects, all server-side:
+
+| # | Defect | Fix | Status |
+|---|---|---|---|
+| Y1 | On a multi-hierarchy axis an empty group path rendered as a **blank member** (`<UName></UName>`, `<LName></LName>`, `Hierarchy="Time"` unbracketed). MSOLAP reads those as nulls in non-nullable store columns and drops the connection — the reported "column can never contain null values". A single hierarchy hid it because `all_when_empty` emitted `(All)` | `member_from_path` always returns `Member::all`; `Member::empty` brackets its hierarchy; `encode_member` brackets `Hierarchy` | `[x]` |
+| Y2 | Axis column order came from first-seen branch columns, so the `(All)` branches reversed the MDX CrossJoin order (`[Time]` before `[Product]`) | `union_group_cols` takes the widest branch first, then narrower-only columns | `[x]` |
+| Y3 | A measures-only axis (`{[Measures].[A],[Measures].[B]} ON COLUMNS`, Excel's Values field) built `tuple_index` as one entry **per measure** although it is keyed by *hierarchy* tuple. Every measure read `[0]`, wrote ordinal 0, and the last one won: one populated column, carrying the wrong measure | single entry `[[0, 1, …]]` in `build_axes`; pinned by `cellset::tests::measures_only_axis_gives_each_measure_its_own_cell` | `[x]` |
+| Y4 | `MDSCHEMA_PROPERTIES` ignored the `PROPERTY_TYPE` restriction: Excel's `PROPERTY_TYPE=1` (member properties) got the 16 intrinsic **cell** properties back. The oracle answers empty | `member_properties` honours the bitmask; 0 rows for a bare request or type 1, 16 for type 2 (matches eMondrian on all four probes) | `[x]` |
+| Y5 | User retest in Excel: Rows = Brand then Year; Values = Store Sales + Unit Sales + Avg Store Sales | `[ ]` |
+
+Verified live after rebuild: the exact crossjoin statement answers 12 tuples /
+36 cells with **all** cells valued (`0=1658.69, 1=31, 2=829.34` — Store Sales,
+Unit Sales, Avg), zero blank members, and `AxesInfo`/`CellInfo` byte-identical
+to the oracle. `rolap-xmla --lib` 119 pass, clippy clean.
 
 ---
 

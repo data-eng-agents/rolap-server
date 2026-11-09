@@ -148,12 +148,15 @@ async fn run_query(mdx: &str) -> anyhow::Result<()> {
     let result = rolap_xmla::execute::run_mdx(&model, &connector, mdx.trim(), None, &session)
         .await
         .map_err(|e| anyhow::anyhow!("query failed: {e}"))?;
-    for (i, row) in result.cellset.cells.iter().enumerate() {
-        let values: Vec<String> = row
-            .iter()
-            .map(|v| v.map_or("NULL".to_string(), |n| format!("{n}")))
-            .collect();
-        println!("row {i}: {}", values.join(", "));
+    // `cells` is the dense ordinal space (axis 0 varies fastest), not one
+    // vector per SQL row: each combination has exactly one cell and an empty
+    // combination has `value = None`. Printing the ordinal is what makes a
+    // transposed or shifted answer visible.
+    for (ordinal, cell) in result.cellset.cells.iter().enumerate() {
+        let value = cell
+            .value
+            .map_or_else(|| "NULL".to_string(), |n| format!("{n}"));
+        println!("cell {ordinal} (measure {}): {value}", cell.measure);
     }
     Ok(())
 }

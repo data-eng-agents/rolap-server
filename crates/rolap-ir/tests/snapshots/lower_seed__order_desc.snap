@@ -9,6 +9,7 @@ axis[0]: (none)
 axis[1]: foodmart.product.product_family as [Product].[Product Family], foodmart.product.product_department as [Product].[Product Department], foodmart.product.product_category as [Product].[Product Category], foodmart.product.product_name as [Product].[Product Name]
 hierarchy[0]: [Measures]
 hierarchy[1]: Product
+axis[0]: measures at member 0
 measures: Store Sales
 Sort [Store Sales Desc]
   Aggregate by [foodmart.product.product_family, foodmart.product.product_department, foodmart.product.product_category, foodmart.product.product_name] measures [Sum(foodmart.sales_fact_1997.store_sales) AS Store Sales]

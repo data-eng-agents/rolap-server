@@ -1,0 +1,26 @@
+---
+source: crates/rolap-ir/tests/lower_seed.rs
+expression: plan.render()
+---
+cube: Sales
+fact: foodmart.sales_fact_1997
+axis[0]: foodmart.product.product_family as [Product].[Product Family]
+hierarchy[0]: Product
+measures: Unit Sales
+Union
+  Project [NULL AS foodmart.product.product_family, Unit Sales AS Unit Sales]
+    Aggregate by [] measures [Sum(foodmart.sales_fact_1997.unit_sales) AS Unit Sales]
+      Filter (foodmart.store.store_country Eq 'USA')
+        Inner Join on foodmart.sales_fact_1997.store_id=foodmart.store.store_id
+          Inner Join on foodmart.sales_fact_1997.product_id=foodmart.product.product_id
+            Scan foodmart.sales_fact_1997
+            Scan foodmart.product
+          Scan foodmart.store
+  Project [foodmart.product.product_family AS foodmart.product.product_family, Unit Sales AS Unit Sales]
+    Aggregate by [foodmart.product.product_family] measures [Sum(foodmart.sales_fact_1997.unit_sales) AS Unit Sales]
+      Filter (foodmart.store.store_country Eq 'USA')
+        Inner Join on foodmart.sales_fact_1997.store_id=foodmart.store.store_id
+          Inner Join on foodmart.sales_fact_1997.product_id=foodmart.product.product_id
+            Scan foodmart.sales_fact_1997
+            Scan foodmart.product
+          Scan foodmart.store

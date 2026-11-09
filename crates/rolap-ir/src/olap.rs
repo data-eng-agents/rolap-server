@@ -24,6 +24,11 @@ pub struct Axis {
     pub name: AxisName,
     pub set: MemberSet,
     pub non_empty: bool,
+    /// `DIMENSION PROPERTIES` the client asked for on this axis. Carried
+    /// through to the MDDataSet answer: a property the client requested and
+    /// the answer omits is a member with no parent link.
+    #[serde(default)]
+    pub dimension_properties: Vec<String>,
 }
 
 /// Which set operation a [`MemberSet`] represents.
@@ -81,6 +86,8 @@ pub enum OlapIr {
     Project {
         source: Box<OlapIr>,
         axes: Vec<Axis>,
+        /// `CELL PROPERTIES` as the client sent them (empty = none sent).
+        cell_properties: Vec<String>,
     },
     Filter {
         source: Box<OlapIr>,

@@ -210,7 +210,7 @@ CellInfo in the asked order with only Value, FormatString and FontFlags
 materialized per cell.
 
 The statement is a corpus case
-(	est-workspace/tests/mdx/04-functions/hierarchize-addcalculatedmembers.mdx)
+(test-workspace/tests/mdx/04-functions/hierarchize-addcalculatedmembers.mdx)
 and is registered in both harness suites, so the grammar, the lowered plan
 (lower_seed__excel_pivot_refresh) and the MDDataSet shape cannot regress
 silently. Verified live server-side: the answer now carries the
@@ -218,5 +218,5 @@ silently. Verified live server-side: the answer now carries the
 PARENT_UNIQUE_NAME = [Product].[All Products] on each, and one cell per tuple.
 The user has not re-tested Excel against this build yet.
 
-DisplayInfo stays   (decided in docs/PHASE3-T4-MDXDATASET-PARITY.md
+DisplayInfo stays 0 (decided in docs/PHASE3-T4-MDXDATASET-PARITY.md
 item 4); our values 0 vs the oracle's 65539/1/131074 is the one known gap.

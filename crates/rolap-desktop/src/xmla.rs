@@ -10,6 +10,7 @@
 //! - `<CellData><Cell CellOrdinal="N"><Value>…</Value><FmtValue>…`
 //! - ordinals are row-major with Axis0 fastest.
 
+use quick_xml::escape;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::Serialize;
@@ -393,7 +394,7 @@ pub fn parse_mddataset(xml: &str) -> Result<QueryResultJson, String> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().as_ref().to_string();
                 let local = name.rsplit(':').next().unwrap_or(&name).to_string();
                 match local.as_str() {
                     "Axes" => in_axes = true,
@@ -401,8 +402,8 @@ pub fn parse_mddataset(xml: &str) -> Result<QueryResultJson, String> {
                         let name_attr = e
                             .attributes()
                             .flatten()
-                            .find(|a| a.key.as_ref() == b"name")
-                            .map(|a| String::from_utf8_lossy(&a.value).to_string());
+                            .find(|a| a.key.as_ref() == "name")
+                            .map(|a| a.value.to_string());
                         let idx = name_attr
                             .and_then(|n| {
                                 n.strip_prefix("Axis").and_then(|s| s.parse::<usize>().ok())
@@ -429,8 +430,8 @@ pub fn parse_mddataset(xml: &str) -> Result<QueryResultJson, String> {
                         current_ordinal = e
                             .attributes()
                             .flatten()
-                            .find(|a| a.key.as_ref() == b"CellOrdinal")
-                            .and_then(|a| String::from_utf8_lossy(&a.value).parse::<u64>().ok());
+                            .find(|a| a.key.as_ref() == "CellOrdinal")
+                            .and_then(|a| a.value.parse::<u64>().ok());
                         cells.push((current_ordinal.unwrap_or(0), None, None));
                     }
                     "Value" if current_ordinal.is_some() => {
@@ -445,10 +446,9 @@ pub fn parse_mddataset(xml: &str) -> Result<QueryResultJson, String> {
                 }
             }
             Ok(Event::Text(t)) => {
-                let text = t
-                    .unescape()
+                let text = escape::unescape(t.as_ref())
                     .map(|c| c.to_string())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(t.as_ref()).to_string());
+                    .unwrap_or_else(|_| t.as_ref().to_string());
                 if in_caption {
                     caption_buf.push_str(&text);
                 } else if in_value {
@@ -458,7 +458,7 @@ pub fn parse_mddataset(xml: &str) -> Result<QueryResultJson, String> {
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().as_ref().to_string();
                 let local = name.rsplit(':').next().unwrap_or(&name).to_string();
                 match local.as_str() {
                     "Axes" => in_axes = false,

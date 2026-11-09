@@ -237,3 +237,235 @@ reason so it cannot be "fixed" by accident later.
    `compat_calculated_member_profit` enabled — done.
 6. `compat_topcount_products` remains parked (see above); the rest of the
    corpus is green.
+
+## T4f — the Excel pivot-cache refresh statement
+
+Dragging a dimension field onto a PivotTable sends exactly one statement, and it
+exercises four things a single-measure corpus case cannot. It is now the corpus
+case `test-workspace/tests/mdx/04-functions/hierarchize-addcalculatedmembers.mdx`:
+
+```
+SELECT NON EMPTY Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All Products]})}))
+DIMENSION PROPERTIES PARENT_UNIQUE_NAME ON COLUMNS FROM [Sales]
+CELL PROPERTIES VALUE, FORMAT_STRING, LANGUAGE, BACK_COLOR, FORE_COLOR, FONT_FLAGS
+```
+
+The oracle capture for that statement (eMondrian, 12982 bytes, 2026-11-07) is
+the reference; each item below is what our answer had to be changed into.
+
+### 11. The parse itself
+
+Three grammar gaps surfaced, in this order:
+
+- `FormatString` is a **keyword** token (so `WITH MEMBER … FORMAT_STRING =
+  '…'` can be parsed), so `CELL PROPERTIES … FORMAT_STRING …` lexed into
+  something the parser rejected and the whole query failed with
+  `Failed to parse MDX: … Hierarchize`. Cell/dimension property names now accept
+  identifiers *and* the keyword tokens that spell property names
+  (`parser::property_name`); a property name is not a reason to fail the query.
+- `DrilldownLevel` accepted only the two-argument form. The one-argument form
+  drills one level below every member's own level.
+- `Hierarchize` and `AddCalculatedMembers` had no production at all. Both are
+  identity wrappers in this schema (no calculated members exist, and the sets
+  are already hierarchical): `SetExpression::Identity { function, set }`.
+
+### 12. `DrilldownLevel({[Product].[All Products]})` must include the parent
+
+`{[Product].[All Products]}` resolves to a `Tuple` (set literals collapse that
+way) that carries no dimension of its own. Two consequences, both of which the
+one-argument drilldown has to handle:
+
+- the target level is computed by `Resolver::next_level_name` from the *resolved*
+  set (depth `-1` is the `(All)` level, so `next = depth + 1` is the first real
+  level), with `drill_dimension`/`drill_hierarchy`/`drill_depth` deriving the
+  dimension, hierarchy and depth through those collapsed tuples;
+- lowering then has to read the collapsed tuple as a **union** rather than a
+  cross product, or the `(All)` branch is silently crossed away. `child_dim` is
+  recursive for exactly this reason: a `Tuple` that owns no dimension takes the
+  one dimension all of its children agree on.
+
+The answer is the `(All)` tuple first, then the level-1 members — the shape
+`materialize` renders as `Member::all(hierarchy)` for a row whose path for the
+axis's only hierarchy is empty.
+
+### 13. `DIMENSION PROPERTIES PARENT_UNIQUE_NAME`
+
+Read positionally, exactly like a rowset schema (item 3 of this document):
+
+- declared in `HierarchyInfo` **after** `DisplayInfo` — the oracle capture puts
+  `[Product].[PARENT_UNIQUE_NAME]` last, and `Asc`/`Desktop` readers take the
+  Nth property from the Nth slot;
+- carried on every member that has a parent. A level-1 member's parent is the
+  hierarchy's `(All)` member; the `(All)` member itself has none and omits the
+  element.
+
+Plumbed end to end: `AxisSpec.dimension_properties` (MDX) → `Axis.
+dimension_properties` (OLAP IR) → `RelPlan::axis_properties` (plan) →
+`Axis::properties` (cellset) → `requests_parent` (encoder).
+
+### 14. `CELL PROPERTIES` — and a query that names no measure
+
+`CellInfo` declares the properties the client asked for, in the order it asked
+(`VALUE`, `FORMAT_STRING`, `LANGUAGE`, `BACK_COLOR`, `FORE_COLOR`, `FONT_FLAGS`),
+and only three are materialized per cell: `<Value xsi:type="xsd:double">`,
+`<FormatString>` — the measure's number format, *not* the formatted value — and
+`<FontFlags>0</FontFlags>`. `Language`/`Back_COLOR`/`ForeColor` stay
+declared-only. With no `CELL PROPERTIES` clause the answer is Mondrian's own
+default, `VALUE` + `FORMATTED_VALUE`, which is what the rest of the corpus was
+captured against.
+
+The same statement names **no measure on any axis**, which is legal MDX: the
+query evaluates the cube's default measure. `Cube::default_measure` is the first
+aggregatable measure (a calculated one is skipped — it derives from the others),
+and `lower()` falls back to it when no axis names one. Before that fallback the
+answer had correct tuples and an empty `<CellData>`, which renders as a pivot
+with rows and no numbers.
+
+`DisplayInfo` stays `0` as decided in item 4.
+
+## T4g — the second measure: tuple space must equal cell count
+
+Adding `[Measures].[Store Sales]` beside `[Measures].[Unit Sales]` crashed Excel
+while every captured response was **HTTP 200 with a well-formed SOAP body**.
+That is the whole difficulty of this section: MSOLAP reads the `MDDataSet`
+positionally and rejects a cellset whose tuple space and cell count disagree,
+without saying so in the HTTP status. The failing statement is now the corpus
+case `test-workspace/tests/mdx/02-dimensions/crossjoin-measures.mdx`; the
+oracle capture is `%TEMP%\x-crash3-ref.xml`.
+
+| Part | eMondrian | Ours before the fix |
+|---|---|---|
+| `HierarchyInfo` on axis 0 | `[Time]`, `[Measures]` | `[Time]` |
+| Axis 0 tuples | 4 × (Time + Measures) | 2 × (Time only) |
+| Axis 1 tuples | 4 (each product once) | 12 (product repeated per time row) |
+| `<Cell>` count | 16 | 24 |
+
+### 15.1 Distinct tuples, not consecutive ones
+
+`build_axes` deduped only *adjacent* identical tuples. With one axis that looks
+correct; with two, each outer tuple repeats once per row of the other axis.
+It now keeps the distinct hierarchy-value combinations in first-seen order.
+
+### 15.2 Ordinals: axis 0 varies fastest
+
+`CellOrdinal` was assigned in SQL row order, which makes axis 0 the slowest —
+the opposite of the MDDataSet contract. The slicer capture settles the
+direction: two time tuples × four product tuples produce
+`31,31,3,3,20,20,8,8`, equal in pairs, i.e. axis 0 changes fastest.
+`build_cells` allocates the dense mixed-radix space over the axis tuples and
+places each row's values by index. A combination the query did not return stays
+an empty cell with no `<Value>`, so it never shifts a later ordinal, and the
+cell count equals the product of the tuple counts.
+
+### 15.3 A measures set is a tuple member
+
+The measures leg was dropped from the tuple while its values were still
+multiplied into the cells — the 2×12 tuple space with 12 cells that Excel
+crashed on. `RelPlan::axis_measure_position[i]` now records where `[Measures]`
+sits in axis `i`'s tuple (`Some` exactly when that axis names a measures set),
+and `expand_measures` emits the corresponding measure member per tuple:
+`LName = [Measures].[MeasuresLevel]`, `LNum = 0`, `DisplayInfo = 0`, no
+`PARENT_UNIQUE_NAME`. `Cell { value, measure }` replaces
+`Vec<Option<f64>>`, so a cell's number format comes from its own measure.
+
+### 15.4 The slicer axis
+
+`WHERE ([Measures].[Unit Sales])` used to produce no `SlicerAxis` and to leave
+the measure unselected. `lower()` now collects `WHERE` members into
+`RelPlan::slicer_members` (hierarchy, unique name, caption, level name, level
+number) in client order; `build_slicer` turns them into one `SlicerAxis` tuple
+and `AxesInfo` declares its hierarchy. Without a `WHERE`, `AxesInfo` still
+carries an empty `<AxisInfo name="SlicerAxis"/>` and `Axes` carries no element.
+A `WHERE` measure also **selects** the measure: `measure_columns` is exactly
+`[X]`, and the cells carry its values rather than the cube default's. The case
+is `test-workspace/tests/mdx/03-filters/where-measure.mdx`.
+
+### 15.5 What a live replay must show
+
+`execute-probe.ps1` writes both answers (`-Name crash3` →
+`%TEMP%\crash3-ref.xml` and `%TEMP%\crash3-ours.xml`); compare
+`HierarchyInfo`, tuple counts per axis, member order and `<Cell>` count. A 200
+OK is not evidence of parity. The Excel gate is the user's: Brand on Rows,
+Unit Sales **and** Store Sales in Values, and no retry storm in
+`~/OlapAssistant/logs/app.log.<date>`.
+
+Replayed 2026-11-09 against the live stack (eMondrian healthy, `rolap-server`
+on `:8081`). The **cellset contract holds**: axis 0 is
+`[Time].[All Times]`/`[Time].[1997]` crossed with
+`[Measures].[Unit Sales]`/`[Measures].[Store Sales]` (4 tuples), each tuple
+carries both members, and the cell count is exactly the product of the axis
+tuple counts (4 × 6 = 24 with `<Value>` on every ordinal). The slicer replay
+also holds: one `SlicerAxis` tuple carrying `[Measures].[Store Sales]`,
+declared in `AxesInfo`, and the cells are Store Sales
+(`1658.69, 49.9, 34.9, 34.95, 1499.97, 38.97`).
+
+The **remaining difference is the drilled level, not the cellset**. eMondrian's
+FoodMart schema has `Product Family → Department → Category → Brand`, so
+`DrilldownLevel({[Product].[All Products]})` yields
+`Drink`/`Food`/`Non-Consumable` (4 axis tuples, 16 cells). This repository's
+`schema/examples/foodmart_cube.yaml` declares a two-level Product hierarchy
+(`Brand`, `Product Name`), so the first level below `(All)` is `Brand`
+(6 tuples: `(All)` + Brand A–E, 24 cells). That is a **schema-model**
+difference, and schema-model changes are outside this plan's scope by design
+(`EXCEL-CELLSET-PARITY-PLAN.md` §3). Numeric parity of the two captures is
+therefore not expected; shape parity at the cellset level is, and it holds.
+
+### 15.6 A second hierarchy on an axis, and the Values columns
+
+Dragging a second field into Rows (`Brand`, then `Year`) brought back the same
+null-column failure through a different door, and the first fix then exposed a
+second, independent defect in the Values columns.
+
+**An empty group path is the hierarchy's `(All)` member — always.** Excel's
+two-drilldown statement is
+`CrossJoin(Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All
+Products]})})), Hierarchize(AddCalculatedMembers({DrilldownLevel({[Time].[All
+Times]})})))`. The row that groups nothing on Product still names a member of
+Product — its root — and the oracle emits exactly that
+(`[Product].[All Products]` + `[Time].[All Times]`). The server instead emitted
+a **blank** member for the empty leg, with an unbracketed `Hierarchy="Time"`
+that bound to no `<HierarchyInfo>`. MSOLAP reports the consequences as
+"the schema of the store declared that a column never contain null values, but
+a null value was specified", names no rowset, and drops the connection. A
+single-hierarchy axis never showed it because `all_when_empty` chose `(All)`
+when `hierarchies.len() == 1`; the second hierarchy took that branch away.
+
+The rule is therefore not conditional on the axis width: `member_from_path`
+returns `Member::all(dimension)` for an empty path, `Member::empty` brackets the
+hierarchy it carries, and `encode_member` brackets `Hierarchy` so a member can
+never name a hierarchy that no `HierarchyInfo` declares. Pinned by
+`cellset::tests::every_all_member_of_a_crossjoin_is_named_not_blank`.
+
+**Axis order is the MDX CrossJoin order, not first-seen order.** Deriving the
+axis columns from the first branch that mentioned them put the `(All)` branch
+first, so the axis declared `[Time]` before `[Product]` for a statement whose
+CrossJoin says Product then Time. `union_group_cols` now takes the widest
+branch's columns first and appends only the narrower branch's extra ones.
+
+**A measures-only axis gives each measure its own cell.** With
+`{[Measures].[Store Sales], [Measures].[Unit Sales], [Measures].[Avg Store
+Sales]} ON COLUMNS` the axis has no group columns, so every row maps to the same
+*empty* hierarchy tuple and only the measure index distinguishes the axis
+tuples. `build_axes` built `tuple_index` as one entry per measure (`[[0],[1],
+[2]]`) although it is keyed by hierarchy tuple, so `build_cells` read `[0]` for
+every measure, wrote ordinal 0 three times and kept the last — one populated
+Values column, carrying **Avg Store Sales** under the *Store Sales* header, the
+other two empty. It is a single entry whose values are the measure tuple
+indexes: `[[0, 1, 2]]`. Pinned by
+`cellset::tests::measures_only_axis_gives_each_measure_its_own_cell`, which is
+also the cheapest reproduction of the live symptom.
+
+**`MDSCHEMA_PROPERTIES` honours `PROPERTY_TYPE`.** Excel asks once per hierarchy
+with `PROPERTY_TYPE=1` (`MD_PROPERTY_TYPE_MEMBER`) and once with type 2 (cell
+properties). The intrinsic list this server reports is type 2 only, so the
+type-1 request and an unrestricted request are **empty** rowsets — which is what
+eMondrian answers. Returning the 16 rows regardless handed a client that asked
+for member properties a set of cell properties it cannot bind.
+
+Verified after rebuild on the exact statements from `app.log.2026-11-09`: the
+two-drilldown crossjoin answers 12 tuples with zero blank members, and the
+three-measure statement answers 36 cells with all 36 valued
+(`0=1658.69`, `1=31`, `2=829.34` — Store Sales, Unit Sales, Avg). `AxesInfo` and
+`CellInfo` remain byte-identical to the oracle.
+
+

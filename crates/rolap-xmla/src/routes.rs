@@ -352,7 +352,14 @@ async fn discover_handler(
     let restrictions = extract_restrictions(&body);
     let model = state.model_snapshot();
     let session = session.as_deref();
-    match discover::rowset(&model, &request_type, &restrictions) {
+    match discover::rowset(
+        &model,
+        state.connector.as_ref(),
+        &request_type,
+        &restrictions,
+    )
+    .await
+    {
         Ok(rowset) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/xml")
@@ -1497,7 +1504,10 @@ mod tests {
     #[test]
     fn extract_restrictions_reads_the_value_wrapped_shape() {
         let xml = r#"<Restrictions><RestrictionList><CATALOG_NAME><Value>FoodMart</Value></CATALOG_NAME></RestrictionList></Restrictions>"#;
-        assert_eq!(extract_restrictions(xml), vec![("CATALOG_NAME", "FoodMart")]);
+        assert_eq!(
+            extract_restrictions(xml),
+            vec![("CATALOG_NAME", "FoodMart")]
+        );
     }
 
     /// A repeated `<Value>` is how MSOLAP asks for several names at once (it

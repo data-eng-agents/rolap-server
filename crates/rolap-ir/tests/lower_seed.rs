@@ -84,10 +84,110 @@ lower_snapshot!(where_country_usa, "03-filters/where-country-usa.mdx");
 lower_snapshot!(topcount, "04-functions/topcount.mdx");
 lower_snapshot!(order_desc, "04-functions/order.mdx");
 lower_snapshot!(nonempty, "04-functions/nonempty.mdx");
+// Excel's pivot-cache refresh (`DrilldownLevel({[Product].[All Products]})`).
+// Pins the lowered union: the `(All)` branch groups nothing on Product, the
+// drilled branch groups the first level. Excel reads the NULL row as the
+// hierarchy root, so this shape is the contract, not an implementation detail.
+lower_snapshot!(
+    excel_pivot_refresh,
+    "04-functions/hierarchize-addcalculatedmembers.mdx"
+);
 lower_snapshot!(calc_profit, "05-calculated-members/simple-arithmetic.mdx");
 lower_snapshot!(calc_ratio, "05-calculated-members/ratio.mdx");
 lower_snapshot!(subtotal_union, "06-subtotals/subtotal-by-year.mdx");
 lower_snapshot!(drilldown_quarter, "07-drilldown/drilldown-year-quarter.mdx");
+
+/// Excel's second-measure statement — the corpus case
+/// `02-dimensions/crossjoin-measures.mdx`, captured verbatim from
+/// `app.log.2026-11-07` — puts the measures set on an axis:
+/// `CrossJoin(Hierarchize(…Time…), {[Measures].[Unit Sales],
+/// [Measures].[Store Sales]})`.
+///
+/// The measures hierarchy is a **tuple member** (position 1, after Time), not
+/// a cell multiplier: the MDDataSet must declare `[Measures]` in that axis's
+/// `HierarchyInfo` and emit one measure member per tuple. Folding it into the
+/// cells instead left a 2×12 tuple space with 12 cells and crashed Excel.
+#[test]
+fn measures_crossjoin_is_a_tuple_member() {
+    let plan = lower_seed("02-dimensions/crossjoin-measures.mdx");
+    assert_eq!(
+        plan.axis_measure_position,
+        vec![Some(1), None],
+        "measures belong to the Time axis at member 1:\n{}",
+        plan.render()
+    );
+    assert_eq!(
+        plan.measure_columns,
+        vec!["Unit Sales".to_string(), "Store Sales".to_string()],
+        "both measures are projected in axis order:\n{}",
+        plan.render()
+    );
+}
+
+/// A measure in the slicer (`WHERE ([Measures].[Unit Sales])`) selects the
+/// measure the query evaluates. Excel sends exactly that shape on a
+/// pivot-cache refresh; ignoring the slicer answered with the cube's default
+/// measure instead, which is only correct when the two happen to agree.
+#[test]
+fn slicer_measure_selects_the_measure() {
+    let plan = lower_seed("03-filters/where-measure.mdx");
+    assert_eq!(
+        plan.measure_columns,
+        vec!["Store Sales".to_string()],
+        "the slicer's measure is the one projected:\n{}",
+        plan.render()
+    );
+    assert_eq!(
+        plan.slicer_members.len(),
+        1,
+        "the slicer is reported on the SlicerAxis:\n{}",
+        plan.render()
+    );
+    assert_eq!(plan.slicer_members[0].hierarchy, "[Measures]");
+    assert_eq!(plan.slicer_members[0].unique_name, "[Measures].[Store Sales]");
+}
+
+/// Two *drilled* hierarchies on one axis — the statement Excel sends when a
+/// second field is dragged onto Rows:
+/// `CrossJoin(Hierarchize(…DrilldownLevel(Product)…),
+/// Hierarchize(…DrilldownLevel(Time)…))`.
+///
+/// Axis order is the MDX `CrossJoin` order, and the eMondrian oracle agrees
+/// (`[Product]` then `[Time]` on every tuple). The cellset side of the same
+/// case is pinned by
+/// `cellset::tests::every_all_member_of_a_crossjoin_is_named_not_blank`:
+/// an empty path here means each hierarchy's `(All)` member, and emitting a
+/// blank one crashed Excel with "the schema of the store declared that a
+/// column never contain null values".
+#[test]
+fn two_drilled_hierarchies_keep_crossjoin_order() {
+    let plan = lower_seed("02-dimensions/crossjoin-two-drilldowns.mdx");
+    let hierarchies: Vec<&str> = plan.axis_column_meta[0]
+        .iter()
+        .map(|m| m.hierarchy.as_str())
+        .collect();
+    // `column_meta` reports the dimension name as the model spells it (bare);
+    // the MDDataSet encoder brackets it (`[Product]`), and the oracle's
+    // `HierarchyInfo` names are bracketed too.
+    assert_eq!(
+        hierarchies,
+        vec!["Product", "Time"],
+        "axis 0 must keep the MDX CrossJoin order (Product, then Time):\n{}",
+        plan.render()
+    );
+    assert_eq!(
+        plan.axis_columns[0].len(),
+        2,
+        "one group column per drilled hierarchy:\n{}",
+        plan.render()
+    );
+    assert_eq!(
+        plan.axis_properties,
+        vec![vec!["PARENT_UNIQUE_NAME".to_string()]],
+        "DIMENSION PROPERTIES must reach the drilled axis:\n{}",
+        plan.render()
+    );
+}
 
 /// ADR-0001 through lowering: the plan's outermost filter must be the
 /// security predicate (store_country), never a calculated member or
@@ -120,4 +220,34 @@ fn lowering_is_deterministic() {
         let b = lower_seed(path).render();
         assert_eq!(a, b, "lowering must be deterministic for {path}");
     }
+}
+
+/// Excel's PivotTable refresh statement — the corpus case
+/// `04-functions/hierarchize-addcalculatedmembers.mdx`, captured verbatim from
+/// `app.log.2026-11-07` — must lower rather than fault.
+///
+/// Two things it pins, both of which were real Excel failures:
+/// - the drilled `(All)` member is an **unfiltered** aggregate; a filter on a
+///   member literally named `All Products` matches no row and silently
+///   returns an empty cellset;
+/// - `DIMENSION PROPERTIES PARENT_UNIQUE_NAME` reaches the plan, so the
+///   MDDataSet can declare the property in `HierarchyInfo` and carry it on
+///   each member.
+#[test]
+fn excel_pivot_refresh_lowers_all_member_drilldown() {
+    let plan = lower_seed("04-functions/hierarchize-addcalculatedmembers.mdx");
+    let rendered = plan.render();
+    assert!(
+        rendered.contains("foodmart.product.product_family as [Product].[Product Family]"),
+        "drilldown must group the first Product level:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("All Products"),
+        "the (All) member must not become a literal filter:\n{rendered}"
+    );
+    assert_eq!(
+        plan.axis_properties,
+        vec![vec!["PARENT_UNIQUE_NAME".to_string()]],
+        "DIMENSION PROPERTIES must reach the plan:\n{rendered}"
+    );
 }

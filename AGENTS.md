@@ -587,6 +587,70 @@ closes only when its P0 gate is green:
     (the first aggregatable one), so the cellset has one cell per tuple instead
     of none. This is MDX semantics, not an Excel quirk.
 
+  **A second measure is where a 200 OK can still crash Excel.** Adding
+  `[Measures].[Store Sales]` beside `[Measures].[Unit Sales]` killed MSOLAP
+  while the server answered 200 with a well-formed SOAP body, because the
+  `MDDataSet` is a *positional* contract: the tuple space must equal the cell
+  count. Five defects, each pinned by a unit test (D1–D5):
+
+  - **D1** axis tuples were deduped only *consecutively*, so with two axes every
+    tuple repeated once per row of the other axis. `build_axes` now keeps the
+    **distinct** hierarchy tuples.
+  - **D2** `CellOrdinal` followed SQL row order, i.e. axis 0 slowest. The
+    oracle's cells are equal in pairs (`31,31,3,3,20,20,8,8`), which is only
+    true when **axis 0 varies fastest**; `build_cells` now assigns mixed-radix
+    ordinals over the axis tuples.
+  - **D3** a measures set on an axis was dropped from the tuple while its values
+    were multiplied into the cells — a 2×12 tuple space with 12 cells, the
+    reported crash. `[Measures]` is a tuple member at
+    `RelPlan::axis_measure_position`, expanded by `expand_measures`.
+  - **D4** a `WHERE` member produced no `SlicerAxis` and was not declared in
+    `AxesInfo`. `build_slicer` emits it; with no `WHERE`, `AxesInfo` keeps an
+    empty `<AxisInfo name="SlicerAxis"/>` and `Axes` carries no element.
+  - **D5** a `WHERE` measure did not select the measure: lowering always used
+    the cube default. `lower()` collects measures from the slicer too, so
+    `measure_columns` is exactly `[X]`.
+
+  Every tuple therefore carries exactly one `<Member>` per hierarchy declared
+  for its axis, a combination the query did not return stays an empty cell (no
+  `<Value>`, so later ordinals never shift), and a cell's number format comes
+  from *its* measure, never from measure 0. A 200 OK is not evidence of parity:
+  replay with `test-workspace/scripts/execute-probe.ps1 -Name crash3
+  -Statement $mdx -ExtraProperties "<Format>Native</Format><Dialect>MDX</Dialect>"`
+  and compare `%TEMP%\crash3-ref.xml` (oracle) with `%TEMP%\crash3-ours.xml` —
+  `HierarchyInfo`, tuple counts per axis, member order and `<Cell>` count.
+
+  **A second field in Rows re-opens the same null-column failure, and a second
+  Rows field is not the only way to get one populated Values column.** Two more
+  contracts, both verified live on 2026-11-09:
+
+  - An **empty group path is the hierarchy's `(All)` member on any axis.**
+    `CrossJoin(DrilldownLevel(Product), DrilldownLevel(Time))` legitimately has
+    a row that groups nothing on Product, and the oracle emits
+    `[Product].[All Products]` for it. Emitting a blank member instead
+    (`<UName></UName>`, `Hierarchy="Time"` *unbracketed*) is what MSOLAP reports
+    as "a column can never contain null values". One hierarchy hid the bug
+    because `all_when_empty` chose `(All)` when the axis had exactly one; the
+    second hierarchy removed that path. `member_from_path` therefore returns
+    `Member::all` unconditionally, `Member::empty` brackets its hierarchy, and
+    `encode_member` brackets `Hierarchy` so it always binds to the
+    `<HierarchyInfo name="…">` the encoder declares. Axis order is the MDX
+    `CrossJoin` order, not first-seen order (`union_group_cols` takes the widest
+    branch first).
+  - A **measures-only axis** (`{[Measures].[A], [Measures].[B]} ON COLUMNS` —
+    Excel's Values field) has no group columns, so every row maps to the same
+    empty hierarchy tuple. `BuiltAxis::tuple_index` is keyed by *hierarchy*
+    tuple and its values are the axis tuple indexes per measure, so it must be
+    a single entry `[[0, 1, …]]`. Built per measure (`[[0], [1]]`) every measure
+    read `[0]`, wrote ordinal 0, and the last one won: Excel showed one
+    populated column carrying the *wrong* measure and left the others empty.
+  - `MDSCHEMA_PROPERTIES` honours `PROPERTY_TYPE`. Excel asks with type 1
+    (member properties) per hierarchy and with type 2 (cell properties); the
+    intrinsic list is type 2 only, so type 1 — and a bare request — answer
+    **empty**, exactly as the oracle does. Answering the 16 rows regardless
+    gives a member-property request cell properties it cannot bind.
+
+
 Before any desktop code change, write `docs/DISCOVERY.md` answering D-01→D-15
 in `plans/DESKTOP-UI-SPEC.md` §3.2.
 

@@ -45,16 +45,16 @@ repository = "https://github.com/your-org/rolap"
 [workspace.dependencies]
 # async runtime / web
 tokio = { version = "1", features = ["full"] }
-axum = "0.7"
-tower = "0.4"
-tower-http = { version = "0.5", features = ["cors", "trace", "compression-full"] }
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-full"] }
 
 # SOAP / XML
-quick-xml = { version = "0.36", features = ["serialize"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
 
 # MDX parsing
 logos = "0.14"
-chumsky = "0.9"
+chumsky = "0.13"
 
 # arrow / connectors (v57: v52's arrow-arith does not compile on current stable)
 arrow = "57"
@@ -66,15 +66,20 @@ clickhouse-arrow = "0.2"
 adbc_core = "0.22"
 adbc_driver_manager = "0.22"
 
+# duckdb (CI/test-only backend; bundled engine)
+duckdb = { version = "1.20000.1", features = ["bundled"] }
+
 # desktop app (ADR-0006)
-tauri = { version = "2", features = [] }
+tauri = { version = "2.12.2", features = [] }
 tauri-plugin-shell = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-log = "2"
 
 # caching
 moka = { version = "0.12", features = ["future"] }
 
 # sql dialect
-sqlparser = "0.49"
+sqlparser = "0.63"
 
 # observability
 tracing = "0.1"

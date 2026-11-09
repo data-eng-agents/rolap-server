@@ -641,12 +641,14 @@ mod tests {
                    <Member Hierarchy=\"[Time]\">\n  <DisplayInfo>131075</DisplayInfo>\n</Member>";
         let out = normalize_xmla_response(xml);
         assert!(
-            out.contains(
-                "<DisplayInfo name=\"[Time].[DISPLAY_INFO]\" type=\"xsd:unsignedInt\"/>"
-            ),
+            out.contains("<DisplayInfo name=\"[Time].[DISPLAY_INFO]\" type=\"xsd:unsignedInt\"/>"),
             "{out}"
         );
-        assert_eq!(out.matches("<DisplayInfo>REDACTED</DisplayInfo>").count(), 2, "{out}");
+        assert_eq!(
+            out.matches("<DisplayInfo>REDACTED</DisplayInfo>").count(),
+            2,
+            "{out}"
+        );
         assert!(!out.contains("<DisplayInfo>3</DisplayInfo>"), "{out}");
     }
 
@@ -662,9 +664,7 @@ mod tests {
         // Decimal (ClickHouse) vs Java double (Mondrian) accumulation: the
         // formatted value agrees, the raw double differs in the 13th decimal.
         assert_eq!(
-            normalize_cell_values(
-                "<Value xsi:type=\"xsd:double\">334.8399999999999</Value>"
-            ),
+            normalize_cell_values("<Value xsi:type=\"xsd:double\">334.8399999999999</Value>"),
             normalize_cell_values("<Value xsi:type=\"xsd:double\">334.84</Value>")
         );
         // Integers and exact decimals stay exact.

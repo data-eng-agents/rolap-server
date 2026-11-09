@@ -50,6 +50,7 @@ impl<'a> Resolver<'a> {
                 name: axis.axis_name.clone(),
                 set: self.resolve_set(cube, &calc_names, &axis.set_expression)?,
                 non_empty: axis.non_empty,
+                dimension_properties: axis.dimension_properties.clone(),
             });
         }
 
@@ -59,6 +60,12 @@ impl<'a> Resolver<'a> {
                 role: role.map(str::to_string),
             }),
             axes,
+            cell_properties: ast
+                .select
+                .cell_properties
+                .as_ref()
+                .map(|c| c.properties.clone())
+                .unwrap_or_default(),
         };
 
         if let Some(w) = &ast.select.where_clause {
@@ -257,16 +264,60 @@ impl<'a> Resolver<'a> {
             }
             SetExpression::DrilldownLevel { set, level } => {
                 let inner = self.resolve_set(cube, calc, set)?;
-                let m = self.resolve_member(cube, calc, level)?;
-                Ok(MemberSet {
-                    kind: MemberSetKind::Drilldown,
-                    children: vec![inner],
-                    dimension: m.dimension.clone(),
-                    level: Some(m.name.clone()),
-                    member: Some(m),
-                    ..empty()
-                })
+                match level {
+                    Some(level) => {
+                        let m = self.resolve_member(cube, calc, level)?;
+                        Ok(MemberSet {
+                            kind: MemberSetKind::Drilldown,
+                            children: vec![inner],
+                            dimension: m.dimension.clone(),
+                            level: Some(m.name.clone()),
+                            member: Some(m),
+                            ..empty()
+                        })
+                    }
+                    // One-argument form: drill one level below each member's
+                    // own level. Excel sends this on every pivot-cache refresh
+                    // (`DrilldownLevel({[Product].[All Products]})`), and its
+                    // result is the members themselves **plus** their children
+                    // — eMondrian emits the parent tuple first, then the
+                    // children, which is a union of the two set shapes.
+                    None => {
+                        let next = match self.next_level_name(cube, &inner)? {
+                            Some(name) => name,
+                            // Already at the leaf: MDX returns the members
+                            // unchanged, so there is nothing to drill into.
+                            None => return Ok(inner),
+                        };
+                        // `inner` is often a set literal (`{DrilldownLevel(
+                        // {[Product].[All Products]})}`), which resolves to a
+                        // `Tuple` with no dimension of its own; the dimension
+                        // and hierarchy come from its members.
+                        let dimension = Some(self.drill_dimension(&inner)?);
+                        let hierarchy = self.drill_hierarchy(&inner);
+                        let children = MemberSet {
+                            kind: MemberSetKind::Drilldown,
+                            children: vec![inner.clone()],
+                            dimension: dimension.clone(),
+                            hierarchy: hierarchy.clone(),
+                            level: Some(next),
+                            member: None,
+                            ..empty()
+                        };
+                        Ok(MemberSet {
+                            kind: MemberSetKind::Tuple,
+                            dimension,
+                            hierarchy,
+                            children: vec![inner, children],
+                            ..empty()
+                        })
+                    }
+                }
             }
+            // `Hierarchize` / `AddCalculatedMembers` are the identity for this
+            // engine (see `SetExpression::Identity`); the wrapped set is what
+            // the axis means.
+            SetExpression::Identity { set, .. } => self.resolve_set(cube, calc, set),
             SetExpression::NonEmpty { set, measure } => {
                 let inner = self.resolve_set(cube, calc, set)?;
                 if let Some(m) = measure {
@@ -370,6 +421,130 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// The level one step below the deepest level `set` already groups, or
+    /// `None` when `set` is already at the leaf (or is not a single-hierarchy
+    /// member set).
+    ///
+    /// This is what the one-argument `DrilldownLevel(set)` needs, and it is
+    /// deliberately derived from the *resolved* set rather than from the MDX
+    /// text: `{[Product].[All Products]}` sits on the `(All)` level (index
+    /// -1, so the next level is the first real one), a `.Members` set sits on
+    /// its level, and a `.Children` set sits one below its member.
+    fn next_level_name(
+        &self,
+        cube: &Cube,
+        set: &MemberSet,
+    ) -> Result<Option<String>, ResolverError> {
+        let dimension = self.drill_dimension(set)?;
+        if dimension.eq_ignore_ascii_case("measures") {
+            return Err(ResolverError::TypeMismatch {
+                expected: "DrilldownLevel over a dimension set".to_string(),
+                found: "a measures set".to_string(),
+                span: Span::new(0, 0, 0, 0),
+            });
+        }
+        let dim = cube
+            .dimension(&dimension)
+            .ok_or_else(|| ResolverError::UnknownMember {
+                name: dimension.clone(),
+                span: Span::new(0, 0, 0, 0),
+            })?;
+        let levels = dim
+            .levels(self.drill_hierarchy(set).as_deref())
+            .ok_or_else(|| ResolverError::TypeMismatch {
+                expected: format!("one hierarchy in dimension '{dimension}'"),
+                found: "an ambiguous or empty hierarchy list".to_string(),
+                span: Span::new(0, 0, 0, 0),
+            })?;
+        // -1 is the `(All)` level, so depth + 1 is the level to drill into.
+        let next = self.drill_depth(dim, levels, set)? + 1;
+        Ok(levels.get(next as usize).map(|l| l.name.clone()))
+    }
+
+    /// The dimension a set addresses. A set literal resolves to a `Tuple` of
+    /// its items, so the dimension is taken from the children; every child
+    /// must agree, or there is no single level to drill into.
+    fn drill_dimension(&self, set: &MemberSet) -> Result<String, ResolverError> {
+        if let Some(d) = set.dimension.as_deref() {
+            return Ok(d.to_string());
+        }
+        if let Some(d) = set.member.as_ref().and_then(|m| m.dimension.clone()) {
+            return Ok(d);
+        }
+        let mut found: Option<String> = None;
+        for child in &set.children {
+            let d = self.drill_dimension(child)?;
+            match &found {
+                Some(prev) if *prev != d => {
+                    return Err(ResolverError::TypeMismatch {
+                        expected: "DrilldownLevel over one dimension".to_string(),
+                        found: format!("'{prev}' and '{d}'"),
+                        span: Span::new(0, 0, 0, 0),
+                    })
+                }
+                Some(_) => {}
+                None => found = Some(d),
+            }
+        }
+        found.ok_or_else(|| ResolverError::TypeMismatch {
+            expected: "DrilldownLevel over a dimension set".to_string(),
+            found: "an empty set".to_string(),
+            span: Span::new(0, 0, 0, 0),
+        })
+    }
+
+    /// The (explicit) hierarchy a set addresses, if any.
+    fn drill_hierarchy(&self, set: &MemberSet) -> Option<String> {
+        set.hierarchy
+            .clone()
+            .or_else(|| set.children.first().and_then(|c| self.drill_hierarchy(c)))
+    }
+
+    /// Depth of the deepest level `set` groups: -1 is the `(All)` level.
+    fn drill_depth(
+        &self,
+        dim: &rolap_semantic::Dimension,
+        levels: &[rolap_semantic::Level],
+        set: &MemberSet,
+    ) -> Result<i32, ResolverError> {
+        match set.kind {
+            MemberSetKind::Explicit => {
+                let unique_name = set
+                    .member
+                    .as_ref()
+                    .map(|m| m.unique_name.as_str())
+                    .unwrap_or_default();
+                Ok(member_depth(dim, levels, unique_name))
+            }
+            MemberSetKind::Members => Ok(match set.level.as_deref() {
+                Some(name) => levels.iter().position(|l| l.name == name).map_or(-1, |i| i as i32),
+                None => -1,
+            }),
+            MemberSetKind::Children => {
+                let unique_name = set
+                    .member
+                    .as_ref()
+                    .map(|m| m.unique_name.as_str())
+                    .unwrap_or_default();
+                Ok(member_depth(dim, levels, unique_name) + 1)
+            }
+            // A set literal (`{m1, m2}`): MDX drills each member one level
+            // below its own level, so the deepest member decides the target.
+            MemberSetKind::Tuple => {
+                let mut deepest = -1;
+                for child in &set.children {
+                    deepest = deepest.max(self.drill_depth(dim, levels, child)?);
+                }
+                Ok(deepest)
+            }
+            _ => Err(ResolverError::TypeMismatch {
+                expected: "DrilldownLevel over members, a member, or children".to_string(),
+                found: format!("a {:?} set", set.kind),
+                span: Span::new(0, 0, 0, 0),
+            }),
+        }
+    }
+
     /// Validate one member ref: dimension must exist (or be `Measures`
     /// with a known measure/calculated name).
     fn resolve_member(
@@ -432,6 +607,19 @@ impl<'a> Resolver<'a> {
         }
         Ok(())
     }
+}
+
+/// Depth of the level a member unique-name sits on: -1 for the `(All)` member,
+/// otherwise one less than the number of level values it assigns.
+///
+/// `[Product].[All Products]` → -1, `[Product].[Brand].[Brand A]` → 0,
+/// `[Time].[1997].[Q1]` → 1.
+fn member_depth(
+    dim: &rolap_semantic::Dimension,
+    levels: &[rolap_semantic::Level],
+    unique_name: &str,
+) -> i32 {
+    dim.member_values(levels, unique_name).len() as i32 - 1
 }
 
 /// WITH-defined calculated member names (canonical unique names) visible

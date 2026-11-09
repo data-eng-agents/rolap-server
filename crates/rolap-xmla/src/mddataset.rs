@@ -77,15 +77,15 @@ impl Xml {
 /// SOAP envelope — the route adds that).
 pub fn encode(cs: &Cellset) -> String {
     let mut x = Xml::new(ROOT_DEPTH);
-    x.open(&format!(
+    x.open(
         "<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:mddataset\" \
          xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
          xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" \
-         xmlns:EX=\"urn:schemas-microsoft-com:xml-analysis:exception\">"
-    ));
+         xmlns:EX=\"urn:schemas-microsoft-com:xml-analysis:exception\">",
+    );
     x.indented_block(XSD_SCHEMA);
     encode_olap_info(&mut x, cs);
-    encode_axes(&mut x, &cs.axes);
+    encode_axes(&mut x, cs);
     encode_cells(&mut x, cs);
     x.close("</root>");
     x.buf
@@ -117,15 +117,96 @@ fn encode_olap_info(x: &mut Xml, cs: &Cellset) {
         encode_axis_info(x, axis);
         x.close("</AxisInfo>");
     }
-    // Excel always expects the slicer axis declared, even when empty.
-    x.line("<AxisInfo name=\"SlicerAxis\"/>");
+    // The slicer axis is declared only as an empty `AxisInfo` when there is
+    // no `WHERE`, and carries its hierarchy when there is one (eMondrian's
+    // shape: a slicer member the answer never declares is invisible).
+    match &cs.slicer {
+        Some(slicer) => {
+            x.open(&format!("<AxisInfo name=\"{}\">", slicer.name));
+            encode_axis_info(x, slicer);
+            x.close("</AxisInfo>");
+        }
+        // Excel always expects the slicer axis declared, even when empty.
+        None => x.line("<AxisInfo name=\"SlicerAxis\"/>"),
+    }
     x.close("</AxesInfo>");
 
     x.open("<CellInfo>");
-    x.line("<Value name=\"VALUE\"/>");
-    x.line("<FmtValue name=\"FORMATTED_VALUE\" type=\"xsd:string\"/>");
+    // The declared property list is the one the client asked for, in the order
+    // it asked (a cell property list is read positionally, like a rowset
+    // schema — see `docs/EMONDRIAN-XMLA-ROWSET-REFERENCE.md`). With no
+    // `CELL PROPERTIES` clause Mondrian answers `VALUE` + `FORMATTED_VALUE`,
+    // which is what the corpus golden files were captured against.
+    for property in requested_cell_properties(cs) {
+        let (element, name, ty) = property.declaration();
+        if ty.is_empty() {
+            x.line(&format!("<{element} name=\"{name}\"/>"));
+        } else {
+            x.line(&format!("<{element} name=\"{name}\" type=\"{ty}\"/>"));
+        }
+    }
     x.close("</CellInfo>");
     x.close("</OlapInfo>");
+}
+
+/// A cell property Excel can ask for, and what eMondrian does with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellProperty {
+    Value,
+    FormattedValue,
+    FormatString,
+    Language,
+    BackColor,
+    ForeColor,
+    FontFlags,
+}
+
+impl CellProperty {
+    fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "VALUE" => Some(Self::Value),
+            "FORMATTED_VALUE" => Some(Self::FormattedValue),
+            "FORMAT_STRING" => Some(Self::FormatString),
+            "LANGUAGE" => Some(Self::Language),
+            "BACK_COLOR" => Some(Self::BackColor),
+            "FORE_COLOR" => Some(Self::ForeColor),
+            "FONT_FLAGS" => Some(Self::FontFlags),
+            _ => None,
+        }
+    }
+
+    /// `CellInfo` declaration: (element, property name, `xsd:` type). The
+    /// property name is the OLE DB name, never the element name — eMondrian
+    /// declares `<FormatString name="FORMAT_STRING" type="xsd:string"/>`.
+    fn declaration(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Value => ("Value", "VALUE", ""),
+            Self::FormattedValue => ("FmtValue", "FORMATTED_VALUE", "xsd:string"),
+            Self::FormatString => ("FormatString", "FORMAT_STRING", "xsd:string"),
+            Self::Language => ("Language", "LANGUAGE", "xsd:unsignedInt"),
+            Self::BackColor => ("BackColor", "BACK_COLOR", "xsd:unsignedInt"),
+            Self::ForeColor => ("ForeColor", "FORE_COLOR", "xsd:unsignedInt"),
+            Self::FontFlags => ("FontFlags", "FONT_FLAGS", "xsd:int"),
+        }
+    }
+}
+
+/// The properties to declare: the client's list, deduplicated, or Mondrian's
+/// default when it sent none.
+fn requested_cell_properties(cs: &Cellset) -> Vec<CellProperty> {
+    let mut out: Vec<CellProperty> = Vec::new();
+    for name in &cs.cell_properties {
+        if let Some(p) = CellProperty::parse(name) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(CellProperty::Value);
+        out.push(CellProperty::FormattedValue);
+    }
+    out
 }
 
 /// Property names are hierarchy-qualified, as eMondrian emits them
@@ -134,14 +215,18 @@ fn encode_olap_info(x: &mut Xml, cs: &Cellset) {
 /// One `<HierarchyInfo>` per hierarchy the axis spans — a crossjoin axis
 /// declares every one of its hierarchies, in tuple order.
 fn encode_axis_info(x: &mut Xml, axis: &Axis) {
+    let with_parent = requests_parent(axis);
     for hierarchy in &axis.hierarchies {
-        encode_hierarchy_info(x, hierarchy);
+        encode_hierarchy_info(x, hierarchy, with_parent);
     }
 }
 
-fn encode_hierarchy_info(x: &mut Xml, hierarchy: &str) {
+fn encode_hierarchy_info(x: &mut Xml, hierarchy: &str, with_parent: bool) {
     let hier = bracketed(hierarchy);
-    x.open(&format!("<HierarchyInfo name=\"{}\">", xml_escape_attr(&hier)));
+    x.open(&format!(
+        "<HierarchyInfo name=\"{}\">",
+        xml_escape_attr(&hier)
+    ));
     for (element, prop, ty) in [
         ("UName", "MEMBER_UNIQUE_NAME", "xsd:string"),
         ("Caption", "MEMBER_CAPTION", "xsd:string"),
@@ -153,18 +238,31 @@ fn encode_hierarchy_info(x: &mut Xml, hierarchy: &str) {
             "<{element} name=\"{hier}.[{prop}]\" type=\"{ty}\"/>"
         ));
     }
+    // Declared after `DisplayInfo`, as eMondrian does: the client reads this
+    // list positionally, so a property emitted in the wrong slot is the
+    // member-property equivalent of the `MDSCHEMA_LEVELS` column-order bug.
+    if with_parent {
+        x.line(&format!(
+            "<PARENT_UNIQUE_NAME name=\"{hier}.[PARENT_UNIQUE_NAME]\" type=\"xsd:string\"/>"
+        ));
+    }
     x.close("</HierarchyInfo>");
 }
 
-fn encode_axes(x: &mut Xml, axes: &[Axis]) {
+fn encode_axes(x: &mut Xml, cs: &Cellset) {
     x.open("<Axes>");
+    let mut axes: Vec<&Axis> = cs.axes.iter().collect();
+    if let Some(slicer) = &cs.slicer {
+        axes.push(slicer);
+    }
     for axis in axes {
+        let with_parent = requests_parent(axis);
         x.open(&format!("<Axis name=\"{}\">", axis.name));
         x.open("<Tuples>");
         for tuple in &axis.tuples {
             x.open("<Tuple>");
             for m in tuple {
-                encode_member(x, m);
+                encode_member(x, m, with_parent);
             }
             x.close("</Tuple>");
         }
@@ -174,53 +272,97 @@ fn encode_axes(x: &mut Xml, axes: &[Axis]) {
     x.close("</Axes>");
 }
 
+/// Did the client ask for `PARENT_UNIQUE_NAME` on this axis?
+///
+/// Excel asks on every axis it refreshes. The property must then appear both in
+/// `HierarchyInfo` (declaring it) and on each member (carrying the value), or
+/// the client has no parent link for the member it just read.
+fn requests_parent(axis: &Axis) -> bool {
+    axis.properties
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("PARENT_UNIQUE_NAME"))
+}
+
 /// eMondrian's member: `Hierarchy` keeps its brackets, `LName` is already
 /// `[Hierarchy].[Level Name]`, and `DisplayInfo` is carried as computed.
-fn encode_member(x: &mut Xml, m: &Member) {
+///
+/// The `Hierarchy` attribute is bracketed here rather than trusted from the
+/// `Member`: a tuple member binds to `<HierarchyInfo name="…">` **by this
+/// attribute**, and `HierarchyInfo` is bracketed by the encoder. A member
+/// whose name arrived bare (`Time`) then reads as a member of no hierarchy,
+/// which MSOLAP reports as a null in a non-nullable column.
+fn encode_member(x: &mut Xml, m: &Member, with_parent: bool) {
     x.open(&format!(
         "<Member Hierarchy=\"{}\">",
-        xml_escape_attr(&m.hierarchy)
+        xml_escape_attr(&bracketed(&m.hierarchy))
     ));
     x.line(&format!("<UName>{}</UName>", xml_escape(&m.unique_name)));
     x.line(&format!("<Caption>{}</Caption>", xml_escape(&m.caption)));
     x.line(&format!("<LName>{}</LName>", xml_escape(&m.level_name)));
     x.line(&format!("<LNum>{}</LNum>", m.level_number));
     x.line(&format!("<DisplayInfo>{}</DisplayInfo>", m.display_info));
+    if with_parent {
+        if let Some(parent) = &m.parent_unique_name {
+            x.line(&format!(
+                "<PARENT_UNIQUE_NAME>{}</PARENT_UNIQUE_NAME>",
+                xml_escape(parent)
+            ));
+        }
+    }
     x.close("</Member>");
 }
 
 fn encode_cells(x: &mut Xml, cs: &Cellset) {
+    let properties = requested_cell_properties(cs);
     x.open("<CellData>");
-    // Row-major with axis 0 varying fastest: each tuple contributes one cell
-    // per measure, so three measures on COLUMNS and one row are cell ordinals
-    // 0, 1, 2 — three `<Cell>` elements, not one element carrying three
-    // `<Value>` children.
-    let mut ordinal = 0usize;
-    for row in &cs.cells {
-        for (i, v) in row.iter().enumerate() {
-            x.open(&format!("<Cell CellOrdinal=\"{ordinal}\">"));
-            match v {
-                Some(n) => {
-                    let text = format_f64(*n);
-                    x.line(&format!(
-                        "<Value xsi:type=\"xsd:double\">{text}</Value>"
-                    ));
-                    let fmt = cs
-                        .measure_formats
-                        .get(i)
-                        .and_then(|f| f.as_deref())
-                        .unwrap_or(DEFAULT_FORMAT_STRING);
-                    x.line(&format!(
-                        "<FmtValue>{}</FmtValue>",
-                        xml_escape(&format_measure(*n, fmt))
-                    ));
+    // `cs.cells` is already the dense ordinal space with axis 0 varying
+    // fastest (see `cellset::build_cells`); the ordinal is the index, and the
+    // cell names the measure whose format applies. One `<Cell>` per ordinal,
+    // never one `<Cell>` carrying several measures: the client reads cells by
+    // ordinal.
+    for (ordinal, cell) in cs.cells.iter().enumerate() {
+        x.open(&format!("<Cell CellOrdinal=\"{ordinal}\">"));
+        let v = &cell.value;
+        let fmt = cs
+            .measure_formats
+            .get(cell.measure)
+            .and_then(|f| f.as_deref())
+            .unwrap_or(DEFAULT_FORMAT_STRING);
+        for property in &properties {
+                match property {
+                    CellProperty::Value => {
+                        // Empty cell: no `<Value>`, exactly as eMondrian.
+                        if let Some(n) = v {
+                            x.line(&format!(
+                                "<Value xsi:type=\"xsd:double\">{}</Value>",
+                                format_f64(*n)
+                            ));
+                        }
+                    }
+                    // `FormatString` carries the measure's number format
+                    // itself, not the formatted value — that is why eMondrian
+                    // emits `#,###` here and nothing for an empty cell.
+                    CellProperty::FormatString => {
+                        if v.is_some() {
+                            x.line(&format!("<FormatString>{}</FormatString>", xml_escape(fmt)));
+                        }
+                    }
+                    CellProperty::FormattedValue => match v {
+                        Some(n) => x.line(&format!(
+                            "<FmtValue>{}</FmtValue>",
+                            xml_escape(&format_measure(*n, fmt))
+                        )),
+                        // eMondrian's empty-cell shape: FmtValue only, no Value.
+                        None => x.line("<FmtValue/>"),
+                    },
+                    // Declared but never materialized by the oracle: the
+                    // client reads its own default for these.
+                    CellProperty::Language | CellProperty::BackColor
+                    | CellProperty::ForeColor => {}
+                    CellProperty::FontFlags => x.line("<FontFlags>0</FontFlags>"),
                 }
-                // eMondrian's empty-cell shape: FmtValue only, no Value.
-                None => x.line("<FmtValue/>"),
             }
             x.close("</Cell>");
-            ordinal += 1;
-        }
     }
     x.close("</CellData>");
 }
@@ -250,13 +392,20 @@ fn format_measure(value: f64, format: &str) -> String {
         Some(rest) => (rest, "%"),
         None => (format, ""),
     };
-    let scaled = if suffix.is_empty() { value } else { value * 100.0 };
+    let scaled = if suffix.is_empty() {
+        value
+    } else {
+        value * 100.0
+    };
     let (int_pattern, frac_pattern) = match body.split_once('.') {
         Some((i, f)) => (i, f),
         None => (body, ""),
     };
     let grouping = int_pattern.contains(',');
-    let decimals = frac_pattern.chars().filter(|c| c.is_ascii_digit() || *c == '#').count();
+    let decimals = frac_pattern
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '#')
+        .count();
     let negative = scaled.is_sign_negative() && scaled != 0.0;
     let rendered = format!("{:.*}", decimals, scaled.abs());
     let (int_digits, frac_digits) = match rendered.split_once('.') {
@@ -287,7 +436,7 @@ fn format_measure(value: f64, format: &str) -> String {
 fn group_thousands(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -497,6 +646,7 @@ mod tests {
             level_name: format!("[{hierarchy}].[MeasuresLevel]"),
             level_number: 0,
             display_info: 0,
+            parent_unique_name: None,
         }
     }
 
@@ -508,16 +658,28 @@ mod tests {
                     name: "Axis0".to_string(),
                     hierarchies: vec!["[Measures]".to_string()],
                     tuples: vec![vec![member("Measures", "Unit Sales")]],
+                    properties: vec![],
                 },
                 Axis {
                     name: "Axis1".to_string(),
                     hierarchies: vec!["[Time]".to_string()],
                     tuples: vec![vec![member("Time", "Q1")], vec![member("Time", "Q2")]],
+                    properties: vec![],
                 },
             ],
-            cells: vec![vec![Some(16.0)], vec![None]],
+            cells: vec![cell(Some(16.0)), cell(None)],
+            slicer: None,
             measure_formats: vec![Some("#,###".to_string())],
+            cell_properties: Vec::new(),
         }
+    }
+
+    fn cell(value: Option<f64>) -> crate::cellset::Cell {
+        crate::cellset::Cell { value, measure: 0 }
+    }
+
+    fn cell_m(value: Option<f64>, measure: usize) -> crate::cellset::Cell {
+        crate::cellset::Cell { value, measure }
     }
 
     #[test]
@@ -542,7 +704,9 @@ mod tests {
                         level_name: "[Measures].[MeasuresLevel]".to_string(),
                         level_number: 0,
                         display_info: 0,
+                        parent_unique_name: None,
                     }]],
+                    properties: vec![],
                 },
                 Axis {
                     name: "Axis1".to_string(),
@@ -554,11 +718,15 @@ mod tests {
                         level_name: "[Time].[Quarter]".to_string(),
                         level_number: 2,
                         display_info: 3,
+                        parent_unique_name: None,
                     }]],
+                    properties: vec![],
                 },
             ],
-            cells: vec![vec![Some(16.0)]],
+            cells: vec![cell(Some(16.0))],
+            slicer: None,
             measure_formats: vec![Some("#,###".to_string())],
+            cell_properties: Vec::new(),
         };
         let xml = encode(&cs);
         assert!(
@@ -592,7 +760,10 @@ mod tests {
         assert!(xml.contains("\n          <Tuples>\n"), "{xml}");
         assert!(xml.contains("\n            <Tuple>\n"), "{xml}");
         assert!(xml.contains("\n      <CellData>\n"), "{xml}");
-        assert!(xml.contains("\n        <Cell CellOrdinal=\"0\">\n"), "{xml}");
+        assert!(
+            xml.contains("\n        <Cell CellOrdinal=\"0\">\n"),
+            "{xml}"
+        );
         assert!(xml.ends_with("    </root>\n"), "{xml}");
     }
 
@@ -638,16 +809,18 @@ mod tests {
             axes: vec![Axis {
                 name: "Axis1".to_string(),
                 hierarchies: vec!["Product".to_string(), "Time".to_string()],
-                tuples: vec![vec![
-                    member("Product", "Drink"),
-                    member("Time", "1997"),
-                ]],
+                tuples: vec![vec![member("Product", "Drink"), member("Time", "1997")]],
+                properties: vec![],
             }],
-            cells: vec![vec![Some(1.0)]],
+            cells: vec![cell(Some(1.0))],
+            slicer: None,
             measure_formats: vec![None],
+            cell_properties: Vec::new(),
         };
         let xml = encode(&cs);
-        let product = xml.find("<HierarchyInfo name=\"[Product]\">").expect("product");
+        let product = xml
+            .find("<HierarchyInfo name=\"[Product]\">")
+            .expect("product");
         let time = xml.find("<HierarchyInfo name=\"[Time]\">").expect("time");
         assert!(product < time, "hierarchies must keep tuple order:\n{xml}");
         assert!(
@@ -686,9 +859,12 @@ mod tests {
                 name: "Axis0".to_string(),
                 hierarchies: vec!["[Time]".to_string()],
                 tuples: vec![vec![Member::empty("[Time]")]],
+                properties: vec![],
             }],
-            cells: vec![vec![Some(1.0)]],
+            cells: vec![cell(Some(1.0))],
+            slicer: None,
             measure_formats: vec![None],
+            cell_properties: Vec::new(),
         };
         let xml = encode(&cs);
         assert!(xml.contains("<UName></UName>"), "{xml}");
@@ -749,13 +925,20 @@ mod tests {
                     vec![member("Measures", "Store Cost")],
                     vec![member("Measures", "Profit")],
                 ],
+                properties: vec![],
             }],
-            cells: vec![vec![Some(1086.84), Some(752.0), Some(334.84)]],
+            cells: vec![
+                cell_m(Some(1086.84), 0),
+                cell_m(Some(752.0), 1),
+                cell_m(Some(334.84), 2),
+            ],
+            slicer: None,
             measure_formats: vec![
                 Some("#,###.00".to_string()),
                 Some("#,###.00".to_string()),
                 None,
             ],
+            cell_properties: Vec::new(),
         };
         let xml = encode(&cs);
         assert_eq!(xml.matches("<Cell CellOrdinal=").count(), 3, "{xml}");
@@ -781,5 +964,155 @@ mod tests {
             xml.contains("<Caption>A &amp; B &lt;x&gt;</Caption>"),
             "{xml}"
         );
+    }
+
+    #[test]
+    fn parent_unique_name_is_declared_last_and_emitted_per_member() {
+        // Excel's pivot refresh sends `DIMENSION PROPERTIES PARENT_UNIQUE_NAME`,
+        // and the 2026-11-07 eMondrian capture declares it in `HierarchyInfo`
+        // *after* `DisplayInfo`, then carries it on every member that has a
+        // parent — the `(All)` member has none and omits the element.
+        let mut all = member("Product", "All Products");
+        all.unique_name = "[Product].[All Products]".to_string();
+        all.level_name = "[Product].[(All)]".to_string();
+        all.level_number = 0;
+        let mut child = member("Product", "Brand A");
+        child.unique_name = "[Product].[Brand A]".to_string();
+        child.level_name = "[Product].[Brand]".to_string();
+        child.level_number = 1;
+        child.parent_unique_name = Some("[Product].[All Products]".to_string());
+        let cs = Cellset {
+            cube_name: "Sales".to_string(),
+            axes: vec![Axis {
+                name: "Axis0".to_string(),
+                hierarchies: vec!["[Product]".to_string()],
+                tuples: vec![vec![all], vec![child]],
+                properties: vec!["PARENT_UNIQUE_NAME".to_string()],
+            }],
+            cells: vec![cell(Some(21.0)), cell(Some(11.0))],
+            slicer: None,
+            measure_formats: vec![None],
+            cell_properties: Vec::new(),
+        };
+        let xml = encode(&cs);
+        // Declared last, after DisplayInfo, in the axis's HierarchyInfo.
+        let display = xml
+            .rfind("<DisplayInfo name=\"[Product].[DISPLAY_INFO]\"")
+            .expect("DisplayInfo declaration");
+        let parent_decl = xml
+            .find("<PARENT_UNIQUE_NAME name=\"[Product].[PARENT_UNIQUE_NAME]\"")
+            .expect("PARENT_UNIQUE_NAME declaration");
+        let close = xml[display..]
+            .find("</HierarchyInfo>")
+            .map(|i| display + i)
+            .expect("close");
+        assert!(
+            parent_decl > display && parent_decl < close,
+            "declared after DisplayInfo inside the same HierarchyInfo:\n{xml}"
+        );
+        // Carried on the member that has a parent...
+        assert!(
+            xml.contains("<PARENT_UNIQUE_NAME>[Product].[All Products]</PARENT_UNIQUE_NAME>"),
+            "{xml}"
+        );
+        // ... and not on the `(All)` member, which has none.
+        let all_block = &xml[xml.find("<UName>[Product].[All Products]</UName>").unwrap()..];
+        let all_block = &all_block[..all_block.find("</Member>").unwrap()];
+        assert!(
+            !all_block.contains("<PARENT_UNIQUE_NAME>"),
+            "the (All) member must omit PARENT_UNIQUE_NAME:{all_block}"
+        );
+    }
+
+    #[test]
+    fn parent_unique_name_is_absent_when_the_axis_did_not_ask_for_it() {
+        // A client that does not request the property must not have it
+        // declared: the member property list is read positionally.
+        let cellset = cellset();
+        let xml = encode(&cellset);
+        assert!(
+            !xml.contains("PARENT_UNIQUE_NAME name=\"[Time].[PARENT_UNIQUE_NAME]\""),
+            "{xml}"
+        );
+        assert!(
+            !xml.contains("<PARENT_UNIQUE_NAME>"),
+            "no requested property, no member element:\n{xml}"
+        );
+    }
+
+    /// Excel's pivot-cache refresh asks for cell properties:
+    /// `CELL PROPERTIES VALUE, FORMAT_STRING, LANGUAGE, BACK_COLOR, FORE_COLOR,
+    /// FONT_FLAGS`. The 2026-11-07 eMondrian capture of that same statement
+    /// declares all five in `CellInfo` — in the order the client asked — and
+    /// materializes only `Value`, `FormatString` and `FontFlags` per cell. The
+    /// declared-but-unmaterialized properties are the point: a client that asked
+    /// for them reads them out of the cell, and a declaration we drop leaves it
+    /// with a column it cannot fill.
+    #[test]
+    fn requested_cell_properties_are_declared_and_materialized() {
+        let mut cs = cellset();
+        cs.cell_properties = [
+            "VALUE",
+            "FORMAT_STRING",
+            "LANGUAGE",
+            "BACK_COLOR",
+            "FORE_COLOR",
+            "FONT_FLAGS",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let xml = encode(&cs);
+        for (element, name, ty) in [
+            ("Value", "VALUE", ""),
+            ("FormatString", "FORMAT_STRING", "xsd:string"),
+            ("Language", "LANGUAGE", "xsd:unsignedInt"),
+            ("BackColor", "BACK_COLOR", "xsd:unsignedInt"),
+            ("ForeColor", "FORE_COLOR", "xsd:unsignedInt"),
+            ("FontFlags", "FONT_FLAGS", "xsd:int"),
+        ] {
+            let expected = if ty.is_empty() {
+                format!("<{element} name=\"{name}\"/>")
+            } else {
+                format!("<{element} name=\"{name}\" type=\"{ty}\"/>")
+            };
+            assert!(xml.contains(&expected), "missing {expected}: {xml}");
+        }
+        // Declared in the order the client asked for them.
+        let value = xml.find("<Value name=\"VALUE\"/>").unwrap();
+        let fmt = xml.find("<FormatString name=\"FORMAT_STRING\"").unwrap();
+        let lang = xml.find("<Language name=\"LANGUAGE\"").unwrap();
+        let flags = xml.find("<FontFlags name=\"FONT_FLAGS\"").unwrap();
+        assert!(value < fmt && fmt < lang && lang < flags, "order: {xml}");
+        // FORMATTED_VALUE was not asked for, so it is not declared.
+        assert!(!xml.contains("FORMATTED_VALUE"), "{xml}");
+        // Materialized: value, format string and font flags.
+        let cell0 = xml.find("<Cell CellOrdinal=\"0\">").unwrap();
+        let cell1 = xml.find("<Cell CellOrdinal=\"1\">").unwrap();
+        let cell = &xml[cell0..cell1];
+        assert!(cell.contains("<Value xsi:type=\"xsd:double\">16</Value>"), "{cell}");
+        assert!(cell.contains("<FormatString>#,###</FormatString>"), "{cell}");
+        assert!(cell.contains("<FontFlags>0</FontFlags>"), "{cell}");
+        assert!(!cell.contains("<FmtValue"), "{cell}");
+    }
+
+    /// No `CELL PROPERTIES` clause: Mondrian's own default, which is what the
+    /// everyday corpus statements get and what the golden files were captured
+    /// against — `VALUE` + `FORMATTED_VALUE`.
+    #[test]
+    fn no_cell_properties_falls_back_to_value_and_formatted_value() {
+        let xml = encode(&cellset());
+        let cellinfo = &xml[xml.find("<CellInfo>").unwrap()..xml.find("</CellInfo>").unwrap()];
+        assert!(cellinfo.contains("<Value name=\"VALUE\"/>"), "{cellinfo}");
+        assert!(
+            cellinfo.contains("<FmtValue name=\"FORMATTED_VALUE\" type=\"xsd:string\"/>"),
+            "{cellinfo}"
+        );
+        assert!(!cellinfo.contains("FONT_FLAGS"), "{cellinfo}");
+        let cell0 = xml.find("<Cell CellOrdinal=\"0\">").unwrap();
+        let cell1 = xml.find("<Cell CellOrdinal=\"1\">").unwrap();
+        let cell = &xml[cell0..cell1];
+        assert!(cell.contains("<Value xsi:type=\"xsd:double\">16</Value>"), "{cell}");
+        assert!(cell.contains("<FmtValue>16</FmtValue>"), "{cell}");
     }
 }

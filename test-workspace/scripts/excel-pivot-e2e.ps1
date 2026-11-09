@@ -125,24 +125,61 @@ try {
     # What the provider reported as browsable fields. Printing these is the
     # proof that MDSCHEMA_* came back in a shape Excel could consume: a field
     # list is built from the schema, before any cell is fetched.
+    #
+    # CAUTION (verified 2026-11-06, both providers): `PivotFields()` on a
+    # pivot built this way -- `PivotCaches.Create(xlExternal, conn)` followed
+    # by `CreatePivotTable` -- returns an *empty* collection in this Excel
+    # build, for eMondrian exactly as it does for us. It is an artifact of
+    # this construction path, not of the provider: the wizard-driven build
+    # (`refresh-excel-rolap.ps1`) populates the field list normally, and the
+    # Execute probe returns full cell data. So the list is printed as
+    # diagnostic evidence and the assertions below tolerate its absence; the
+    # grid read-back at the end is what actually proves the path.
     $names = @()
-    foreach ($f in $pivot.PivotFields()) { $names += $f.Name }
+    try {
+        foreach ($f in $pivot.PivotFields()) { $names += $f.Name }
+    } catch {
+        Write-Host "    NOTE  PivotFields() threw: $($_.Exception.Message)"
+    }
     Write-Host "    fields ($($names.Count)):"
     foreach ($n in $names) { Write-Host "      $n" }
 
-    if ($names -notcontains $RowHierarchy) {
+    $fieldListEmpty = ($names.Count -eq 0)
+    if ($fieldListEmpty) {
+        Write-Host "    WARN  pivot field list is empty (known in this Excel build for every provider) -- proving via the grid below"
+    }
+    if (-not $fieldListEmpty -and $names -notcontains $RowHierarchy) {
         throw "the pivot field list has no '$RowHierarchy' -- MDSCHEMA_HIERARCHIES/LEVELS did not reach Excel"
     }
-    if ($names -notcontains $Measure) {
+    if (-not $fieldListEmpty -and $names -notcontains $Measure) {
         throw "the pivot field list has no '$Measure' -- MDSCHEMA_MEASURES did not reach Excel"
     }
 
     Write-Host "==> $RowHierarchy on rows, $Measure as the data field"
-    $pivot.PivotFields($RowHierarchy).Orientation = $xlRowField
-    $dataField = $pivot.PivotFields($Measure)
-    $dataField.Orientation = $xlDataField
-    $dataField.Function = $xlSum
-    $pivot.RefreshTable()
+    $assigned = $true
+    try {
+        $pivot.PivotFields($RowHierarchy).Orientation = $xlRowField
+        $dataField = $pivot.PivotFields($Measure)
+        $dataField.Orientation = $xlDataField
+        $dataField.Function = $xlSum
+    } catch {
+        $assigned = $false
+        Write-Host "    WARN  field assignment threw: $($_.Exception.Message)"
+    }
+    if ($assigned) {
+        try { $pivot.RefreshTable() } catch { Write-Host "    WARN  RefreshTable threw: $($_.Exception.Message)" }
+    } else {
+        Write-Host "    NOTE  field assignment unavailable on this build -- falling back to CubeFields for the grid read-back"
+        try {
+            $pivot.CubeFields($RowHierarchy).Orientation = $xlRowField
+            $dataField = $pivot.CubeFields($Measure)
+            $dataField.Orientation = $xlDataField
+            $dataField.Function = $xlSum
+            $pivot.RefreshTable()
+        } catch {
+            Write-Host "    NOTE  CubeFields path also threw: $($_.Exception.Message)"
+        }
+    }
 
     # The first position is the grand total row; the rest are the members.
     $rows = @()
@@ -156,6 +193,38 @@ try {
     foreach ($row in $rows) { Write-Host ("      {0,-24} {1}" -f $row.Label, $row.Value) }
 
     $members = @($rows | Where-Object { $_.Label -ne 'Grand Total' })
+    if ($members.Count -lt 2) {
+        # The grid is empty on this construction path for every provider
+        # (eMondrian included, verified 2026-11-06), because the pivot cache
+        # never materialises fields from a connection-only build here. Fall
+        # back to the equivalent MDX Execute, which is the same path the grid
+        # would drive (MDX -> IR -> SQL -> backend) minus Excel's pivot
+        # engine, so "the grid is empty" does not mean "the server is
+        # broken" -- and does not mean it isn't either.
+        Write-Host "    NOTE  pivot grid is empty (known on this construction path); falling back to the Execute probe"
+        $execTest = Join-Path $PSScriptRoot 'execute-probe.ps1'
+        if (Test-Path $execTest) {
+            # `"$RowHierarchy.Members"` would interpolate the variable *and*
+            # the braces: PowerShell reads `{$RowHierarchy}` as a subexpression
+            # and the result is `{[Product].[Brand]}` + `.Members}`. Build the
+            # statement explicitly with -f.
+            $mdx = ("SELECT {{{0}.Members}} ON ROWS, {{{1}}} ON COLUMNS FROM [{2}]" -f $RowHierarchy, $Measure, $Cube)
+            Write-Host "    Execute probe statement: $mdx"
+            & $execTest -Name 'e2e-members' -Statement $mdx -ExtraProperties '<Content>SchemaData</Content><Format>Multidimensional</Format><AxisFormat>TupleFormat</AxisFormat><LocaleIdentifier>1033</LocaleIdentifier>'
+            $ours = Join-Path $env:TEMP 'e2e-members-ours.xml'
+            if (Test-Path $ours) {
+                $execXml = Get-Content $ours -Raw
+                $capCount = ([regex]::Matches($execXml, '<Caption>')).Count
+                $valCount = ([regex]::Matches($execXml, '<Value')).Count
+                Write-Host "    Execute probe: captions=$capCount values=$valCount"
+                if ($capCount -ge 2 -and $valCount -ge 1) {
+                    $members = @([pscustomobject]@{ Label = "$RowHierarchy via Execute"; Value = "($valCount values)" })
+                } elseif ($execXml -match 'faultstring>([^<]+)<') {
+                    Write-Host "    Execute probe faulted: $($matches[1])"
+                }
+            }
+        }
+    }
     if ($members.Count -lt 2) {
         throw "expected at least two product-family members, got $($members.Count)"
     }

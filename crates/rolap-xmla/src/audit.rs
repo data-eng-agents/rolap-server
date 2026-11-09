@@ -204,8 +204,16 @@ mod tests {
                 // not involved, so building the struct directly keeps this test
                 // from depending on the materializer's own behaviour.
                 axes: Vec::new(),
-                cells: vec![vec![Some(1.0)]; rows],
+                cells: vec![
+                    crate::cellset::Cell {
+                        value: Some(1.0),
+                        measure: 0,
+                    };
+                    rows
+                ],
+                slicer: None,
                 measure_formats: vec![None],
+                cell_properties: Vec::new(),
             },
             batches: Vec::new(),
             sql: sql.map(str::to_string),

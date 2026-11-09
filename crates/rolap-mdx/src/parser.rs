@@ -10,48 +10,96 @@
 //! - `WITH SET`, subqueries in `FROM`: explicit out-of-scope errors.
 //! - MDX keywords are case-insensitive (lexer `ignore(case)`).
 
+use chumsky::extra::Err as ErrExtra;
+use chumsky::input::IterInput;
 use chumsky::prelude::*;
+use chumsky::span::SimpleSpan;
 
 use crate::ast::*;
+use crate::error::Span as ErrorSpan;
 use crate::lexer::{Token, TokenKind};
 
-/// Parser error type for chumsky.
-type ParserError = chumsky::error::Simple<Token>;
+/// Parser error type with 'static lifetime, matching input span type.
+type ParserError = Simple<'static, Token, SimpleSpan<usize, ()>>;
+
+/// Extra type carrying the parser error.
+type ParserExtra = ErrExtra<ParserError>;
+
+/// Span type used by the parser input — zero-width byte spans.
+type TokenSpan = SimpleSpan<usize, ()>;
+
+/// Input type for parsers: wraps a token iterator with `TokenSpan` span source.
+///
+/// `IterInput`'s `Input` impl extracts `Token = T` from `I::Item = (T, S)`,
+/// so `any()` yields owned `Token` values (not `(Token, TokenSpan)` tuples).
+type ParserInput = IterInput<std::vec::IntoIter<(Token, TokenSpan)>, TokenSpan>;
 
 /// Match a single token kind, discarding it.
-fn kw(kind: TokenKind) -> impl Parser<Token, (), Error = ParserError> {
-    filter(move |t: &Token| t.kind == kind).ignored()
+fn kw(kind: TokenKind) -> impl Parser<'static, ParserInput, (), ParserExtra> + Clone {
+    any::<ParserInput, ParserExtra>()
+        .filter(move |t: &Token| t.kind == kind)
+        .ignored()
+}
+
+/// Any identifier, as its text. Set functions without a keyword token
+/// (`DrilldownLevel`, `Hierarchize`, `DIMENSION PROPERTIES`) dispatch on it.
+fn ident_any() -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
+    any::<ParserInput, ParserExtra>().filter_map(|t: Token| match t.kind {
+        TokenKind::Identifier(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// An identifier matching one of `names`, case-insensitively, returning the
+/// matched text as written in the query.
+fn ident_named(
+    names: &'static [&'static str],
+) -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
+    ident_any().filter(move |s: &String| names.iter().any(|n| s.eq_ignore_ascii_case(n)))
+}
+
+/// A cell/dimension property name, as written.
+///
+/// Excel's `CELL PROPERTIES VALUE, FORMAT_STRING, ...` mixes plain
+/// identifiers with the `FORMAT_STRING` keyword token (it is a keyword only
+/// so `WITH MEMBER ... FORMAT_STRING = '...'` can be parsed), so the list
+/// accepts both. A property name that lexes as a keyword is therefore not a
+/// reason to fail the whole query.
+fn property_name() -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
+    any::<ParserInput, ParserExtra>().filter_map(|t: Token| match t.kind {
+        TokenKind::Identifier(s) => Some(s),
+        TokenKind::FormatString => Some("FORMAT_STRING".to_string()),
+        _ => None,
+    })
 }
 
 /// A name part inside brackets: identifier, number, or quoted string.
 /// Multi-word names (`[Store Sales]`) arrive as separate tokens and are
 /// joined by the caller.
-fn name_part() -> impl Parser<Token, String, Error = ParserError> {
-    select_token(|t| {
-        matches!(
-            t.kind,
-            TokenKind::Identifier(_)
-                | TokenKind::Integer(_)
-                | TokenKind::Float(_)
-                | TokenKind::String(_)
-                | TokenKind::SingleQuotedString(_)
-        )
+fn name_part() -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
+    any::<ParserInput, ParserExtra>().filter_map(|t: Token| match t.kind {
+        TokenKind::Identifier(s) => Some(s),
+        TokenKind::Integer(i) => Some(i.to_string()),
+        TokenKind::Float(f) => Some(f.to_string()),
+        TokenKind::String(s) => Some(s),
+        TokenKind::SingleQuotedString(s) => Some(s),
+        _ => None,
     })
 }
 
 /// `[ Foo Bar ]` → `"Foo Bar"` (whitespace is not significant in MDX).
-fn bracketed_name() -> impl Parser<Token, String, Error = ParserError> {
+fn bracketed_name() -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
     kw(TokenKind::LBracket)
-        .ignore_then(name_part().repeated().at_least(1))
+        .ignore_then(name_part().repeated().at_least(1).collect::<Vec<_>>())
         .then_ignore(kw(TokenKind::RBracket))
-        .map(|parts| parts.join(" "))
+        .map(|parts: Vec<String>| parts.join(" "))
 }
 
 /// Assemble segments into a canonical member ref.
 /// `[A]` → dimension only; `[A].[B]` → dimension + level; longer paths
 /// split hierarchy (`segments[1]`) from trailing level. Ambiguous by design —
 /// the resolver (Phase 2.2) disambiguates against the semantic model.
-fn build_ref(segments: Vec<String>, span: crate::error::Span) -> MemberReference {
+fn build_ref(segments: Vec<String>, span: ErrorSpan) -> MemberReference {
     let unique_name = segments
         .iter()
         .map(|s| format!("[{s}]"))
@@ -76,30 +124,42 @@ fn build_ref(segments: Vec<String>, span: crate::error::Span) -> MemberReference
 /// Byte offsets of `[` / `]` (the lexer records byte spans on every token).
 /// Used to give member refs and cube names source-accurate spans for
 /// resolver errors (SPEC §1.3).
-fn lbrack_pos() -> impl Parser<Token, usize, Error = ParserError> {
-    filter(|t: &Token| t.kind == TokenKind::LBracket).map(|t| t.span.0)
+fn lbrack_pos() -> impl Parser<'static, ParserInput, usize, ParserExtra> + Clone {
+    any::<ParserInput, ParserExtra>()
+        .filter(|t: &Token| t.kind == TokenKind::LBracket)
+        .map(|t: Token| t.span.0)
 }
 
-fn rbrack_pos() -> impl Parser<Token, usize, Error = ParserError> {
-    filter(|t: &Token| t.kind == TokenKind::RBracket).map(|t| t.span.1)
+fn rbrack_pos() -> impl Parser<'static, ParserInput, usize, ParserExtra> + Clone {
+    any::<ParserInput, ParserExtra>()
+        .filter(|t: &Token| t.kind == TokenKind::RBracket)
+        .map(|t: Token| t.span.1)
 }
 
 /// Bracketed name plus its byte span: `[ Foo ]` → `("Foo", start, end)`.
-fn bracketed_name_spanned() -> impl Parser<Token, (String, usize, usize), Error = ParserError> {
+fn bracketed_name_spanned(
+) -> impl Parser<'static, ParserInput, (String, usize, usize), ParserExtra> + Clone {
     lbrack_pos()
-        .then(name_part().repeated().at_least(1).map(|p| p.join(" ")))
+        .then(
+            name_part()
+                .repeated()
+                .at_least(1)
+                .collect::<Vec<_>>()
+                .map(|p: Vec<String>| p.join(" ")),
+        )
         .then(rbrack_pos())
         .map(|((start, name), end)| (name, start, end))
 }
 
 /// `[Dim].[Hier].[Member]` → structured ref with canonical unique name
 /// and source byte span.
-fn member_ref() -> impl Parser<Token, MemberReference, Error = ParserError> {
+fn member_ref() -> impl Parser<'static, ParserInput, MemberReference, ParserExtra> + Clone {
     bracketed_name_spanned()
         .then(
             kw(TokenKind::Dot)
                 .ignore_then(bracketed_name_spanned())
-                .repeated(),
+                .repeated()
+                .collect::<Vec<_>>(),
         )
         .map(|((first, start, _), rest)| {
             let mut segments = vec![first];
@@ -108,34 +168,32 @@ fn member_ref() -> impl Parser<Token, MemberReference, Error = ParserError> {
                 end = e;
                 segments.push(name);
             }
-            build_ref(segments, crate::error::Span::new(start, end, 0, 0))
+            build_ref(segments, ErrorSpan::new(start, end, 0, 0))
         })
 }
 
 /// String literal (single- or double-quoted), unescaped.
-fn string_lit() -> impl Parser<Token, String, Error = ParserError> {
-    select_token(|t| {
-        matches!(
-            t.kind,
-            TokenKind::String(_) | TokenKind::SingleQuotedString(_)
-        )
-    })
-    .map(|s| {
-        let s = s.trim();
-        s.trim_matches(|c| c == '\'' || c == '"').replace("''", "'")
+fn string_lit() -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
+    any::<ParserInput, ParserExtra>().filter_map(|t: Token| match t.kind {
+        TokenKind::String(s) | TokenKind::SingleQuotedString(s) => {
+            let s = s.trim();
+            let s = s.trim_matches(|c| c == '\'' || c == '"');
+            Some(s.replace("''", "'"))
+        }
+        _ => None,
     })
 }
 
 /// Non-negative integer literal.
-fn integer_u32() -> impl Parser<Token, u32, Error = ParserError> {
-    filter(|t: &Token| matches!(t.kind, TokenKind::Integer(i) if i >= 0)).map(|t| match t.kind {
-        TokenKind::Integer(i) => i as u32,
-        _ => unreachable!(),
+fn integer_u32() -> impl Parser<'static, ParserInput, u32, ParserExtra> + Clone {
+    any::<ParserInput, ParserExtra>().filter_map(|t: Token| match t.kind {
+        TokenKind::Integer(i) if i >= 0 => Some(i as u32),
+        _ => None,
     })
 }
 
 /// Axis keyword (`COLUMNS`/`ROWS`/…) or number (`ON 0`, `ON 1`).
-fn axis_name_p() -> impl Parser<Token, AxisName, Error = ParserError> {
+fn axis_name_p() -> impl Parser<'static, ParserInput, AxisName, ParserExtra> + Clone {
     kw(TokenKind::Columns)
         .to(AxisName::Columns)
         .or(kw(TokenKind::Rows).to(AxisName::Rows))
@@ -146,7 +204,7 @@ fn axis_name_p() -> impl Parser<Token, AxisName, Error = ParserError> {
 }
 
 /// ORDER direction keyword (`ASC`/`DESC`/`BASC`/`BDESC`).
-fn order_dir_p() -> impl Parser<Token, OrderDirection, Error = ParserError> {
+fn order_dir_p() -> impl Parser<'static, ParserInput, OrderDirection, ParserExtra> + Clone {
     kw(TokenKind::Asc)
         .to(OrderDirection::Asc)
         .or(kw(TokenKind::Desc).to(OrderDirection::Desc))
@@ -155,7 +213,7 @@ fn order_dir_p() -> impl Parser<Token, OrderDirection, Error = ParserError> {
 }
 
 /// Comparison operator for `Filter()` predicates (`=`, `<>`, `<`, `<=`, `>`, `>=`).
-fn cmp_op_p() -> impl Parser<Token, &'static str, Error = ParserError> {
+fn cmp_op_p() -> impl Parser<'static, ParserInput, &'static str, ParserExtra> + Clone {
     kw(TokenKind::Eq)
         .to("=")
         .or(kw(TokenKind::Neq).to("<>"))
@@ -166,7 +224,7 @@ fn cmp_op_p() -> impl Parser<Token, &'static str, Error = ParserError> {
 }
 
 /// Arithmetic operator for `WITH MEMBER` expressions (`+`, `-`, `*`, `/`).
-fn arith_op_p() -> impl Parser<Token, &'static str, Error = ParserError> {
+fn arith_op_p() -> impl Parser<'static, ParserInput, &'static str, ParserExtra> + Clone {
     kw(TokenKind::Plus)
         .to("+")
         .or(kw(TokenKind::Minus).to("-"))
@@ -177,9 +235,13 @@ fn arith_op_p() -> impl Parser<Token, &'static str, Error = ParserError> {
 /// WITH MEMBER right-hand side: `member (op member)*`, reconstructed
 /// canonically. Full expression grammar is later work; the corpus only
 /// needs binary arithmetic over member refs.
-fn with_expr_p() -> impl Parser<Token, String, Error = ParserError> {
+fn with_expr_p() -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
     member_ref()
-        .then((arith_op_p().then(member_ref())).repeated())
+        .then(
+            (arith_op_p().then(member_ref()))
+                .repeated()
+                .collect::<Vec<_>>(),
+        )
         .map(|(first, rest)| {
             let mut out = first.unique_name;
             for (op, m) in rest {
@@ -193,20 +255,31 @@ fn with_expr_p() -> impl Parser<Token, String, Error = ParserError> {
 }
 
 /// `Filter` predicate subset: `member op literal`.
-fn filter_pred_p() -> impl Parser<Token, String, Error = ParserError> {
+fn filter_pred_p() -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
     member_ref()
         .then(cmp_op_p())
-        .then(string_lit().or(select_token(|t| {
-            matches!(t.kind, TokenKind::Integer(_) | TokenKind::Float(_))
-        })))
+        .then(
+            string_lit().or(any::<ParserInput, ParserExtra>().filter_map(|t: Token| {
+                match t.kind {
+                    TokenKind::Integer(i) => Some(i.to_string()),
+                    TokenKind::Float(f) => Some(f.to_string()),
+                    _ => None,
+                }
+            })),
+        )
         .map(|((m, op), lit)| format!("{} {} {}", m.unique_name, op, lit))
 }
 
 /// Bracketed compound name for WITH MEMBER definitions
 /// (`[Measures].[Profit]` → `["Measures", "Profit"]`).
-fn compound_segments() -> impl Parser<Token, Vec<String>, Error = ParserError> {
+fn compound_segments() -> impl Parser<'static, ParserInput, Vec<String>, ParserExtra> + Clone {
     bracketed_name()
-        .then(kw(TokenKind::Dot).ignore_then(bracketed_name()).repeated())
+        .then(
+            kw(TokenKind::Dot)
+                .ignore_then(bracketed_name())
+                .repeated()
+                .collect::<Vec<_>>(),
+        )
         .map(|(first, rest)| {
             let mut v = vec![first];
             v.extend(rest);
@@ -218,8 +291,8 @@ fn compound_segments() -> impl Parser<Token, Vec<String>, Error = ParserError> {
 ///
 /// Grammar: `[WITH ...] SELECT <axes> FROM <cube> [WHERE <slicer>] [CELL PROPERTIES ...]`
 /// Each axis is `[NON EMPTY] <set> ON <axis-name>`. Returns recoverable
-/// errors with byte spans via `parse_recovery`.
-pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
+/// errors with byte spans via `parse`.
+pub fn parser() -> impl Parser<'static, ParserInput, SelectStatement, ParserExtra> + Clone {
     // Recursive set-expression core (self-reference via `recursive`).
     let set_expr = recursive(|set_expr| {
         // [Dim].[X] with optional .Children / .Members suffix.
@@ -268,7 +341,8 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
                     .then(
                         kw(TokenKind::Comma)
                             .ignore_then(set_expr.clone())
-                            .repeated(),
+                            .repeated()
+                            .collect::<Vec<_>>(),
                     )
                     .map(|(first, rest)| {
                         let mut v = vec![first];
@@ -331,23 +405,40 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
                 predicate: FilterPredicate { expression: pred },
             });
 
-        // DrilldownLevel(set, level-ref). No keyword token exists, so
-        // dispatch on the identifier text (case-insensitive).
-        let drilldown = select_token(|t| {
-            matches!(t.kind, TokenKind::Identifier(ref s) if s.eq_ignore_ascii_case("drilldownlevel"))
-        })
-        .ignore_then(kw(TokenKind::LParen))
-        .ignore_then(
-            set_expr
-                .clone()
-                .then_ignore(kw(TokenKind::Comma))
-                .then(member_ref()),
-        )
-        .then_ignore(kw(TokenKind::RParen))
-        .map(|(set, level)| SetExpression::DrilldownLevel {
-            set: Box::new(set),
-            level,
-        });
+        // DrilldownLevel(set [, level-ref]). No keyword token exists, so
+        // dispatch on the identifier text (case-insensitive). The one-argument
+        // form (drill one level below each member's own level) is what Excel
+        // sends when a field is dropped on an axis.
+        let drilldown = ident_named(&["drilldownlevel"])
+            .ignore_then(kw(TokenKind::LParen))
+            .ignore_then(
+                set_expr.clone().then(
+                    kw(TokenKind::Comma)
+                        .ignore_then(member_ref())
+                        .or_not(),
+                ),
+            )
+            .then_ignore(kw(TokenKind::RParen))
+            .map(|(set, level)| SetExpression::DrilldownLevel {
+                set: Box::new(set),
+                level,
+            });
+
+        // Hierarchize(set[, POST|RECURSIVE]) and AddCalculatedMembers(set):
+        // identity wrappers, see `SetExpression::Identity`. Excel wraps every
+        // axis set in both, so these are on the critical path for any
+        // PivotTable refresh.
+        let identity = ident_named(&["hierarchize", "addcalculatedmembers"])
+            .then_ignore(kw(TokenKind::LParen))
+            .then(set_expr.clone())
+            // Hierarchize's optional second argument is a keyword flag
+            // (POST / RECURSIVE), which carries no meaning here.
+            .then(ident_any().or_not())
+            .then_ignore(kw(TokenKind::RParen))
+            .map(|((function, set), _flag)| SetExpression::Identity {
+                function,
+                set: Box::new(set),
+            });
 
         // NonEmpty(set [, member]).
         let nonempty_fn = kw(TokenKind::Non)
@@ -388,6 +479,7 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
             .or(topcount)
             .or(filter_fn)
             .or(drilldown)
+            .or(identity)
             .or(nonempty_fn)
             .or(tuple)
             .or(set_literal)
@@ -396,8 +488,6 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
     });
 
     // WITH MEMBER name AS expr [, FORMAT_STRING = '...'] [, SOLVE_ORDER = n].
-    // WITH SET is out of v1 scope (SPEC §4): rejected loudly below.
-    // First item carries the leading WITH; later items reuse with_member_tail().
     let with_member = kw(TokenKind::With)
         .ignore_then(kw(TokenKind::Member))
         .ignore_then(with_member_tail());
@@ -414,28 +504,45 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
             items.extend(rest);
             WithClause { items }
         })
-        .labelled("WITH clause");
+        .labelled("WITH clause")
+        .or_not();
 
-    // Axis: [NON EMPTY] set ON name.
+    // Axis: [NON EMPTY] set [DIMENSION PROPERTIES p[, p...]] ON name.
+    //
+    // `DIMENSION PROPERTIES` is an identifier rather than a keyword token
+    // (there is no `DIMENSION` token); Excel puts it between the set and
+    // `ON COLUMNS` on every refresh, so a parser that stops at the set rejects
+    // the whole query.
+    let dimension_properties = ident_named(&["dimension"])
+        .ignore_then(kw(TokenKind::Properties))
+        .ignore_then(
+            ident_any()
+                .separated_by(kw(TokenKind::Comma))
+                .at_least(1)
+                .collect::<Vec<_>>(),
+        )
+        .map(|properties: Vec<String>| properties);
     let axis_spec = kw(TokenKind::Non)
         .ignore_then(kw(TokenKind::Empty))
         .to(true)
         .or_not()
         .map(|v| v.unwrap_or(false))
         .then(set_expr.clone())
+        .then(dimension_properties.or_not())
         .then_ignore(kw(TokenKind::On))
         .then(axis_name_p())
-        .map(|((non_empty, set_expression), axis_name)| AxisSpec {
+        .map(|(((non_empty, set_expression), properties), axis_name)| AxisSpec {
             non_empty,
             set_expression,
             axis_name,
+            dimension_properties: properties.unwrap_or_default(),
         })
         .labelled("axis specification");
 
     let from_clause = bracketed_name_spanned()
         .map(|(name, start, end)| FromClause::Cube {
             name,
-            span: crate::error::Span::new(start, end, 0, 0),
+            span: ErrorSpan::new(start, end, 0, 0),
         })
         .labelled("FROM clause");
 
@@ -448,14 +555,13 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
         .ignore_then(kw(TokenKind::Properties))
         .ignore_then(
             bracketed_name()
-                .or(select_token(|t| matches!(t.kind, TokenKind::Identifier(_))))
+                .or(property_name())
                 .separated_by(kw(TokenKind::Comma))
                 .collect::<Vec<_>>(),
         )
         .map(|properties| CellProperties { properties });
 
     with_clause
-        .or_not()
         .then_ignore(kw(TokenKind::Select))
         .then(
             axis_spec
@@ -485,7 +591,7 @@ pub fn parser() -> impl Parser<Token, SelectStatement, Error = ParserError> {
 /// [, SOLVE_ORDER ...]`. Used for the first item (after WITH MEMBER) and
 /// any comma-separated followers. WITH SET items are rejected outright:
 /// out of v1 scope (SPEC §4).
-fn with_member_tail() -> impl Parser<Token, WithItem, Error = ParserError> {
+fn with_member_tail() -> impl Parser<'static, ParserInput, WithItem, ParserExtra> + Clone {
     compound_segments()
         .map(MemberName::new)
         .then_ignore(kw(TokenKind::As))
@@ -516,18 +622,98 @@ fn with_member_tail() -> impl Parser<Token, WithItem, Error = ParserError> {
         .labelled("WITH MEMBER definition")
 }
 
-fn select_token<F>(predicate: F) -> impl Parser<Token, String, Error = ParserError>
-where
-    F: Fn(&Token) -> bool + Clone + 'static,
-{
-    filter(move |token: &Token| predicate(token))
-        .map(|token| match token.kind {
-            TokenKind::Identifier(s) => s,
-            TokenKind::String(s) => s,
-            TokenKind::SingleQuotedString(s) => s,
-            TokenKind::Integer(i) => i.to_string(),
-            TokenKind::Float(f) => f.to_string(),
-            _ => String::new(),
-        })
-        .labelled("token")
+#[cfg(test)]
+mod tests {
+    use crate::{parse_mdx, AxisName};
+    use super::SetExpression;
+
+    /// Excel's PivotTable refresh statement, verbatim from
+    /// `app.log.2026-11-07` (a failing pivot-cache refresh against
+    /// rolap-server). It is also the corpus case
+    /// `test-workspace/tests/mdx/04-functions/hierarchize-addcalculatedmembers.mdx`.
+    const EXCEL_PIVOT_STATEMENT: &str = "SELECT NON EMPTY Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All Products]})})) DIMENSION PROPERTIES PARENT_UNIQUE_NAME ON COLUMNS FROM [Sales] CELL PROPERTIES VALUE, FORMAT_STRING, LANGUAGE, BACK_COLOR, FORE_COLOR, FONT_FLAGS";
+
+    #[test]
+    fn parses_excels_pivot_refresh_statement() {
+        let ast = parse_mdx(EXCEL_PIVOT_STATEMENT).expect("parse Excel's statement");
+        let axis = &ast.select.axes[0];
+        assert!(axis.non_empty, "NON EMPTY must be recognized");
+        assert_eq!(axis.axis_name, AxisName::Columns);
+        assert_eq!(
+            axis.dimension_properties,
+            vec!["PARENT_UNIQUE_NAME".to_string()],
+            "DIMENSION PROPERTIES must be parsed, not skipped"
+        );
+        assert!(ast.select.cell_properties.is_some());
+    }
+
+    #[test]
+    fn hierarchize_and_addcalculated_members_wrap_the_inner_set() {
+        let ast = parse_mdx(
+            "SELECT Hierarchize(AddCalculatedMembers({[Product].[Brand].Members})) ON COLUMNS FROM [Sales]",
+        )
+        .expect("parse");
+        let inner = match &ast.select.axes[0].set_expression {
+            SetExpression::Identity { function, set } => {
+                assert_eq!(function, "Hierarchize");
+                set.as_ref().clone()
+            }
+            other => panic!("expected Hierarchize wrapper, got {other:?}"),
+        };
+        match inner {
+            SetExpression::Identity { function, set } => {
+                assert_eq!(function, "AddCalculatedMembers");
+                match set.as_ref() {
+                    SetExpression::SetLiteral(inner_sets) => {
+                        assert_eq!(inner_sets.len(), 1, "one wrapped set: {inner_sets:?}");
+                        assert!(
+                            matches!(inner_sets[0], SetExpression::Members { .. }),
+                            "AddCalculatedMembers wraps the member set: {:?}",
+                            inner_sets[0]
+                        );
+                    }
+                    other => panic!("expected a set literal, got {other:?}"),
+                }
+            }
+            other => panic!("expected AddCalculatedMembers wrapper, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drilldownlevel_accepts_one_argument() {
+        // The two-argument corpus form still parses.
+        let two = parse_mdx(
+            "SELECT DrilldownLevel({[Product].[Product Family].Members}, [Product].[Product Department]) ON ROWS FROM [Sales]",
+        )
+        .expect("two-argument form");
+        match &two.select.axes[0].set_expression {
+            SetExpression::DrilldownLevel { level, .. } => {
+                assert!(level.is_some(), "level must be carried")
+            }
+            other => panic!("expected DrilldownLevel, got {other:?}"),
+        }
+        // ... and so does the one-argument form Excel sends.
+        let one = parse_mdx(
+            "SELECT DrilldownLevel({[Product].[All Products]}) ON ROWS FROM [Sales]",
+        )
+        .expect("one-argument form");
+        match &one.select.axes[0].set_expression {
+            SetExpression::DrilldownLevel { level, .. } => {
+                assert!(level.is_none(), "one-argument form has no level")
+            }
+            other => panic!("expected DrilldownLevel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn identity_sets_round_trip_through_display() {
+        let ast = parse_mdx(EXCEL_PIVOT_STATEMENT).expect("parse");
+        // The set literal keeps its braces, so the round trip is the query
+        // the client actually sent.
+        assert_eq!(
+            ast.select.axes[0].to_string(),
+            "NON EMPTY Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All \
+             Products]})})) DIMENSION PROPERTIES PARENT_UNIQUE_NAME ON COLUMNS"
+        );
+    }
 }

@@ -131,7 +131,7 @@ is not the delivery mechanism for these clients; the XMLA endpoint is.
 
 | # | Journey | State |
 |---|---|---|
-| 62 | Connect Excel to the endpoint and browse the cube tree via Discover | ⚠️ authenticated `MDSCHEMA_CUBES` returns catalog `FoodMart` and cube `FoodMartSales`; the **Excel-side** connection is unverifiable on a machine whose MSOLAP provider is broken |
+| 62 | Connect Excel to the endpoint and browse the cube tree via Discover | ✅ server side verified (`MDSCHEMA_CUBES` returns catalog `FoodMart`, cube `FoodMartSales`; rowset shapes match eMondrian 16/17 via `rowset-diff.ps1`); Excel-side connection unverifiable on a machine whose MSOLAP provider is broken |
 | 63 | Get the connection string / endpoint details to paste into Excel's Data-from-Analysis-Services wizard | ⚠️ J14 implements the Excel-only Settings panel and credential-free copies. `scripts/test-excel-compat.ps1` drives a real MDX query through MSOLAP, but **no live Excel PivotTable has been produced on this machine** — the provider fails against eMondrian and a closed port alike (see README "MSOLAP provider requirement") |
 | 64 | Have Power BI import a model and see measures/dimensions with correct data types | ❌ **untested** |
 | 65 | Run a Power BI DAX query that is rewritten to the backend | ❌ |

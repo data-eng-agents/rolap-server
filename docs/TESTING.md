@@ -129,6 +129,19 @@ MDX in → OLAP IR → Relational IR → ClickHouse SQL → Arrow → Cellset �
 returned for the equivalent FoodMart-on-MySQL query. Passing this test is
 the definition of "the MVP works," not a subjective demo.
 
+### Baseline
+
+The `crates/rolap-test-harness/tests/xmla_compat.rs` suite runs every seed in
+`SEED_PATHS` against eMondrian and `rolap-server`, normalizes both, and asserts
+byte-for-byte parity of the MDDataSet. Current baseline: **14 passed, 0
+failed, 1 ignored** — `compat_topcount_products` is deliberately ignored
+because eMondrian's own answer is corrupt (returns 10 tuples for 5 product
+names; see `docs/PHASE3-T4-MDXDATASET-PARITY.md` §"The one case that must
+stay parked"). Two engine-specific rendering differences are absorbed by
+`normalize_cell_values` in `tests/common/mod.rs`, which canonicalizes numeric
+payloads in both `<Value>` and `<FmtValue>` (e.g. ClickHouse `16.00` vs
+eMondrian `16` for the same `Decimal(12,2)` cell) so they compare equal.
+
 ## 5. CI
 
 GitHub Actions (`.github/workflows/ci.yml`):

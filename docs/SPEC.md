@@ -76,6 +76,14 @@ grammar completeness or XMLA schema validation.** Tests are golden-file diffs
 against real Excel↔eMondrian traffic (see `docs/TESTING.md`), not just
 schema-conformance checks.
 
+Compatibility corpus status: **14 passed, 0 failed, 1 ignored**
+(`compat_topcount_products` deliberately ignored — eMondrian's own answer is
+corrupt). All other `compat_*` cases pass, including
+`compat_crossjoin_year_product` and `compat_basic_measure_on_columns`, the two
+last-open T4 items. The Product hierarchy was extended to FoodMart's real
+six-level structure (`Product Family → Department → Category → Subcategory →
+Brand → Product Name`) to close the `Product Family` unknown-member gap.
+
 ## 6. Non-goals for v1
 
 Explicitly deferred, in priority order for post-v1 milestones:

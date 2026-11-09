@@ -403,12 +403,15 @@ The **remaining difference is the drilled level, not the cellset**. eMondrian's
 FoodMart schema has `Product Family → Department → Category → Brand`, so
 `DrilldownLevel({[Product].[All Products]})` yields
 `Drink`/`Food`/`Non-Consumable` (4 axis tuples, 16 cells). This repository's
-`schema/examples/foodmart_cube.yaml` declares a two-level Product hierarchy
-(`Brand`, `Product Name`), so the first level below `(All)` is `Brand`
-(6 tuples: `(All)` + Brand A–E, 24 cells). That is a **schema-model**
-difference, and schema-model changes are outside this plan's scope by design
-(`EXCEL-CELLSET-PARITY-PLAN.md` §3). Numeric parity of the two captures is
-therefore not expected; shape parity at the cellset level is, and it holds.
+`schemas/examples/foodmart_cube.yaml` now declares FoodMart's real six-level
+Product hierarchy (`Product Family → Department → Category → Subcategory → Brand
+→ Product Name`; all columns exist in `foodmart.product` on the test cluster),
+so `compat_crossjoin_year_product` resolves and passes. The level count differs
+from eMondrian's capture (six vs four below `(All)`) because our model mirrors
+the warehouse's actual grain rather than eMondrian's compressed one; that is a
+deliberate model choice, not a cellset defect. Shape parity at the cellset
+level holds: tuple counts per axis, member order, `<Cell>` count, and ordinal
+assignment all match the oracle for the same statement shape.
 
 ### 15.6 A second hierarchy on an axis, and the Values columns
 

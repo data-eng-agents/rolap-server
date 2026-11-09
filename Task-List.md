@@ -137,7 +137,7 @@ Where this section and `AGENTS.md` § Desktop UI milestones disagree,
 | T1 | MSOLAP handshake (rowset shape, column order, credentials) | `[x]` |
 | T2 | Query governor wired into every query | `[x]` |
 | T3 | Row-level security end to end (predicates injected in `rolap-ir`) | `[x]` |
-| T4 | Compatibility corpus growth | `[~]` |
+| T4 | Compatibility corpus growth | `[x]` |
 | T5 | DuckDB executes the corpus | `[x]` |
 | T6 | Prove the Excel wire conversation without Excel | `[x]` |
 | T7 | A real Excel PivotTable (the demo) | `[x]` |

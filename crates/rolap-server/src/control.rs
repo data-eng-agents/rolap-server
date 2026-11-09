@@ -1,17 +1,25 @@
 //! Control-plane HTTP routes (DESKTOP_SPEC.md §3).
 //!
-//! All four routes sit behind Basic Auth and fail closed when the server has no
+//! All routes sit behind Basic Auth and fail closed when the server has no
 //! credentials configured. `/xmla` lives in a different router but behind the
 //! same gate (`auth::verify`, applied in `main`): it used to be the one
 //! unauthenticated endpoint, which was backlog B11 / SPEC A2.9.
+//!
+//! `/logs/queries` is the read/purge surface over `query_log` - the table every
+//! XMLA `Execute` writes. It is the only way an operator can see what a client
+//! (Excel, Power Query, any XMLA tool) asked for, because those queries never
+//! pass through the desktop app's own log.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Duration, Utc};
+use rolap_audit::{QueryFilter, QueryStatus};
 use rolap_xmla::routes::AppState;
 use serde_json::{json, Value};
 
@@ -34,6 +42,7 @@ pub fn router(state: ControlState) -> Router {
         .route("/schema/reload", post(reload_schema))
         .route("/schema/list", get(list_schemas))
         .route("/server/info", get(server_info))
+        .route("/logs/queries", get(list_queries).delete(purge_queries))
         .with_state(state)
 }
 
@@ -83,7 +92,7 @@ async fn validate_schema(
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("malformed request body: {e}") })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let path = parsed
@@ -124,7 +133,7 @@ async fn reload_schema(State(state): State<ControlState>, headers: HeaderMap) ->
                     "reloaded": false,
                 })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let cube_count = model.cubes().len();
@@ -167,4 +176,364 @@ async fn server_info(State(state): State<ControlState>, headers: HeaderMap) -> R
         "cube_count": state.app.model_snapshot().cubes().len(),
     }))
     .into_response()
+}
+
+/// Default page size for `GET /logs/queries`; the desktop UI shows this many.
+const DEFAULT_PAGE_SIZE: usize = 50;
+/// Upper bound a client may request. A log reader is not a bulk export.
+const MAX_PAGE_SIZE: usize = 200;
+/// Offset cap, so `page * page_size` cannot overflow or walk forever.
+const MAX_PAGE: usize = 10_000;
+
+/// The status spellings accepted by `?status=` (the API's snake_case names).
+const STATUS_NAMES: [&str; 4] = ["success", "error", "cancelled", "governor_rejected"];
+
+/// `GET /logs/queries?search=&status=&cube=&user=&from=&to=&page=&page_size=`.
+///
+/// Newest first, one page at a time. `total` is the count before paging, so the
+/// client can render "page 2 of 7" without fetching everything.
+async fn list_queries(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let filter = match filter_from(&params) {
+        Ok(filter) => filter,
+        Err(message) => return bad_request(message),
+    };
+    let page = match state.app.query_log().query_page(&filter).await {
+        Ok(page) => page,
+        Err(e) => return sink_failure(e),
+    };
+
+    let has_prev = page.page > 0 && page.total > 0;
+    let has_next = page.page.saturating_add(1).saturating_mul(page.page_size) < page.total;
+
+    Json(json!({
+        "entries": page.entries,
+        "total": page.total,
+        "page": page.page,
+        "page_size": page.page_size,
+        "has_next": has_next,
+        "has_prev": has_prev,
+    }))
+    .into_response()
+}
+
+/// `DELETE /logs/queries?older_than_days=N` or `?all=true`.
+///
+/// A bare `DELETE` is rejected: "delete everything" must be said explicitly.
+async fn purge_queries(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let scope = match purge_scope(&params) {
+        Ok(scope) => scope,
+        Err(message) => return bad_request(message),
+    };
+    let cutoff = match scope {
+        // Exclusive cutoff, computed server-side from the server's clock.
+        PurgeScope::OlderThan(days) => Some(Utc::now() - Duration::days(days)),
+        PurgeScope::All => None,
+    };
+    match state.app.query_log().purge(cutoff).await {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => sink_failure(e),
+    }
+}
+
+/// What a `DELETE` is allowed to remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PurgeScope {
+    OlderThan(i64),
+    All,
+}
+
+/// Build a [`QueryFilter`] from the query string, rejecting anything unclear.
+///
+/// Every message names the offending parameter and the accepted form: a 400
+/// that says "invalid request" makes the client guess.
+fn filter_from(params: &HashMap<String, String>) -> Result<QueryFilter, String> {
+    let text = |key: &str| {
+        params
+            .get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+
+    let status = match text("status") {
+        Some(raw) => Some(parse_status(&raw)?),
+        None => None,
+    };
+    let user_id = match text("user") {
+        Some(raw) => Some(
+            uuid::Uuid::parse_str(&raw)
+                .map_err(|e| format!("user must be a UUID (got '{raw}'): {e}"))?,
+        ),
+        None => None,
+    };
+
+    let filter = QueryFilter {
+        search: text("search"),
+        status,
+        cube: text("cube"),
+        user_id,
+        from: parse_time(params, "from")?,
+        to: parse_time(params, "to")?,
+        page: parse_bounded(params, "page", 0, 0, MAX_PAGE)?,
+        page_size: parse_bounded(params, "page_size", DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)?,
+    };
+
+    if let (Some(from), Some(to)) = (filter.from, filter.to) {
+        if from > to {
+            return Err(format!(
+                "from ({}) must not be after to ({})",
+                from.to_rfc3339(),
+                to.to_rfc3339()
+            ));
+        }
+    }
+    Ok(filter)
+}
+
+/// Parse an optional unsigned integer with an inclusive range.
+fn parse_bounded(
+    params: &HashMap<String, String>,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, String> {
+    let raw = match params.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        Some(raw) => raw,
+        None => return Ok(default),
+    };
+    match raw.parse::<usize>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{key} must be an integer in {min}..={max} (got '{raw}')"
+        )),
+    }
+}
+
+/// Parse `?status=` into the one enum every sink agrees on.
+fn parse_status(raw: &str) -> Result<QueryStatus, String> {
+    QueryStatus::parse(raw).ok_or_else(|| {
+        format!(
+            "unknown status '{raw}'; expected one of {}",
+            STATUS_NAMES.join(", ")
+        )
+    })
+}
+
+/// Parse an optional RFC 3339 timestamp (`from`/`to`).
+fn parse_time(
+    params: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<DateTime<Utc>>, String> {
+    let raw = match params.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        Some(raw) => raw,
+        None => return Ok(None),
+    };
+    DateTime::parse_from_rfc3339(raw)
+        .map(|d| Some(d.with_timezone(&Utc)))
+        .map_err(|e| format!("{key} must be an RFC 3339 timestamp (got '{raw}'): {e}"))
+}
+
+/// Decide what a `DELETE /logs/queries` removes.
+///
+/// `older_than_days=0` is rejected rather than treated as "everything": that
+/// would make a typo destructive, and `all=true` already says it deliberately.
+fn purge_scope(params: &HashMap<String, String>) -> Result<PurgeScope, String> {
+    let days = params
+        .get("older_than_days")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty());
+    let all = matches!(
+        params
+            .get("all")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("true") | Some("1") | Some("yes")
+    );
+
+    match (days, all) {
+        (Some(_), true) => Err("use either older_than_days=N or all=true, not both".to_string()),
+        (None, true) => Ok(PurgeScope::All),
+        (None, false) => {
+            Err("specify older_than_days=N or all=true (a bare DELETE purges nothing)".to_string())
+        }
+        (Some(raw), false) => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(PurgeScope::OlderThan)
+            .ok_or_else(|| format!("older_than_days must be a positive integer (got '{raw}')")),
+    }
+}
+
+/// A 400 whose body names the problem.
+fn bad_request(message: String) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
+/// Translate a sink failure into a truthful status.
+///
+/// `Unsupported` is a property of the selected store (the Postgres sink has no
+/// query-log reader yet), not a server fault, so it becomes 501 rather than a
+/// 500 that would read as a bug in this handler.
+fn sink_failure(err: rolap_audit::Error) -> Response {
+    let status = match err {
+        rolap_audit::Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+        rolap_audit::Error::Sink(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    tracing::warn!(target: "control", error = %err, "query log request failed");
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn page_size_is_bounded_and_explains_the_range() {
+        assert_eq!(
+            parse_bounded(&params(&[]), "page_size", 50, 1, 200).unwrap(),
+            50,
+            "the desktop default when the client says nothing"
+        );
+        assert_eq!(
+            parse_bounded(&params(&[("page_size", " 200 ")]), "page_size", 50, 1, 200).unwrap(),
+            200,
+            "whitespace-trimmed, inclusive upper bound"
+        );
+
+        for bad in ["0", "201", "abc", "-1", "1.5"] {
+            let err = parse_bounded(&params(&[("page_size", bad)]), "page_size", 50, 1, 200)
+                .expect_err("must reject");
+            assert!(
+                err.contains("1..=200") && err.contains(bad),
+                "message names the range and the value: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_is_zero_based_and_cannot_overflow() {
+        assert_eq!(
+            parse_bounded(&params(&[]), "page", 0, 0, MAX_PAGE).unwrap(),
+            0
+        );
+        assert!(parse_bounded(&params(&[("page", "abc")]), "page", 0, 0, MAX_PAGE).is_err());
+        assert!(
+            parse_bounded(&params(&[("page", "10001")]), "page", 0, 0, MAX_PAGE).is_err(),
+            "a page far past the data is a client bug, not a request to scan forever"
+        );
+    }
+
+    #[test]
+    fn status_accepts_only_the_snake_case_names() {
+        assert_eq!(parse_status("success").unwrap(), QueryStatus::Success);
+        assert_eq!(
+            parse_status("governor_rejected").unwrap(),
+            QueryStatus::GovernorRejected
+        );
+        let err = parse_status("exploded").expect_err("unknown status");
+        for name in STATUS_NAMES {
+            assert!(err.contains(name), "{name} listed in: {err}");
+        }
+        assert!(parse_status("Success").is_err(), "case is exact");
+    }
+
+    #[test]
+    fn times_must_be_rfc3339_and_ranges_must_be_ordered() {
+        let ok = filter_from(&params(&[
+            ("from", "2026-11-01T00:00:00Z"),
+            ("to", "2026-11-09T00:00:00+00:00"),
+        ]))
+        .expect("valid range");
+        assert!(ok.from.is_some() && ok.to.is_some());
+
+        let bad = filter_from(&params(&[("from", "not-a-date")])).expect_err("bad timestamp");
+        assert!(bad.contains("from") && bad.contains("not-a-date"), "{bad}");
+
+        let inverted = filter_from(&params(&[
+            ("from", "2026-11-09T00:00:00Z"),
+            ("to", "2026-11-01T00:00:00Z"),
+        ]))
+        .expect_err("inverted range");
+        assert!(inverted.contains("must not be after"), "{inverted}");
+    }
+
+    #[test]
+    fn filters_are_optional_and_trimmed() {
+        let empty = filter_from(&params(&[("search", "   "), ("cube", "")])).expect("blank");
+        assert!(empty.search.is_none(), "whitespace is not a search term");
+        assert!(empty.cube.is_none());
+        assert_eq!(empty.page, 0);
+        assert_eq!(empty.page_size, DEFAULT_PAGE_SIZE);
+
+        let filled = filter_from(&params(&[
+            ("search", " brand "),
+            ("cube", "Sales"),
+            ("status", "error"),
+        ]))
+        .expect("filled");
+        assert_eq!(filled.search.as_deref(), Some("brand"));
+        assert_eq!(filled.cube.as_deref(), Some("Sales"));
+        assert_eq!(filled.status, Some(QueryStatus::Error));
+
+        let by_user = filter_from(&params(&[("user", "9f4c1a2e-6b7d-4c3e-9a10-2d5e8f7c1b3a")]))
+            .expect("uuid");
+        assert!(by_user.user_id.is_some());
+
+        let bad_user = filter_from(&params(&[("user", "nobody")])).expect_err("not a uuid");
+        assert!(bad_user.contains("UUID"), "{bad_user}");
+    }
+
+    #[test]
+    fn purge_requires_an_explicit_scope() {
+        assert_eq!(
+            purge_scope(&params(&[("older_than_days", "30")])).unwrap(),
+            PurgeScope::OlderThan(30)
+        );
+        assert_eq!(
+            purge_scope(&params(&[("all", "true")])).unwrap(),
+            PurgeScope::All
+        );
+        assert_eq!(
+            purge_scope(&params(&[("all", "TRUE")])).unwrap(),
+            PurgeScope::All,
+            "case-insensitive boolean"
+        );
+
+        for bad in ["0", "-5", "abc"] {
+            let err = purge_scope(&params(&[("older_than_days", bad)])).expect_err("rejected");
+            assert!(err.contains("positive integer"), "{err}");
+        }
+
+        let bare = purge_scope(&params(&[])).expect_err("bare DELETE");
+        assert!(
+            bare.contains("older_than_days") && bare.contains("all=true"),
+            "names both forms: {bare}"
+        );
+
+        let both = purge_scope(&params(&[("older_than_days", "30"), ("all", "true")]))
+            .expect_err("ambiguous");
+        assert!(both.contains("not both"), "{both}");
+    }
 }

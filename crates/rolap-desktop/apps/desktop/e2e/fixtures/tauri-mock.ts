@@ -75,6 +75,49 @@ export const RESPONSES: Record<string, unknown> = {
   },
   set_log_dir: { dir: 'C:/Users/test/OlapAssistant/logs' },
 
+  // --- server query history -------------------------------------------------
+  // What `GET /logs/queries` returns for the Queries tab. Two rows so a journey
+  // can assert both the successful path (SQL present) and the failed one
+  // ("No SQL generated", error text).
+  query_history: {
+    entries: [
+      {
+        request_id: '8f6c2a51-6f0e-4b1d-9f0a-1c2d3e4f5a6b',
+        user_id: '11111111-2222-3333-4444-555555555555',
+        tenant_id: null,
+        cube: 'Sales',
+        mdx_text: 'SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]',
+        compiled_sql: 'SELECT sum(unit_sales) FROM sales_fact',
+        backend: 'clickhouse',
+        started_at: '2026-11-09T09:00:00+00:00',
+        duration_ms: 12,
+        row_count: 40,
+        status: 'success',
+        error_message: null,
+      },
+      {
+        request_id: '9a7d3b62-7a0f-4c2e-8b1c-2d3e4f5a6b7c',
+        user_id: '11111111-2222-3333-4444-555555555555',
+        tenant_id: null,
+        cube: 'Inventory',
+        mdx_text: 'SELECT [Measures].[Units] ON COLUMNS FROM [Inventory]',
+        compiled_sql: null,
+        backend: null,
+        started_at: '2026-11-09T09:01:00+00:00',
+        duration_ms: 3,
+        row_count: null,
+        status: 'error',
+        error_message: "unknown member 'Nope'",
+      },
+    ],
+    total: 2,
+    page: 0,
+    page_size: 50,
+    has_next: false,
+    has_prev: false,
+  },
+  purge_query_history: { deleted: 2 },
+
   // --- server endpoint ------------------------------------------------------
   // Persists the URL and, when supplied, the control-plane credentials. Note it
   // echoes no password back: the command returns only `{ success }`, so nothing

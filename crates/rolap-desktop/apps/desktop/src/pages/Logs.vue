@@ -2,21 +2,32 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import {
   Bug, RefreshCw, Copy, Check, ChevronLeft, ChevronRight, FolderOpen,
-  XCircle, AlertTriangle, Info, RotateCcw, AlertCircle,
+  XCircle, AlertTriangle, Info, RotateCcw, AlertCircle, Trash2, Database,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
 import { useLogStore, type LogEntry } from '@/stores/logs'
+import { useQueryLogStore } from '@/stores/queryLog'
+import { QUERY_STATUS_OPTIONS, queryStatusLabel, type QueryStatusName } from '@/lib/queryLog'
 import { useToast } from '@/composables/useToast'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
 const store = useLogStore()
+const queryStore = useQueryLogStore()
 const toast = useToast()
 const expanded = ref<Set<string>>(new Set())
+const expandedQueries = ref<Set<string>>(new Set())
 const copied = ref<string | null>(null)
 const dirInput = ref('')
 const savingDir = ref(false)
+
+/** Which half of the page is showing. */
+const tab = ref<'app' | 'queries'>('app')
+
+/** Nothing is deleted until the dialog's confirm button is pressed. */
+const purgeOpen = ref(false)
+const purgeChoice = ref<'30' | '90' | 'all'>('30')
 
 const LEVELS = [
   { value: 'problems', label: 'Errors + warnings' },
@@ -34,6 +45,14 @@ const totalPages = computed(() => {
   return Math.max(1, Math.ceil(p.total / p.pageSize))
 })
 
+const queryEntries = computed(() => queryStore.page?.entries ?? [])
+const queryTotal = computed(() => queryStore.page?.total ?? 0)
+const queryTotalPages = computed(() => {
+  const p = queryStore.page
+  if (!p || p.pageSize <= 0) return 1
+  return Math.max(1, Math.ceil(p.total / p.pageSize))
+})
+
 const iconFor = (level: string) => {
   if (level === 'error') return XCircle
   if (level === 'warn' || level === 'warning') return AlertTriangle
@@ -44,13 +63,27 @@ const colorFor = (level: string) => {
   if (level === 'warn' || level === 'warning') return 'text-warning'
   return 'text-muted-foreground'
 }
+const statusClass = (status: string) => {
+  if (status === 'success') return 'text-success'
+  if (status === 'error') return 'text-destructive'
+  if (status === 'governor_rejected') return 'text-warning'
+  return 'text-muted-foreground'
+}
 const timeOf = (ts: string) => (ts ? ts.replace('T', ' ').replace('Z', '') : '')
+const firstLine = (text: string) => text.split('\n')[0] ?? ''
 
 const toggle = (id: string) => {
   const next = new Set(expanded.value)
   if (next.has(id)) next.delete(id)
   else next.add(id)
   expanded.value = next
+}
+
+const toggleQuery = (id: string) => {
+  const next = new Set(expandedQueries.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedQueries.value = next
 }
 
 const copyEntry = async (entry: LogEntry) => {
@@ -72,6 +105,42 @@ const saveDir = async () => {
   }
 }
 
+const selectTab = (next: 'app' | 'queries') => {
+  tab.value = next
+  // Lazy: the query log is a server round trip, and most visits are here for
+  // the local app log.
+  if (next === 'queries' && !queryStore.page && !queryStore.loading) {
+    void queryStore.load(0)
+  }
+  syncBreadcrumbs()
+}
+
+const refresh = () => {
+  if (tab.value === 'app') return store.load(store.currentPage)
+  return queryStore.load(queryStore.currentPage)
+}
+
+const openPurge = () => {
+  if (queryTotal.value === 0) return
+  purgeOpen.value = true
+}
+
+const confirmPurge = async () => {
+  try {
+    const deleted = await queryStore.purge(
+      purgeChoice.value === 'all'
+        ? { all: true }
+        : { olderThanDays: Number(purgeChoice.value) },
+    )
+    purgeOpen.value = false
+    toast.success(`Deleted ${deleted} queries`)
+  } catch (e: any) {
+    // The dialog stays open on failure: the server refused for a reason the
+    // user may be able to fix (credentials, an unreachable server).
+    toast.error(String(e?.message ?? e))
+  }
+}
+
 onMounted(async () => {
   await store.load(0)
   const s = await store.loadSettings()
@@ -80,7 +149,7 @@ onMounted(async () => {
 })
 
 /**
- * `Errors & Logs > <level> > Page N`.
+ * `Errors & Logs > <source> > <level or page>`.
  *
  * The filter and the page are in the trail because they are the two things that
  * decide what the table below contains, and both are easy to lose track of: the
@@ -90,6 +159,17 @@ onMounted(async () => {
 const { setBreadcrumbs } = useBreadcrumbs()
 
 function syncBreadcrumbs() {
+  if (tab.value === 'queries') {
+    const total = queryStore.page?.total ?? 0
+    const size = queryStore.page?.pageSize ?? queryStore.pageSize
+    const pages = Math.max(1, Math.ceil(total / size))
+    setBreadcrumbs([
+      { label: 'Errors & Logs', to: '/logs' },
+      { label: 'Queries' },
+      { label: `Page ${queryStore.currentPage + 1} of ${pages}` },
+    ])
+    return
+  }
   const level = LEVELS.find((l) => l.value === store.level)?.label ?? store.level
   const total = store.page?.total ?? 0
   const size = store.page?.pageSize ?? store.pageSize ?? 50
@@ -102,7 +182,15 @@ function syncBreadcrumbs() {
 }
 
 watch(
-  () => [store.level, store.currentPage, store.page?.total, store.search] as const,
+  () => [
+    tab.value,
+    store.level,
+    store.currentPage,
+    store.page?.total,
+    store.search,
+    queryStore.currentPage,
+    queryStore.page?.total,
+  ] as const,
   syncBreadcrumbs,
 )
 </script>
@@ -114,178 +202,415 @@ watch(
         <h1 class="flex items-center gap-2 text-lg font-semibold tracking-tight">
           <Bug class="h-5 w-5" /> Errors &amp; Logs
         </h1>
-        <p class="text-sm text-muted-foreground">
+        <p v-if="tab === 'app'" class="text-sm text-muted-foreground">
           {{ store.page?.logDir }} · {{ store.page?.files?.join(', ') || 'no log file yet' }}
+        </p>
+        <p v-else class="text-sm text-muted-foreground">
+          Recorded by rolap-server on every XMLA execute · newest first
         </p>
       </div>
       <div class="flex items-center gap-2">
-        <span class="text-xs text-muted-foreground">
+        <span v-if="tab === 'app'" class="text-xs text-muted-foreground">
           {{ store.errorCount }} errors · {{ (store.page?.warnCount ?? 0) }} warnings
         </span>
-        <Button variant="outline" size="sm" class="h-8 px-2 text-xs" @click="store.load(store.currentPage)">
-          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': store.loading }" /> Refresh
+        <span v-else class="text-xs text-muted-foreground">
+          {{ queryTotal }} queries recorded
+        </span>
+        <Button variant="outline" size="sm" class="h-8 px-2 text-xs" @click="refresh">
+          <RefreshCw
+            class="mr-1 h-3.5 w-3.5"
+            :class="{ 'animate-spin': tab === 'app' ? store.loading : queryStore.loading }"
+          /> Refresh
         </Button>
       </div>
     </div>
 
-    <Card class="p-3">
-      <div class="flex items-end gap-3 flex-wrap">
-        <div>
-          <label class="text-xs font-medium mb-1 block">Level</label>
-          <select
-            :value="store.level"
-            class="h-8 rounded border bg-background px-2 text-xs"
-            @change="store.setLevel(($event.target as HTMLSelectElement).value)"
-          >
-            <option v-for="l in LEVELS" :key="l.value" :value="l.value">{{ l.label }}</option>
-          </select>
+    <!--
+      Two different logs, and the distinction is the whole point: the app log
+      only knows about this client process, while a query issued by Excel or
+      Power Query runs inside rolap-server and is recorded in `query_log`.
+    -->
+    <div
+      class="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
+      role="tablist"
+      aria-label="Log source"
+    >
+      <button
+        role="tab"
+        :aria-selected="tab === 'app'"
+        class="inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors"
+        :class="tab === 'app' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+        @click="selectTab('app')"
+      >
+        <Bug class="h-3.5 w-3.5" /> App log
+      </button>
+      <button
+        role="tab"
+        :aria-selected="tab === 'queries'"
+        class="inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors"
+        :class="tab === 'queries' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+        @click="selectTab('queries')"
+      >
+        <Database class="h-3.5 w-3.5" /> Queries
+      </button>
+    </div>
+
+    <template v-if="tab === 'app'">
+      <Card class="p-3">
+        <div class="flex items-end gap-3 flex-wrap">
+          <div>
+            <label class="text-xs font-medium mb-1 block">Level</label>
+            <select
+              :value="store.level"
+              class="h-8 rounded border bg-background px-2 text-xs"
+              @change="store.setLevel(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="l in LEVELS" :key="l.value" :value="l.value">{{ l.label }}</option>
+            </select>
+          </div>
+          <div class="flex-1 min-w-[14rem]">
+            <label class="text-xs font-medium mb-1 block">Filter</label>
+            <Input
+              :model-value="store.search"
+              class="h-8 text-xs"
+              placeholder="message, module or field"
+              @update:model-value="store.setSearch(String($event ?? ''))"
+            />
+          </div>
+          <div class="min-w-[20rem]">
+            <label class="text-xs font-medium mb-1 block">Log folder</label>
+            <div class="flex items-center gap-1">
+              <Input v-model="dirInput" class="h-8 text-xs font-mono" placeholder="<project>\logs" />
+              <Button
+                variant="outline"
+                size="icon"
+                class="h-8 w-8"
+                title="Use the project folder (logs/)"
+                @click="dirInput = store.settings?.projectLogDir ?? store.settings?.configuredDir ?? ''"
+              >
+                <FolderOpen class="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="outline"
+                size="icon"
+                class="h-8 w-8"
+                :title="`Use the ${store.settings?.tempDirSource ?? '%TEMP%'} fallback`"
+                @click="dirInput = store.settings?.tempDir ?? ''"
+              >
+                <RotateCcw class="h-3.5 w-3.5" />
+              </Button>
+              <Button size="sm" class="h-8 px-2 text-xs" :disabled="savingDir" @click="saveDir">
+                Save
+              </Button>
+            </div>
+            <p v-if="store.settings?.projectRoot" class="mt-1 text-[10px] text-muted-foreground">
+              Project folder: {{ store.settings.projectRoot }} · logs default to
+              <span class="font-mono">{{ store.settings.projectLogDir }}</span>
+            </p>
+            <p v-else class="mt-1 text-[10px] text-muted-foreground">
+              No project folder set — falling back to
+              <span class="font-mono">{{ store.settings?.tempDirSource }} → {{ store.settings?.tempDir }}</span>
+            </p>
+          </div>
         </div>
-        <div class="flex-1 min-w-[14rem]">
-          <label class="text-xs font-medium mb-1 block">Filter</label>
-          <Input
-            :model-value="store.search"
-            class="h-8 text-xs"
-            placeholder="message, module or field"
-            @update:model-value="store.setSearch(String($event ?? ''))"
-          />
+      </Card>
+
+      <Card>
+        <!--
+          A failed read is stated plainly. Without this the table below renders
+          empty and the empty state reads "No entries match the current filter",
+          which on the page whose whole job is diagnosis says "no problems" when
+          the truth is "I could not look".
+        -->
+        <div
+          v-if="store.loadError"
+          class="flex items-start gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>Could not read the log: {{ store.loadError }}</span>
         </div>
-        <div class="min-w-[20rem]">
-          <label class="text-xs font-medium mb-1 block">Log folder</label>
+        <table class="w-full text-xs">
+          <thead class="bg-muted/40">
+            <tr class="text-left">
+              <th class="w-[11rem] px-3 py-2 font-medium">Timestamp</th>
+              <th class="w-[5rem] px-2 py-2 font-medium">Level</th>
+              <th class="w-[11rem] px-2 py-2 font-medium">Module</th>
+              <th class="px-2 py-2 font-medium">Message</th>
+              <th class="w-10 px-2 py-2"></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="e in entries"
+              :key="e.id"
+              class="border-t align-top hover:bg-accent/40 cursor-pointer"
+              @click="toggle(e.id)"
+            >
+              <td class="px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                {{ timeOf(e.timestamp) }}
+              </td>
+              <td class="px-2 py-2">
+                <span class="inline-flex items-center gap-1 uppercase" :class="colorFor(e.level)">
+                  <component :is="iconFor(e.level)" class="h-3 w-3" />
+                  {{ e.level }}
+                </span>
+              </td>
+              <td class="px-2 py-2 font-mono text-[11px] text-muted-foreground truncate" :title="e.target">
+                {{ e.target }}
+              </td>
+              <td class="px-2 py-2">
+                <div>{{ e.message }}</div>
+                <pre
+                  v-if="expanded.has(e.id)"
+                  class="mt-2 max-h-72 overflow-auto rounded bg-muted/60 p-2 font-mono text-[10px] leading-relaxed"
+                >{{ e.raw }}</pre>
+                <div v-else-if="e.extra" class="text-[10px] text-muted-foreground">{{ e.extra }}</div>
+              </td>
+              <td class="px-2 py-2">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  class="h-7 w-7"
+                  :title="copied === e.id ? 'Copied' : 'Copy raw JSON'"
+                  @click.stop="copyEntry(e)"
+                >
+                  <Check v-if="copied === e.id" class="h-3.5 w-3.5 text-success" />
+                  <Copy v-else class="h-3.5 w-3.5" />
+                </Button>
+              </td>
+            </tr>
+            <tr v-if="!entries.length">
+              <td colspan="5" class="px-3 py-12 text-center text-muted-foreground">
+                No entries match the current filter.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="flex items-center justify-between border-t px-3 py-2 text-xs text-muted-foreground">
+          <span>
+            Page {{ (store.page?.page ?? 0) + 1 }} of {{ totalPages }} · {{ store.page?.total ?? 0 }} entries
+          </span>
           <div class="flex items-center gap-1">
-            <Input v-model="dirInput" class="h-8 text-xs font-mono" placeholder="<project>\logs" />
             <Button
               variant="outline"
               size="icon"
               class="h-8 w-8"
-              title="Use the project folder (logs/)"
-              @click="dirInput = store.settings?.projectLogDir ?? store.settings?.configuredDir ?? ''"
+              :disabled="!store.page?.hasPrev || store.loading"
+              title="Previous page"
+              @click="store.prev()"
             >
-              <FolderOpen class="h-3.5 w-3.5" />
+              <ChevronLeft class="h-4 w-4" />
             </Button>
             <Button
               variant="outline"
               size="icon"
               class="h-8 w-8"
-              :title="`Use the ${store.settings?.tempDirSource ?? '%TEMP%'} fallback`"
-              @click="dirInput = store.settings?.tempDir ?? ''"
+              :disabled="!store.page?.hasNext || store.loading"
+              title="Next page"
+              @click="store.next()"
             >
-              <RotateCcw class="h-3.5 w-3.5" />
-            </Button>
-            <Button size="sm" class="h-8 px-2 text-xs" :disabled="savingDir" @click="saveDir">
-              Save
+              <ChevronRight class="h-4 w-4" />
             </Button>
           </div>
-          <p v-if="store.settings?.projectRoot" class="mt-1 text-[10px] text-muted-foreground">
-            Project folder: {{ store.settings.projectRoot }} · logs default to
-            <span class="font-mono">{{ store.settings.projectLogDir }}</span>
-          </p>
-          <p v-else class="mt-1 text-[10px] text-muted-foreground">
-            No project folder set — falling back to
-            <span class="font-mono">{{ store.settings?.tempDirSource }} → {{ store.settings?.tempDir }}</span>
-          </p>
         </div>
-      </div>
-    </Card>
+      </Card>
+    </template>
 
-    <Card>
-      <!--
-        A failed read is stated plainly. Without this the table below renders
-        empty and the empty state reads "No entries match the current filter",
-        which on the page whose whole job is diagnosis says "no problems" when
-        the truth is "I could not look".
-      -->
+    <template v-else>
+      <Card class="p-3">
+        <div class="flex items-end gap-3 flex-wrap">
+          <div class="flex-1 min-w-[16rem]">
+            <label class="text-xs font-medium mb-1 block" for="query-search">Search queries</label>
+            <Input
+              id="query-search"
+              :model-value="queryStore.search"
+              class="h-8 text-xs"
+              placeholder="MDX, generated SQL, cube or error"
+              @update:model-value="queryStore.setSearch(String($event ?? ''))"
+            />
+          </div>
+          <div>
+            <label class="text-xs font-medium mb-1 block" for="query-status">Status</label>
+            <select
+              id="query-status"
+              :value="queryStore.status"
+              class="h-8 rounded border bg-background px-2 text-xs"
+              @change="queryStore.setStatus(($event.target as HTMLSelectElement).value as '' | QueryStatusName)"
+            >
+              <option v-for="option in QUERY_STATUS_OPTIONS" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+          </div>
+          <div class="ml-auto flex items-center gap-2">
+            <Button
+              variant="destructive"
+              size="sm"
+              class="h-8 px-2 text-xs"
+              :disabled="queryTotal === 0 || queryStore.purging"
+              title="Purge queries"
+              @click="openPurge"
+            >
+              <Trash2 class="mr-1 h-3.5 w-3.5" /> Purge queries
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      <Card>
+        <div
+          v-if="queryStore.loadError"
+          class="flex items-start gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>Could not load query history: {{ queryStore.loadError }}</span>
+        </div>
+        <table class="w-full text-xs">
+          <thead class="bg-muted/40">
+            <tr class="text-left">
+              <th class="w-[11rem] px-3 py-2 font-medium">Started</th>
+              <th class="w-[8rem] px-2 py-2 font-medium">Status</th>
+              <th class="w-[6rem] px-2 py-2 font-medium">Duration</th>
+              <th class="w-[5rem] px-2 py-2 font-medium">Rows</th>
+              <th class="w-[10rem] px-2 py-2 font-medium">Cube</th>
+              <th class="px-2 py-2 font-medium">MDX</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="q in queryEntries"
+              :key="q.requestId"
+              class="border-t align-top hover:bg-accent/40 cursor-pointer"
+              @click="toggleQuery(q.requestId)"
+            >
+              <td class="px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                {{ timeOf(q.startedAt) }}
+              </td>
+              <td class="px-2 py-2">
+                <span class="inline-flex items-center gap-1" :class="statusClass(q.status)">
+                  {{ queryStatusLabel(q.status) }}
+                </span>
+              </td>
+              <td class="px-2 py-2 font-mono text-[11px] text-muted-foreground">
+                {{ q.durationMs == null ? '—' : `${q.durationMs} ms` }}
+              </td>
+              <td class="px-2 py-2 font-mono text-[11px] text-muted-foreground">
+                {{ q.rowCount ?? '—' }}
+              </td>
+              <td class="px-2 py-2 truncate" :title="q.cube">{{ q.cube }}</td>
+              <td class="px-2 py-2">
+                <div class="truncate font-mono text-[11px]" :title="q.mdxText">{{ firstLine(q.mdxText) }}</div>
+                <div v-if="expandedQueries.has(q.requestId)" class="mt-2 space-y-2">
+                  <div>
+                    <div class="text-[10px] uppercase tracking-wide text-muted-foreground">MDX</div>
+                    <pre class="mt-1 max-h-56 overflow-auto rounded bg-muted/60 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap">{{ q.mdxText }}</pre>
+                  </div>
+                  <div>
+                    <div class="text-[10px] uppercase tracking-wide text-muted-foreground">Generated SQL</div>
+                    <pre
+                      v-if="q.compiledSql"
+                      class="mt-1 max-h-56 overflow-auto rounded bg-muted/60 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap"
+                    >{{ q.compiledSql }}</pre>
+                    <!-- A query can fail during MDX parse, before SQL exists. -->
+                    <p v-else class="mt-1 text-[11px] italic text-muted-foreground">No SQL generated</p>
+                  </div>
+                  <div v-if="q.errorMessage">
+                    <div class="text-[10px] uppercase tracking-wide text-muted-foreground">Error</div>
+                    <p class="mt-1 text-[11px] text-destructive">{{ q.errorMessage }}</p>
+                  </div>
+                  <div class="text-[10px] text-muted-foreground">
+                    Request <span class="font-mono">{{ q.requestId }}</span> · user
+                    <span class="font-mono">{{ q.userId }}</span>
+                    <template v-if="q.backend"> · {{ q.backend }}</template>
+                  </div>
+                </div>
+              </td>
+            </tr>
+            <!--
+              An empty state is only truthful when the read succeeded. With an
+              error banner above, "No queries recorded yet" would claim the
+              server has no rows when the truth is that it was never reached.
+            -->
+            <tr v-if="!queryEntries.length && !queryStore.loadError">
+              <td colspan="6" class="px-3 py-12 text-center text-muted-foreground">
+                {{ queryStore.search || queryStore.status ? 'No queries match the current filter.' : 'No queries recorded yet.' }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="flex items-center justify-between border-t px-3 py-2 text-xs text-muted-foreground">
+          <span>
+            Page {{ (queryStore.page?.page ?? 0) + 1 }} of {{ queryTotalPages }} · {{ queryTotal }} queries
+          </span>
+          <div class="flex items-center gap-1">
+            <Button
+              variant="outline"
+              size="icon"
+              class="h-8 w-8"
+              :disabled="!queryStore.page?.hasPrev || queryStore.loading"
+              title="Previous query page"
+              @click="queryStore.prev()"
+            >
+              <ChevronLeft class="h-4 w-4" />
+            </Button>
+            <Button
+              variant="outline"
+              size="icon"
+              class="h-8 w-8"
+              :disabled="!queryStore.page?.hasNext || queryStore.loading"
+              title="Next query page"
+              @click="queryStore.next()"
+            >
+              <ChevronRight class="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+      </Card>
+    </template>
+
+    <!--
+      Cleanup is destructive and irreversible, so it is behind an explicit
+      dialog with a stated scope. "Everything" is its own choice rather than a
+      "0 days" the user could reach by clearing a number field.
+    -->
+    <div
+      v-if="purgeOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      @click.self="purgeOpen = false"
+    >
       <div
-        v-if="store.loadError"
-        class="flex items-start gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Purge queries"
+        class="w-full max-w-sm rounded-lg border bg-background p-4 shadow-lg"
       >
-        <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-        <span>Could not read the log: {{ store.loadError }}</span>
-      </div>
-      <table class="w-full text-xs">
-        <thead class="bg-muted/40">
-          <tr class="text-left">
-            <th class="w-[11rem] px-3 py-2 font-medium">Timestamp</th>
-            <th class="w-[5rem] px-2 py-2 font-medium">Level</th>
-            <th class="w-[11rem] px-2 py-2 font-medium">Module</th>
-            <th class="px-2 py-2 font-medium">Message</th>
-            <th class="w-10 px-2 py-2"></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr
-            v-for="e in entries"
-            :key="e.id"
-            class="border-t align-top hover:bg-accent/40 cursor-pointer"
-            @click="toggle(e.id)"
-          >
-            <td class="px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
-              {{ timeOf(e.timestamp) }}
-            </td>
-            <td class="px-2 py-2">
-              <span class="inline-flex items-center gap-1 uppercase" :class="colorFor(e.level)">
-                <component :is="iconFor(e.level)" class="h-3 w-3" />
-                {{ e.level }}
-              </span>
-            </td>
-            <td class="px-2 py-2 font-mono text-[11px] text-muted-foreground truncate" :title="e.target">
-              {{ e.target }}
-            </td>
-            <td class="px-2 py-2">
-              <div>{{ e.message }}</div>
-              <pre
-                v-if="expanded.has(e.id)"
-                class="mt-2 max-h-72 overflow-auto rounded bg-muted/60 p-2 font-mono text-[10px] leading-relaxed"
-              >{{ e.raw }}</pre>
-              <div v-else-if="e.extra" class="text-[10px] text-muted-foreground">{{ e.extra }}</div>
-            </td>
-            <td class="px-2 py-2">
-              <Button
-                variant="ghost"
-                size="icon"
-                class="h-7 w-7"
-                :title="copied === e.id ? 'Copied' : 'Copy raw JSON'"
-                @click.stop="copyEntry(e)"
-              >
-                <Check v-if="copied === e.id" class="h-3.5 w-3.5 text-success" />
-                <Copy v-else class="h-3.5 w-3.5" />
-              </Button>
-            </td>
-          </tr>
-          <tr v-if="!entries.length">
-            <td colspan="5" class="px-3 py-12 text-center text-muted-foreground">
-              No entries match the current filter.
-            </td>
-          </tr>
-        </tbody>
-      </table>
-
-      <div class="flex items-center justify-between border-t px-3 py-2 text-xs text-muted-foreground">
-        <span>
-          Page {{ (store.page?.page ?? 0) + 1 }} of {{ totalPages }} · {{ store.page?.total ?? 0 }} entries
-        </span>
-        <div class="flex items-center gap-1">
-          <Button
-            variant="outline"
-            size="icon"
-            class="h-8 w-8"
-            :disabled="!store.page?.hasPrev || store.loading"
-            title="Previous page"
-            @click="store.prev()"
-          >
-            <ChevronLeft class="h-4 w-4" />
-          </Button>
-          <Button
-            variant="outline"
-            size="icon"
-            class="h-8 w-8"
-            :disabled="!store.page?.hasNext || store.loading"
-            title="Next page"
-            @click="store.next()"
-          >
-            <ChevronRight class="h-4 w-4" />
+        <h2 class="text-sm font-semibold">Purge query history</h2>
+        <p class="mt-1 text-xs text-muted-foreground">
+          This permanently deletes rows from the server's query log. It cannot be undone.
+        </p>
+        <div class="mt-3 space-y-2 text-xs">
+          <label class="flex items-center gap-2">
+            <input v-model="purgeChoice" type="radio" value="30" />
+            Older than 30 days
+          </label>
+          <label class="flex items-center gap-2">
+            <input v-model="purgeChoice" type="radio" value="90" />
+            Older than 90 days
+          </label>
+          <label class="flex items-center gap-2">
+            <input v-model="purgeChoice" type="radio" value="all" />
+            Everything
+          </label>
+        </div>
+        <div class="mt-4 flex justify-end gap-2">
+          <Button variant="outline" size="sm" @click="purgeOpen = false">Cancel</Button>
+          <Button variant="destructive" size="sm" :disabled="queryStore.purging" @click="confirmPurge">
+            Confirm purge
           </Button>
         </div>
       </div>
-    </Card>
+    </div>
   </div>
 </template>

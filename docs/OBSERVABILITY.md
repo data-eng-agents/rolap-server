@@ -139,6 +139,73 @@ This is what powers:
 - Compliance/audit export (`rolap backup` territory, or a plain `COPY
   query_log TO ...`).
 
+### 2.1.1 Reading and purging the log over HTTP
+
+The desktop app never opens `rolap.db` itself - the embedded store is
+single-writer-per-file, so a second process is exactly the failure mode the
+Turso sink's module docs warn about. Instead, `rolap-server` exposes two
+authenticated control-plane routes over the table it already writes:
+
+```
+GET    /logs/queries?search=&status=&cube=&user=&from=&to=&page=&page_size=
+DELETE /logs/queries?older_than_days=N
+DELETE /logs/queries?all=true
+```
+
+Both sit behind the same Basic-Auth gate as `/schema/*` and `/server/info`: an
+unauthenticated request gets `401` with a `WWW-Authenticate: Basic` challenge,
+and a server started without `ROLAP_USERNAME`/`ROLAP_PASSWORD` keeps its
+existing `503` "server disabled" behaviour.
+
+**Read.** Newest first (`started_at DESC`, then `request_id DESC`).
+
+| Parameter | Meaning |
+|---|---|
+| `search` | case-insensitive substring of `mdx_text`, `compiled_sql`, `cube` or `error_message` (`%` and `_` are escaped, not treated as wildcards) |
+| `status` | `success`, `error`, `cancelled`, `governor_rejected` - exact, case-sensitive |
+| `cube` | exact cube name |
+| `user` | a UUID |
+| `from`, `to` | RFC 3339 timestamps, inclusive |
+| `page` | 0-based, capped at 10 000 |
+| `page_size` | 1..=200, default 50 |
+
+Invalid values are `400` with a message naming the parameter and the accepted
+form; they are never silently ignored. The response is one page plus the true
+total, so the UI can say "page 2 of 7" without fetching everything:
+
+```json
+{
+  "entries": [ { "request_id": "...", "cube": "Sales", "mdx_text": "...", "compiled_sql": "...",
+                 "started_at": "2026-11-09T09:00:00+00:00", "status": "success", "...": "..." } ],
+  "total": 1, "page": 0, "page_size": 50, "has_next": false, "has_prev": false
+}
+```
+
+**Purge.** A bare `DELETE` is a `400`, never "delete everything": the scope must
+be explicit. `older_than_days=N` must be a positive integer and deletes rows
+with `started_at < cutoff` (the cutoff is exclusive and computed server-side
+from the server's clock); `all=true` deletes every row. The response is
+`{ "deleted": N }`.
+
+The desktop surfaces this as the **Queries** tab on **Errors & Logs** - search,
+status filter, paging, expandable rows showing MDX / generated SQL / error text,
+and a confirmed cleanup dialog. The *App log* tab remains the client process's
+own `app.log`; the distinction matters, because a query issued by Excel or Power
+Query runs inside `rolap-server` and never appears there.
+
+**Known limits (v1).**
+- The Postgres HA sink has no read/purge implementation yet: `rolap migrate`
+  owns its column types, and guessing them would fail at runtime against a real
+  schema. Those routes answer `501 Not Implemented` rather than an empty page.
+- Stored `mdx_text` and `compiled_sql` are **not redacted**. Both can contain
+  literal values. Rows are reachable only with control-plane credentials, and
+  mangling the SQL would defeat the "compare with ClickHouse's own query log"
+  use case - so this is documented rather than silently altered.
+- Cleanup is manual; automatic retention is a separate policy decision. The
+  `app.log` retention sweep (`rolap_logging::sweep_old_logs`, 30 days) does not
+  apply to `query_log`.
+- There is no CLI subcommand or CSV export yet.
+
 ### 2.2 Correlating rolap's log with the backend's own query log
 
 **Not implemented yet.** The plan is to inject the `request_id` as a leading

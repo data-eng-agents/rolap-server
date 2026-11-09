@@ -40,10 +40,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database};
 
-use super::{Error, QueryLogEntry, QueryLogSink, QueryStatus};
+use super::{Error, QueryFilter, QueryLogEntry, QueryLogSink, QueryPage, QueryStatus};
 
 const SCHEMA: &str = r#"
     CREATE TABLE IF NOT EXISTS query_log (
@@ -278,6 +279,27 @@ impl QueryLogSink for TursoSink {
         self.checkin(conn).await;
         result
     }
+
+    async fn query_page(&self, filter: &QueryFilter) -> Result<QueryPage, Error> {
+        let conn = self.checkout().await?;
+        let result = self.query_page_on(&conn, filter).await;
+        self.checkin(conn).await;
+        result
+    }
+
+    async fn purge(&self, cutoff: Option<DateTime<Utc>>) -> Result<usize, Error> {
+        // Deletes go through the single writer connection, like `record`.
+        let cutoff = cutoff.map(|d| d.to_rfc3339()).unwrap_or_default();
+        let conn = self.writer.lock().await;
+        let deleted = conn
+            .execute(
+                "DELETE FROM query_log WHERE (?1 = '' OR started_at < ?1)",
+                (cutoff,),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("purge: {e}")))?;
+        Ok(deleted as usize)
+    }
 }
 
 impl TursoSink {
@@ -306,6 +328,138 @@ impl TursoSink {
             out.push(row_to_entry(&row));
         }
         Ok(out)
+    }
+}
+
+impl TursoSink {
+    /// The `WHERE` clause shared by the page, the count and the purge.
+    ///
+    /// Every parameter is "empty string disables it", so the statement text is
+    /// constant and the bind list has a fixed arity. A shared clause is
+    /// deliberate: a page and its `COUNT(*)` that disagree about what matched
+    /// is exactly the bug that makes a UI show "page 1 of 3" and then render
+    /// nothing.
+    ///
+    /// `?2` compares the *stored* status, which `record` writes as
+    /// `serde_json::to_string` - i.e. with quotes (`"success"`). Existing rows
+    /// keep matching without a migration.
+    const WHERE: &'static str = " (?1 = '' OR (
+                lower(mdx_text) LIKE ?1 ESCAPE '\\'
+             OR lower(coalesce(compiled_sql, '')) LIKE ?1 ESCAPE '\\'
+             OR lower(cube) LIKE ?1 ESCAPE '\\'
+             OR lower(coalesce(error_message, '')) LIKE ?1 ESCAPE '\\'))
+           AND (?2 = '' OR status = ?2)
+           AND (?3 = '' OR cube = ?3)
+           AND (?4 = '' OR user_id = ?4)
+           AND (?5 = '' OR started_at >= ?5)
+           AND (?6 = '' OR started_at <= ?6) ";
+
+    /// Bind values for [`Self::WHERE`], in parameter order.
+    fn filter_bindings(filter: &QueryFilter) -> (String, String, String, String, String, String) {
+        let search = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                // `%`/`_` are LIKE wildcards; a search for "100%" must not
+                // silently match everything.
+                let escaped = s
+                    .to_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            })
+            .unwrap_or_default();
+        (
+            search,
+            filter
+                .status
+                .map(|s| serde_json::to_string(&s).unwrap_or_default())
+                .unwrap_or_default(),
+            filter.cube.clone().unwrap_or_default(),
+            filter.user_id.map(|u| u.to_string()).unwrap_or_default(),
+            filter.from.map(|d| d.to_rfc3339()).unwrap_or_default(),
+            filter.to.map(|d| d.to_rfc3339()).unwrap_or_default(),
+        )
+    }
+
+    async fn query_page_on(
+        &self,
+        conn: &Connection,
+        filter: &QueryFilter,
+    ) -> Result<QueryPage, Error> {
+        let (search, status, cube, user, from, to) = Self::filter_bindings(filter);
+        let page_size = filter.page_size.max(1);
+        let offset = filter.page.saturating_mul(page_size);
+
+        let mut total_rows = conn
+            .query(
+                &format!("SELECT COUNT(*) FROM query_log WHERE {}", Self::WHERE),
+                (
+                    search.clone(),
+                    status.clone(),
+                    cube.clone(),
+                    user.clone(),
+                    from.clone(),
+                    to.clone(),
+                ),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("count query_page: {e}")))?;
+        let total: usize = match total_rows
+            .next()
+            .await
+            .map_err(|e| Error::Sink(format!("count row: {e}")))?
+        {
+            Some(row) => match row.get_value(0) {
+                Ok(turso::Value::Integer(n)) => n.max(0) as usize,
+                Ok(turso::Value::Real(f)) => f.max(0.0) as usize,
+                Ok(turso::Value::Text(s)) => s.parse().unwrap_or(0),
+                _ => 0,
+            },
+            None => 0,
+        };
+
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT request_id, user_id, tenant_id, cube, mdx_text, compiled_sql, \
+                            backend, started_at, duration_ms, row_count, status, error_message \
+                     FROM query_log WHERE {} \
+                     ORDER BY started_at DESC, request_id DESC LIMIT ?7 OFFSET ?8",
+                    Self::WHERE
+                ),
+                (
+                    search,
+                    status,
+                    cube,
+                    user,
+                    from,
+                    to,
+                    page_size as i64,
+                    offset as i64,
+                ),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("query_page: {e}")))?;
+
+        let mut entries = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| Error::Sink(format!("row: {e}")))?
+        {
+            entries.push(row_to_entry(&row));
+        }
+
+        Ok(QueryPage {
+            entries,
+            total,
+            page: filter.page,
+            page_size,
+        })
     }
 }
 
@@ -361,6 +515,7 @@ fn row_to_entry(row: &turso::Row) -> QueryLogEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{QueryFilter, QueryPage};
     use chrono::Utc;
     use uuid::Uuid;
 
@@ -390,6 +545,13 @@ mod tests {
             status: QueryStatus::Success,
             error_message: None,
         }
+    }
+
+    /// An entry `hours_ago` before now, so ordering is unambiguous.
+    fn timed(user: Uuid, cube: &str, hours_ago: i64) -> QueryLogEntry {
+        let mut e = entry(user, cube);
+        e.started_at = Utc::now() - chrono::Duration::hours(hours_ago);
+        e
     }
 
     #[tokio::test]
@@ -498,6 +660,239 @@ mod tests {
         for h in handles {
             h.await.expect("task panicked");
         }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn query_page_orders_newest_first_and_pages() {
+        let path = scratch("page");
+        let sink = TursoSink::open(&path).await.expect("open");
+        let user = Uuid::new_v4();
+        let oldest = timed(user, "Sales", 2);
+        let middle = timed(user, "Inventory", 1);
+        let newest = timed(user, "Sales", 0);
+        for e in [&oldest, &middle, &newest] {
+            sink.record(e).await.expect("record");
+        }
+
+        let filter = QueryFilter {
+            page: 0,
+            page_size: 2,
+            ..Default::default()
+        };
+        let first = sink.query_page(&filter).await.expect("page 0");
+        assert_eq!(first.total, 3, "total counts before paging");
+        assert_eq!(first.entries.len(), 2);
+        assert_eq!(
+            first.entries[0].request_id, newest.request_id,
+            "newest first"
+        );
+        assert_eq!(first.entries[1].request_id, middle.request_id);
+
+        let second = sink
+            .query_page(&QueryFilter {
+                page: 1,
+                page_size: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("page 1");
+        assert_eq!(second.total, 3);
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].request_id, oldest.request_id);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn query_page_beyond_the_last_page_is_empty_but_keeps_the_total() {
+        let path = scratch("beyond");
+        let sink = TursoSink::open(&path).await.expect("open");
+        let user = Uuid::new_v4();
+        sink.record(&timed(user, "Sales", 1)).await.expect("record");
+
+        let page = sink
+            .query_page(&QueryFilter {
+                page: 9,
+                page_size: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("page 9");
+        assert!(page.entries.is_empty(), "past the end, no rows");
+        assert_eq!(page.total, 1, "but the UI still learns the true total");
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn query_page_filters_compose() {
+        let path = scratch("filters");
+        let sink = TursoSink::open(&path).await.expect("open");
+        let user = Uuid::new_v4();
+
+        let mut oldest = timed(user, "Sales", 2);
+        oldest.mdx_text = "SELECT [Measures].[Unit Sales] ON COLUMNS FROM [Sales]".into();
+        oldest.compiled_sql = Some("SELECT sum(unit_sales) FROM sales_fact".into());
+
+        let mut middle = timed(user, "Inventory", 1);
+        middle.status = QueryStatus::Error;
+        middle.mdx_text = "SELECT [Measures].[Units] ON COLUMNS FROM [Inventory]".into();
+        middle.compiled_sql = None;
+        middle.error_message = Some("unknown member 'Nope'".into());
+
+        let mut newest = timed(user, "Sales", 0);
+        newest.mdx_text = "SELECT [Product].[Brand].Members ON COLUMNS FROM [Sales]".into();
+        newest.compiled_sql = Some("SELECT brand FROM product_dim".into());
+
+        for e in [&oldest, &middle, &newest] {
+            sink.record(e).await.expect("record");
+        }
+
+        let ids = |page: QueryPage| {
+            page.entries
+                .into_iter()
+                .map(|e| e.request_id)
+                .collect::<Vec<_>>()
+        };
+
+        // Search reaches compiled_sql even when the MDX does not contain it.
+        let by_sql = sink
+            .query_page(&QueryFilter {
+                search: Some("sum(unit_sales)".into()),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("search sql");
+        assert_eq!(ids(by_sql), vec![oldest.request_id]);
+
+        // Case-insensitive across MDX and SQL.
+        let by_brand = sink
+            .query_page(&QueryFilter {
+                search: Some("BRAND".into()),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("search brand");
+        assert_eq!(ids(by_brand), vec![newest.request_id]);
+
+        // ... and error_message.
+        let by_error = sink
+            .query_page(&QueryFilter {
+                search: Some("unknown member".into()),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("search error");
+        assert_eq!(ids(by_error), vec![middle.request_id]);
+
+        // A cube search matches both Sales rows, never the Inventory one.
+        let by_cube_search = sink
+            .query_page(&QueryFilter {
+                search: Some("sales".into()),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("search cube");
+        assert_eq!(by_cube_search.total, 2, "both Sales rows");
+
+        let status = sink
+            .query_page(&QueryFilter {
+                status: Some(QueryStatus::Error),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("status");
+        assert_eq!(ids(status), vec![middle.request_id]);
+
+        let cube = sink
+            .query_page(&QueryFilter {
+                cube: Some("Sales".into()),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("cube");
+        assert_eq!(cube.total, 2, "exact cube match");
+
+        // Inclusive time bounds: from just before the middle row, and to just
+        // after it, each keep two of the three.
+        let from = sink
+            .query_page(&QueryFilter {
+                from: Some(middle.started_at - chrono::Duration::minutes(5)),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("from");
+        assert_eq!(from.total, 2, "middle and newest");
+
+        let to = sink
+            .query_page(&QueryFilter {
+                to: Some(middle.started_at + chrono::Duration::minutes(5)),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("to");
+        assert_eq!(to.total, 2, "oldest and middle");
+
+        // Another user sees nothing.
+        let other = sink
+            .query_page(&QueryFilter {
+                user_id: Some(Uuid::new_v4()),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("other user");
+        assert_eq!(other.total, 0);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn purge_is_exclusive_and_idempotent() {
+        let path = scratch("purge");
+        let sink = TursoSink::open(&path).await.expect("open");
+        let user = Uuid::new_v4();
+        let base = Utc::now();
+        let cutoff = base - chrono::Duration::days(30);
+
+        let mut long_ago = entry(user, "Sales");
+        long_ago.started_at = base - chrono::Duration::days(40);
+        let mut at_cutoff = entry(user, "Sales");
+        at_cutoff.started_at = cutoff;
+        let mut recent = entry(user, "Sales");
+        recent.started_at = base - chrono::Duration::days(1);
+        for e in [&long_ago, &at_cutoff, &recent] {
+            sink.record(e).await.expect("record");
+        }
+
+        let deleted = sink.purge(Some(cutoff)).await.expect("purge");
+        assert_eq!(deleted, 1, "only the row strictly older than the cutoff");
+
+        let left = sink
+            .query_page(&QueryFilter {
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("after purge");
+        assert_eq!(left.total, 2, "the boundary row is kept");
+        assert_eq!(sink.purge(Some(cutoff)).await.expect("again"), 0);
+
+        assert_eq!(sink.purge(None).await.expect("purge all"), 2);
+        let empty = sink
+            .query_page(&QueryFilter {
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("empty");
+        assert_eq!(empty.total, 0);
         let _ = std::fs::remove_dir_all(&path);
     }
 }

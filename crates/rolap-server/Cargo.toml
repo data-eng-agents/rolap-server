@@ -30,6 +30,10 @@ rolap-audit = { path = "../rolap-audit" }
 arrow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# RFC 3339 parsing for the query-log time filters and the purge cutoff.
+chrono = { workspace = true }
+# Parsing the optional `user` query-string filter into a UUID.
+uuid = { version = "1", features = ["v4", "serde"] }
 rolap-logging = { path = "../rolap-logging" }
 
 [dev-dependencies]

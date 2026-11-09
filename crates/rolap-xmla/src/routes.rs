@@ -153,6 +153,15 @@ impl AppState {
         &self.connector
     }
 
+    /// The durable query log.
+    ///
+    /// Exposed for the control plane's read/purge routes. It is deliberately
+    /// read-mostly: the query path writes through this same sink, so a route
+    /// cannot observe a different store than the one that recorded the query.
+    pub fn query_log(&self) -> &Arc<dyn QueryLogSink> {
+        &self.query_log
+    }
+
     /// Schema file this server loaded, and the source for reload.
     pub fn schema_path(&self) -> &Path {
         &self.schema_path

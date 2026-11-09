@@ -85,6 +85,41 @@ coordinates equal screen coordinates.
 
 ---
 
+## Completed — Query log API and cleanup (queries, search, purge)
+
+PLAN: archived — [`plans/archive/QUERY-LOG-API-PLAN.md`](plans/archive/QUERY-LOG-API-PLAN.md)
+SPEC: archived — [`plans/archive/QUERY-LOG-API-SPEC.md`](plans/archive/QUERY-LOG-API-SPEC.md)
+
+`query_log` is written on every XMLA `Execute` and nothing read it: the desktop
+Logs page shows the *client* `app.log`, so a query executed by `rolap-server`
+(Excel, Power Query, any XMLA client) was invisible in the app, and the table
+never shrank. This task adds a read/purge path over HTTP and a **Queries** tab
+on the Logs page with search, status filter, paging, row expansion and a
+confirmed cleanup control.
+
+| # | Phase | Status |
+|---|---|---|
+| Q1 | `QueryLogSink::query_page` + `purge`, filter/paging/cutoff tests | `[x]` |
+| Q2 | `GET`/`DELETE /logs/queries`, auth gate, query-string validation | `[x]` |
+| Q3 | Desktop `query_history` command + `queryLog` store | `[x]` |
+| Q4 | Logs page **Queries** tab, cleanup dialog, Playwright journey | `[x]` |
+| Q5 | `docs/OBSERVABILITY.md` endpoint contract, Task-List close-out | `[x]` |
+
+Verified: `cargo test -p rolap-audit --lib` 10/10, `cargo test -p
+rolap-server --lib` 28/28 (6 new), `cargo test -p rolap-desktop --lib` 59/59 (4
+new), `npm test` 123/123, `vue-tsc` 0 errors, Playwright 104/104 (7 new in
+`e2e/journeys/query-log.spec.ts`). Live against `rolap-server`: no credentials
+→ 401, credentials → 200 with the documented page shape, every invalid query
+string → 400 naming the parameter, `DELETE ?older_than_days=30` → 200
+`{"deleted":30}` and the total fell by exactly 30.
+
+Deliberately out of scope in v1: automatic retention, CLI access
+(`rolap-cli logs …`), CSV export, and redaction of stored SQL/MDX (documented,
+not silently mangled). The Postgres HA sink answers 501 rather than pretending
+the log is empty.
+
+---
+
 ## Active — Phase 3 closeout: Excel → ClickHouse, live
 
 PLAN: archived — [`plans/archive/PLAN.md`](plans/archive/PLAN.md)

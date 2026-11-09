@@ -57,6 +57,86 @@ pub enum QueryStatus {
     GovernorRejected,
 }
 
+impl QueryStatus {
+    /// The `snake_case` name, without JSON quotes.
+    ///
+    /// `serde_json::to_string` of a unit variant yields `"success"` *including
+    /// quotes*, which is what older rows in `query_log.status` contain (see
+    /// `TursoSink::record`). This helper exists for callers that need the bare
+    /// name - API responses and query-string parsing - while the stored form
+    /// stays exactly as it was so existing rows keep matching.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueryStatus::Success => "success",
+            QueryStatus::Error => "error",
+            QueryStatus::Cancelled => "cancelled",
+            QueryStatus::GovernorRejected => "governor_rejected",
+        }
+    }
+
+    /// Parse the `snake_case` name, as accepted by the control-plane API.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "success" => Some(QueryStatus::Success),
+            "error" => Some(QueryStatus::Error),
+            "cancelled" => Some(QueryStatus::Cancelled),
+            "governor_rejected" => Some(QueryStatus::GovernorRejected),
+            _ => None,
+        }
+    }
+}
+
+/// What to read from the query log.
+///
+/// Every field is independent; all present filters must match. Pagination is
+/// offset-based over a newest-first order, which is what an operator wants when
+/// diagnosing "what did the client just send".
+#[derive(Debug, Clone, Default)]
+pub struct QueryFilter {
+    /// Case-insensitive substring of `mdx_text`, `compiled_sql`, `cube` or
+    /// `error_message`.
+    pub search: Option<String>,
+    pub status: Option<QueryStatus>,
+    /// Exact cube name.
+    pub cube: Option<String>,
+    /// Exact user.
+    pub user_id: Option<Uuid>,
+    /// Inclusive lower bound on `started_at`.
+    pub from: Option<DateTime<Utc>>,
+    /// Inclusive upper bound on `started_at`.
+    pub to: Option<DateTime<Utc>>,
+    /// 0-based page index.
+    pub page: usize,
+    pub page_size: usize,
+}
+
+/// One page of [`QueryLogEntry`] plus the total the filter matched.
+///
+/// `total` is the count *before* paging, so the UI can render "page 2 of 7"
+/// without having to fetch everything.
+#[derive(Debug, Clone, Serialize)]
+pub struct QueryPage {
+    pub entries: Vec<QueryLogEntry>,
+    pub total: usize,
+    pub page: usize,
+    pub page_size: usize,
+}
+
+impl QueryPage {
+    /// A page that says "nothing matched", preserving the request's paging.
+    ///
+    /// This is the default for sinks with nothing durable to read, so a caller
+    /// never has to special-case a missing store.
+    pub fn empty(filter: &QueryFilter) -> Self {
+        Self {
+            entries: Vec::new(),
+            total: 0,
+            page: filter.page,
+            page_size: filter.page_size,
+        }
+    }
+}
+
 /// Where a `QueryLogEntry` goes once a request finishes. Implementations
 /// should not block the request path on slow log writes — buffer/batch
 /// internally if needed rather than making the caller await a slow sink.
@@ -77,6 +157,18 @@ pub trait QueryLogSink: Send + Sync {
         let _ = (user_id, limit);
         Ok(Vec::new())
     }
+
+    /// One filtered page, newest first. Default: nothing durable to read.
+    async fn query_page(&self, filter: &QueryFilter) -> Result<QueryPage, Error> {
+        Ok(QueryPage::empty(filter))
+    }
+
+    /// Delete rows with `started_at < cutoff` (`None` = every row) and return
+    /// how many were deleted. Default: nothing to delete.
+    async fn purge(&self, cutoff: Option<DateTime<Utc>>) -> Result<usize, Error> {
+        let _ = cutoff;
+        Ok(0)
+    }
 }
 
 /// Errors from a `QueryLogSink`. Logging failures should never fail the
@@ -86,6 +178,13 @@ pub trait QueryLogSink: Send + Sync {
 pub enum Error {
     #[error("sink error: {0}")]
     Sink(String),
+    /// The store cannot serve this operation at all.
+    ///
+    /// The control-plane API maps this to `501 Not Implemented`, so a client
+    /// gets a truthful answer instead of an empty page that looks like
+    /// "no queries were ever recorded".
+    #[error("unsupported: {0}")]
+    Unsupported(String),
 }
 
 /// Fallback sink for local dev without any control-plane store configured.
@@ -158,6 +257,27 @@ mod postgres_sink {
             .map_err(|e| Error::Sink(e.to_string()))?;
             Ok(())
         }
+
+        /// Reading is not implemented for Postgres yet.
+        ///
+        /// The table is created by `rolap migrate`, which this crate does not
+        /// own, so its column types are not known here (`started_at` could be
+        /// `timestamptz` or `text`). Guessing would compile and then fail at
+        /// runtime against a real schema. Returning `Unsupported` makes the
+        /// API answer 501 instead of pretending the log is empty.
+        async fn query_page(&self, _filter: &QueryFilter) -> Result<QueryPage, Error> {
+            Err(Error::Unsupported(
+                "browsing the query log is implemented for the embedded Turso store only"
+                    .to_string(),
+            ))
+        }
+
+        async fn purge(&self, _cutoff: Option<DateTime<Utc>>) -> Result<usize, Error> {
+            Err(Error::Unsupported(
+                "purging the query log is implemented for the embedded Turso store only"
+                    .to_string(),
+            ))
+        }
     }
 }
 
@@ -167,4 +287,41 @@ mod postgres_sink {
 /// `docs/OBSERVABILITY.md §2.2`.
 pub fn tag_sql_with_request_id(sql: &str, request_id: Uuid) -> String {
     format!("/* rolap_request_id={request_id} */\n{sql}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn noop_sink_reads_and_purges_nothing() {
+        let sink = NoopSink;
+        let page = sink
+            .query_page(&QueryFilter {
+                page: 2,
+                page_size: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("query_page");
+        assert!(page.entries.is_empty());
+        assert_eq!(page.total, 0);
+        assert_eq!(page.page, 2, "paging is echoed even when nothing is stored");
+        assert_eq!(page.page_size, 10);
+        assert_eq!(sink.purge(None).await.expect("purge"), 0);
+    }
+
+    #[tokio::test]
+    async fn status_names_round_trip_through_the_api_spelling() {
+        for status in [
+            QueryStatus::Success,
+            QueryStatus::Error,
+            QueryStatus::Cancelled,
+            QueryStatus::GovernorRejected,
+        ] {
+            assert_eq!(QueryStatus::parse(status.as_str()), Some(status));
+        }
+        assert_eq!(QueryStatus::parse("exploded"), None);
+        assert_eq!(QueryStatus::parse("Success"), None, "case is exact");
+    }
 }

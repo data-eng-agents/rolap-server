@@ -85,6 +85,43 @@ async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, 
         .map_err(|e| cmd_err("control.parse", format!("malformed server response: {e}")))
 }
 
+/// DELETE a control-plane endpoint with Basic Auth.
+///
+/// The query log's cleanup is a destructive verb, so it gets its own helper
+/// rather than being smuggled through POST: a proxy or log that records request
+/// methods then tells the truth about what happened.
+async fn control_delete(state: &AppState, path: &str) -> Result<serde_json::Value, String> {
+    let (base, creds) = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+        (
+            config.server_url().to_string(),
+            config.server.credentials.clone(),
+        )
+    };
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let mut req = xmla::client()?.delete(&url);
+    if let Some(auth) = xmla::basic_auth_header(Some(&creds)) {
+        req = req.header("Authorization", auth);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| cmd_err("control.request", format!("request to {url} failed: {e}")))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| cmd_err("control.read", format!("read response: {e}")))?;
+    if !status.is_success() {
+        return Err(control_error(status.as_u16(), &body));
+    }
+    serde_json::from_str(&body)
+        .map_err(|e| cmd_err("control.parse", format!("malformed server response: {e}")))
+}
+
 /// POST JSON to a control-plane endpoint with Basic Auth.
 async fn control_post(
     state: &AppState,
@@ -369,6 +406,7 @@ where
 /// command's hidden `__cmd__` companion in its defining module, so a `pub
 /// use` re-export is not sufficient.
 pub mod logs;
+pub mod query_log;
 pub mod schema;
 
 /// Degraded by design (DESKTOP_SPEC.md 4.2): when the control plane is

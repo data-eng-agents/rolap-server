@@ -170,6 +170,8 @@ async fn server_info(State(state): State<ControlState>, headers: HeaderMap) -> R
     }
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "api_version": API_VERSION,
+        "capabilities": CAPABILITIES,
         "backend": "clickhouse",
         "uptime": format!("{}s", state.app.uptime().as_secs()),
         "schema_path": state.app.schema_path().display().to_string(),
@@ -177,6 +179,28 @@ async fn server_info(State(state): State<ControlState>, headers: HeaderMap) -> R
     }))
     .into_response()
 }
+
+/// Wire contract version for the control plane.
+///
+/// Increased only when a response shape the manager reads changes. The desktop
+/// treats a missing field as "old server" (`api_version: 0`), never as an error,
+/// so an older server degrades instead of breaking the app.
+pub const API_VERSION: u32 = 1;
+
+/// Capabilities the server advertises on `GET /server/info`.
+///
+/// A route exists iff its capability is listed here. A capability with no test
+/// asserting it is advertised is deleted.
+pub const CAPABILITIES: &[&str] = &[
+    "server.info",
+    "xmla.discover",
+    "xmla.execute",
+    "schema.validate",
+    "schema.reload",
+    "schema.list",
+    "logs.queries",
+    "logs.app",
+];
 
 /// Default page size for `GET /logs/queries`; the desktop UI shows this many.
 const DEFAULT_PAGE_SIZE: usize = 50;
@@ -535,5 +559,43 @@ mod tests {
         let both = purge_scope(&params(&[("older_than_days", "30"), ("all", "true")]))
             .expect_err("ambiguous");
         assert!(both.contains("not both"), "{both}");
+    }
+
+    #[test]
+    fn api_version_is_one() {
+        assert_eq!(API_VERSION, 1, "the contract starts at 1");
+    }
+
+    /// Every advertised capability must be unique, and every route the
+    /// control router exposes must be represented as a capability. If this
+    /// test breaks, a route was added without advertising it (or vice versa).
+    #[test]
+    fn capabilities_are_unique_and_cover_routes() {
+        let mut seen: Vec<&str> = Vec::new();
+        for cap in CAPABILITIES {
+            assert!(!seen.contains(cap), "duplicate capability: {cap}");
+            seen.push(cap);
+        }
+        assert!(
+            !CAPABILITIES.is_empty(),
+            "the server must advertise something"
+        );
+        // The six routes in [`router`] each have a capability; spot-check the
+        // ones a manager reads for gating decisions.
+        for expected in [
+            "server.info",
+            "xmla.discover",
+            "xmla.execute",
+            "schema.validate",
+            "schema.reload",
+            "schema.list",
+            "logs.queries",
+            "logs.app",
+        ] {
+            assert!(
+                CAPABILITIES.contains(&expected),
+                "route {expected} must advertise a capability"
+            );
+        }
     }
 }

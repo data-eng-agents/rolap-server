@@ -104,12 +104,13 @@ if (-not $SkipServerBuild) {
 Get-Process -Name 'rolap-server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 
-$env:ROLAP_SERVER_PORT = "$ServerPort"
+$env:ROLAP_BIND = "127.0.0.1:$ServerPort"
+$env:ROLAP_SERVER_PORT = $null
 $env:ROLAP_CLICKHOUSE_ENDPOINT = $ClickHouse
 $env:ROLAP_USERNAME = $Username
 $env:ROLAP_PASSWORD = $Password
 
-Say "starting rolap-server on 0.0.0.0:$ServerPort (ClickHouse $ClickHouse)"
+Say "starting rolap-server on 127.0.0.1:$ServerPort (ClickHouse $ClickHouse)"
 $server = Start-Process -FilePath (Join-Path $repoRoot 'target\debug\rolap-server.exe') `
     -WorkingDirectory $repoRoot -PassThru
 

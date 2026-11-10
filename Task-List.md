@@ -130,8 +130,8 @@ of failing.
 
 | # | Phase | Owner area | Status |
 |---|---|---|---|
-| R0 | Version + capability contract (`/server/info`: `api_version`, `capabilities`); manager hides, never throws | `rolap-server/src/control.rs`, desktop capability store, sidebar/page gating | `[ ]` |
-| R1 | Bind policy + TLS (`ROLAP_BIND` loopback default, `ROLAP_TLS_CERT/KEY`, refuse non-loopback cleartext, `ROLAP_TRUST_PROXY`) | `rolap-server` entry point | `[ ]` |
+| R0 | Version + capability contract (`/server/info`: `api_version`, `capabilities`); manager hides, never throws | `rolap-server/src/control.rs`, desktop capability store, sidebar/page gating | `[~]` |
+| R1 | Bind policy + TLS (`ROLAP_BIND` loopback default, `ROLAP_TLS_CERT/KEY`, refuse non-loopback cleartext, `ROLAP_TRUST_PROXY`) | `rolap-server` entry point | `[x]` |
 | R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, documented `sc.exe`, service-safe log dir) | `rolap-server`, `packaging/` | `[ ]` |
 | R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs` | `[ ]` |
 | R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, degradation, inline errors) | `pages/Logs.vue`, log store, e2e journey | `[ ]` |
@@ -146,6 +146,16 @@ header and on every row. The local `app.log` view stays as a second source, so
 one page answers "what did the server do" and "what did my client do" without
 switching machines. A server too old to serve `/logs/app` loses the source and
 keeps everything else working.
+
+Progress so far: **R1 shipped 2026-11-11** — `ROLAP_BIND` (loopback default,
+`ROLAP_SERVER_PORT` kept as a loopback-only fallback), `ROLAP_TLS_CERT`/`KEY`
+with the rustls provider named explicitly, and a startup refusal for cleartext
+off loopback whose message names the address, both variables and the loopback
+alternative (12 unit tests in `main.rs`). R0's server half shipped
+(`api_version` + `capabilities` on `/server/info`, exact-list test); the manager
+half is the capability store and page gating that R4 needs, so R0 stays `[~]`
+until then. `logs.app` is deliberately *not* advertised yet: a capability with
+no route is a lie the manager acts on, so it arrives with the route in R3.
 
 ---
 

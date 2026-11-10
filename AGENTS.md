@@ -32,7 +32,13 @@ below (no `rolap` WSL distro exists on this machine yet).
   # then in another shell:
   curl.exe -X POST http://localhost:8081/xmla -H "Content-Type: text/xml" -H "SOAPAction: `"urn:schemas-microsoft-com:xml-analysis:Discover`"" -d "@discover-soap.xml"
   ```
-  Server binds `0.0.0.0:8081` by default (override with `ROLAP_SERVER_PORT`).
+  Server binds **loopback only** by default: `127.0.0.1:8081`. `ROLAP_BIND`
+  takes a full `addr:port` and is the only way to expose it; `ROLAP_SERVER_PORT`
+  (port only) still works for old scripts but maps to loopback. Any non-loopback
+  bind **requires** `ROLAP_TLS_CERT` + `ROLAP_TLS_KEY` (PEM paths, both or
+  neither) or the server refuses to start with a message naming all three
+  alternatives; `ROLAP_TRUST_PROXY=1` does not waive that (SPEC §2, ADR-0013).
+  Loopback cleartext is the dev path and needs no certificate.
 - **Docker Desktop + Compose v5** work directly from PowerShell:
   `docker compose -f test-workspace/docker-compose.test.yml ps`.
 - **System proxy**: this host runs a local proxy that intercepts even
@@ -469,7 +475,8 @@ closes only when its P0 gate is green:
     host `localhost` resolves to `::1` first and the IPv4 preview then times out
     before any test runs.
   - rolap-server: `cargo run -p rolap-server` (via scripts/cargo.ps1 env) listens
-    on 0.0.0.0:8081 but returns 503 on /schema/list, /server/info, /xmla until
+    on 8081 (loopback since R1; it was `0.0.0.0` before) but returns 503 on
+    /schema/list, /server/info, /xmla until
     `ROLAP_USERNAME` and `ROLAP_PASSWORD` are set (log: "server disabled").
     To make the server usable from Excel (or any XMLA client): **restart
     rolap-server with the env vars set, then enter those same credentials in

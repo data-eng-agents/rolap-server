@@ -199,7 +199,9 @@ pub const CAPABILITIES: &[&str] = &[
     "schema.reload",
     "schema.list",
     "logs.queries",
-    "logs.app",
+    // `logs.app` is advertised with the `/logs/app` route in R3. A capability
+    // without a route is a lie the manager acts on: it would offer a page that
+    // can only ever 404.
 ];
 
 /// Default page size for `GET /logs/queries`; the desktop UI shows this many.
@@ -566,9 +568,12 @@ mod tests {
         assert_eq!(API_VERSION, 1, "the contract starts at 1");
     }
 
-    /// Every advertised capability must be unique, and every route the
-    /// control router exposes must be represented as a capability. If this
-    /// test breaks, a route was added without advertising it (or vice versa).
+    /// The advertised capability list is exactly the set of routes [`router`]
+    /// exposes. Changing this list is a wire-contract change: the manager gates
+    /// UI on it, so a capability that names no route makes it offer a page that
+    /// can only 404, and a route with no capability is unreachable UI.
+    ///
+    /// `logs.app` is deliberately absent until the `/logs/app` route lands in R3.
     #[test]
     fn capabilities_are_unique_and_cover_routes() {
         let mut seen: Vec<&str> = Vec::new();
@@ -576,26 +581,18 @@ mod tests {
             assert!(!seen.contains(cap), "duplicate capability: {cap}");
             seen.push(cap);
         }
-        assert!(
-            !CAPABILITIES.is_empty(),
-            "the server must advertise something"
+        assert_eq!(
+            CAPABILITIES.to_vec(),
+            vec![
+                "server.info",
+                "xmla.discover",
+                "xmla.execute",
+                "schema.validate",
+                "schema.reload",
+                "schema.list",
+                "logs.queries",
+            ],
+            "capabilities must match the routes in `router` exactly"
         );
-        // The six routes in [`router`] each have a capability; spot-check the
-        // ones a manager reads for gating decisions.
-        for expected in [
-            "server.info",
-            "xmla.discover",
-            "xmla.execute",
-            "schema.validate",
-            "schema.reload",
-            "schema.list",
-            "logs.queries",
-            "logs.app",
-        ] {
-            assert!(
-                CAPABILITIES.contains(&expected),
-                "route {expected} must advertise a capability"
-            );
-        }
     }
 }

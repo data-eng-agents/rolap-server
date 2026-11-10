@@ -32,11 +32,16 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # RFC 3339 parsing for the query-log time filters and the purge cutoff.
 chrono = { workspace = true }
-# Parsing the optional `user` query-string filter into a UUID.
+axum-server = { workspace = true, features = ["tls-rustls"] }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 uuid = { version = "1", features = ["v4", "serde"] }
 rolap-logging = { path = "../rolap-logging" }
 
 [dev-dependencies]
+# Self-signed certificate generation for the TLS loader tests. Test-only: it
+# keeps a private key out of the repository instead of checking one in.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 # Test fakes implement DatabaseConnector, which names arrow types; async_trait
 # generates the impl.
 async-trait = { workspace = true }

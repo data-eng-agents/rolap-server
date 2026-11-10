@@ -6,5 +6,6 @@
 
 pub mod auth;
 pub mod control;
+pub mod logs;
 pub mod pipeline;
 pub mod validate;

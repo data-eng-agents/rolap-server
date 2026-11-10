@@ -11,16 +11,11 @@
 
 use axum::{routing::get, Router};
 use rolap_audit::{QueryLogSink, TursoSink};
+use rolap_server::logs::{server_log_dir, SERVER_LOG_MAX_BYTES, SERVER_LOG_PREFIX};
 use rolap_server::{control, pipeline};
 use rolap_xmla::routes;
 use std::net::SocketAddr;
 use std::sync::Arc;
-
-/// Distinct from the desktop app's `app.log`: a server line must never be
-/// mistaken for a UI line, and the two processes usually run as different users.
-const SERVER_LOG_PREFIX: &str = "rolap-server.log";
-/// Per-file cap for a single day. Two files at most before a new one starts.
-const SERVER_LOG_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 /// How the server should listen: plaintext HTTP or TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,43 +165,6 @@ fn load_tls_config(cert_path: &str, key_path: &str) -> anyhow::Result<Arc<rustls
     .map_err(|e| anyhow::anyhow!("invalid TLS certificate/key pair ({cert_path}): {e}"))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
-}
-
-/// Where the server writes its log.
-///
-/// Deliberately *not* `%TEMP%`: a Windows service running as `LocalSystem` has
-/// `%TEMP%` = `C:\Windows\Temp`, which an administrator never looks in and
-/// cleanup may empty. A service writes beside its data instead. `ROLAP_LOG_DIR`
-/// wins, then the platform data directory, and `%TEMP%` remains the last resort
-/// so an unprivileged developer run still logs somewhere rather than nowhere.
-fn server_log_dir() -> std::path::PathBuf {
-    if let Some(dir) = std::env::var_os("ROLAP_LOG_DIR") {
-        let path = std::path::PathBuf::from(dir);
-        if !path.as_os_str().is_empty() {
-            return path;
-        }
-    }
-
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    #[cfg(windows)]
-    if let Some(program_data) = std::env::var_os("ProgramData") {
-        candidates.push(
-            std::path::PathBuf::from(program_data)
-                .join("rolap")
-                .join("logs"),
-        );
-    }
-    #[cfg(not(windows))]
-    candidates.push(std::path::PathBuf::from("/var/log/rolap"));
-
-    for candidate in candidates {
-        // Unwritable for this account (a normal user on Windows, a non-root
-        // run on Linux) - try the next, and never fail startup over logging.
-        if std::fs::create_dir_all(&candidate).is_ok() {
-            return candidate;
-        }
-    }
-    std::env::temp_dir()
 }
 
 #[tokio::main]

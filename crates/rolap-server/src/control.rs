@@ -24,6 +24,7 @@ use rolap_xmla::routes::AppState;
 use serde_json::{json, Value};
 
 use crate::auth::{self, AuthOutcome};
+use crate::logs;
 use crate::pipeline;
 use crate::validate::{validate_content, PhysicalCatalog};
 
@@ -43,6 +44,10 @@ pub fn router(state: ControlState) -> Router {
         .route("/schema/list", get(list_schemas))
         .route("/server/info", get(server_info))
         .route("/logs/queries", get(list_queries).delete(purge_queries))
+        // The server's own application log, so the manager can show it without
+        // a shared filesystem (`REMOTE-SERVER-SPEC` §4).
+        .route("/logs/app/files", get(list_app_log_files))
+        .route("/logs/app", get(read_app_log))
         .with_state(state)
 }
 
@@ -199,9 +204,9 @@ pub const CAPABILITIES: &[&str] = &[
     "schema.reload",
     "schema.list",
     "logs.queries",
-    // `logs.app` is advertised with the `/logs/app` route in R3. A capability
-    // without a route is a lie the manager acts on: it would offer a page that
-    // can only ever 404.
+    // Covers both `/logs/app/files` and `/logs/app`: one capability, because a
+    // manager that can list files and cannot read them has nothing to show.
+    "logs.app",
 ];
 
 /// Default page size for `GET /logs/queries`; the desktop UI shows this many.
@@ -280,6 +285,160 @@ async fn purge_queries(
 enum PurgeScope {
     OlderThan(i64),
     All,
+}
+
+// ---------------------------------------------------------------------------
+// The server's own application log (`REMOTE-SERVER-SPEC` §4)
+// ---------------------------------------------------------------------------
+
+/// `GET /logs/app/files` — the log files this server owns, newest first.
+///
+/// An empty list is not an error: a fresh install has not written a line yet,
+/// and the manager shows "no log files" rather than a red banner.
+async fn list_app_log_files(State(_state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let dir = logs::server_log_dir();
+    let files: Vec<Value> = logs::list_own_log_files(&dir, logs::SERVER_LOG_PREFIX)
+        .into_iter()
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "size": f.size,
+                "modified": f.modified.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "dir": dir.display().to_string(),
+        "prefix": logs::SERVER_LOG_PREFIX,
+        "max_bytes": logs::SERVER_LOG_MAX_BYTES,
+        "files": files,
+    }))
+    .into_response()
+}
+
+/// `GET /logs/app?file=&level=&search=&since=&page=&page_size=`.
+///
+/// One file per request, newest line first. `total` counts matching lines in
+/// the scanned window, and `truncated` says when that window was not the whole
+/// file — a truthful page instead of a request that times out.
+///
+/// `page` is zero-based, like `/logs/queries`, so one pager implementation
+/// serves both tabs.
+async fn read_app_log(
+    State(_state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+
+    let dir = logs::server_log_dir();
+    let (path, name) = match logs::resolve_log_file(
+        &dir,
+        logs::SERVER_LOG_PREFIX,
+        params.get("file").map(String::as_str),
+    ) {
+        Ok(found) => found,
+        // A well-formed name that is simply absent is a 404; anything the
+        // parser rejected is a 400, so a client can tell "wrong request" from
+        // "no log files yet".
+        Err(err) => return app_log_error(err),
+    };
+
+    let filter = match app_filter_from(&params) {
+        Ok(filter) => filter,
+        Err(message) => return bad_request(message),
+    };
+    let page = match parse_bounded(&params, "page", 0, 0, logs::APP_MAX_PAGE) {
+        Ok(page) => page,
+        Err(message) => return bad_request(message),
+    };
+    let page_size = match parse_bounded(
+        &params,
+        "page_size",
+        logs::APP_DEFAULT_PAGE_SIZE,
+        1,
+        logs::APP_MAX_PAGE_SIZE,
+    ) {
+        Ok(size) => size,
+        Err(message) => return bad_request(message),
+    };
+
+    match logs::read_app_log(&path, &filter, page, page_size, logs::SCAN_BUDGET_BYTES) {
+        Ok(page_data) => {
+            let has_next = (page + 1).saturating_mul(page_size) < page_data.total;
+            let items: Vec<Value> = page_data
+                .items
+                .into_iter()
+                .map(|line| {
+                    json!({
+                        "ts": line.ts,
+                        "level": line.level,
+                        "target": line.target,
+                        "message": line.message,
+                        "fields": Value::Object(line.fields),
+                        "raw": line.raw,
+                    })
+                })
+                .collect();
+            Json(json!({
+                "items": items,
+                "total": page_data.total,
+                "page": page,
+                "page_size": page_size,
+                "file": name,
+                "truncated": page_data.truncated,
+                "has_next": has_next,
+                "has_prev": page > 0,
+            }))
+            .into_response()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Parsed as ours, gone from disk: a rotation or a sweep between the
+            // listing and the read. 404 with the name, so the UI can refresh.
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("no such log file: {name}") })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("cannot read {name}: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Build a [`logs::LogFilter`] from the query string.
+fn app_filter_from(params: &HashMap<String, String>) -> Result<logs::LogFilter, String> {
+    Ok(logs::LogFilter {
+        level: logs::level_from(params)?,
+        search: params
+            .get("search")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        since: parse_time(params, "since")?,
+    })
+}
+
+/// Map a `?file=` resolution failure to its status.
+///
+/// A name this server would never have written is the client's mistake (`400`,
+/// and no filesystem access was attempted). A server with no log files yet is
+/// simply absent (`404`), which the manager turns into "nothing logged yet".
+fn app_log_error(err: logs::ResolveError) -> Response {
+    match err {
+        logs::ResolveError::InvalidName(message) => bad_request(message),
+        logs::ResolveError::NoFiles(message) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": message }))).into_response()
+        }
+    }
 }
 
 /// Build a [`QueryFilter`] from the query string, rejecting anything unclear.
@@ -568,12 +727,53 @@ mod tests {
         assert_eq!(API_VERSION, 1, "the contract starts at 1");
     }
 
+    // -- application-log routes (REMOTE-SERVER-SPEC §4) ---------------------
+
+    /// SPEC §4.3: a rejected file name is a 400, an empty log directory is a
+    /// 404. The two must not collapse into one status, because the manager
+    /// words them differently ("bad request" vs "nothing logged yet").
+    #[test]
+    fn app_log_errors_map_to_400_and_404() {
+        assert_eq!(
+            app_log_error(logs::ResolveError::InvalidName("nope".into())).status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            app_log_error(logs::ResolveError::NoFiles("empty".into())).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn app_log_filters_are_optional_and_validated() {
+        let empty = app_filter_from(&params(&[])).expect("no filters");
+        assert!(empty.level.is_none() && empty.search.is_none() && empty.since.is_none());
+
+        let filled = app_filter_from(&params(&[
+            ("level", "error"),
+            ("search", "  clickhouse  "),
+            ("since", "2026-11-10T00:00:00Z"),
+        ]))
+        .expect("filled");
+        assert_eq!(filled.level.as_deref(), Some("ERROR"), "normalised");
+        assert_eq!(filled.search.as_deref(), Some("clickhouse"), "trimmed");
+        assert!(filled.since.is_some());
+
+        let bad_level = app_filter_from(&params(&[("level", "loud")])).expect_err("unknown");
+        assert!(bad_level.contains("loud"), "{bad_level}");
+
+        let bad_since =
+            app_filter_from(&params(&[("since", "yesterday")])).expect_err("not rfc3339");
+        assert!(
+            bad_since.contains("since") && bad_since.contains("RFC 3339"),
+            "{bad_since}"
+        );
+    }
+
     /// The advertised capability list is exactly the set of routes [`router`]
     /// exposes. Changing this list is a wire-contract change: the manager gates
     /// UI on it, so a capability that names no route makes it offer a page that
     /// can only 404, and a route with no capability is unreachable UI.
-    ///
-    /// `logs.app` is deliberately absent until the `/logs/app` route lands in R3.
     #[test]
     fn capabilities_are_unique_and_cover_routes() {
         let mut seen: Vec<&str> = Vec::new();
@@ -591,6 +791,7 @@ mod tests {
                 "schema.reload",
                 "schema.list",
                 "logs.queries",
+                "logs.app",
             ],
             "capabilities must match the routes in `router` exactly"
         );

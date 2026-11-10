@@ -183,6 +183,42 @@ could not run at all.
 | `test-workspace/scripts/excel-pivot-e2e.ps1` | The acceptance test: a real PivotTable with real members from ClickHouse. |
 | `scripts/test-excel-compat.ps1` (repo root) | The Excel gate: MSOLAP preflight, an eMondrian control, then MDX through `/xmla`. |
 
+### Control-plane probe (remote server)
+
+`test-workspace/scripts/remote-server-probe.ps1` is the acceptance gate for
+[`plans/REMOTE-SERVER-SPEC.md`](../plans/REMOTE-SERVER-SPEC.md) §1, §2 and §4:
+it checks what a manager and an operator get over HTTP rather than what the
+code intends — `api_version` and the `capabilities` list, the log file listing,
+one paged read of the application log, every `?file=` rejection (traversal,
+foreign prefix, wrong date shape) as `400`, a well-formed absent name as `404`,
+and `401` for anonymous callers.
+
+```powershell
+# against a server on plain loopback (SPEC §2.3 row 1)
+powershell -ExecutionPolicy Bypass -File test-workspace/scripts/remote-server-probe.ps1 `
+    -BaseUrl http://127.0.0.1:8099 -Username studio -Password s3cret
+
+# against the same server over HTTPS with verification ON (SPEC §2.7)
+powershell -ExecutionPolicy Bypass -File test-workspace/scripts/remote-server-probe.ps1 `
+    -BaseUrl https://127.0.0.1:8098 -Cacert "$env:TEMP\rolap-tls\cert.pem" `
+    -Username studio -Password s3cret
+
+# the startup refusal instead (SPEC §2.4): starts the binary with a
+# non-loopback bind and no certificate, and requires a non-zero exit whose
+# message names the address, both variables, and the loopback alternative
+powershell -ExecutionPolicy Bypass -File test-workspace/scripts/remote-server-probe.ps1 -CheckRefusal
+```
+
+`-Cacert` is mandatory for an `https` base URL: the point of the TLS gate is
+that verification stays on, so the script refuses to run without a CA to verify
+against rather than offering a way to disable it. A development certificate is
+made by [`scripts/gen-dev-cert.ps1`](../scripts/gen-dev-cert.ps1).
+
+Verified 2026-11-11 against `target\debug\rolap-server.exe`: 32/32 over
+`http://127.0.0.1:8099`, 32/32 over `https://127.0.0.1:8098` with `--cacert`
+(and `curl` without it failing with exit 60, plain HTTP getting no application
+response from the TLS port), 6/6 on the refusal check.
+
 ### Rowset shape is part of the contract
 
 The client builds its rowset store from the `xsd:schema` we send, and it reads

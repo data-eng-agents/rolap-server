@@ -133,7 +133,7 @@ of failing.
 | R0 | Version + capability contract (`/server/info`: `api_version`, `capabilities`); manager hides, never throws | `rolap-server/src/control.rs`, desktop capability store, sidebar/page gating | `[~]` |
 | R1 | Bind policy + TLS (`ROLAP_BIND` loopback default, `ROLAP_TLS_CERT/KEY`, refuse non-loopback cleartext, `ROLAP_TRUST_PROXY`) | `rolap-server` entry point | `[x]` |
 | R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, documented `sc.exe`, service-safe log dir) | `rolap-server`, `packaging/` | `[ ]` |
-| R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs` | `[ ]` |
+| R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs`, `rolap-server/src/logs.rs` | `[x]` |
 | R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, degradation, inline errors) | `pages/Logs.vue`, log store, e2e journey | `[ ]` |
 | R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, Settings page | `[ ]` |
 | R6 | `docs/DEPLOYMENT.md`, packaging artifacts, live evidence in `docs/reports/REMOTE-SERVER.md` | docs | `[ ]` |
@@ -154,8 +154,21 @@ off loopback whose message names the address, both variables and the loopback
 alternative (12 unit tests in `main.rs`). R0's server half shipped
 (`api_version` + `capabilities` on `/server/info`, exact-list test); the manager
 half is the capability store and page gating that R4 needs, so R0 stays `[~]`
-until then. `logs.app` is deliberately *not* advertised yet: a capability with
-no route is a lie the manager acts on, so it arrives with the route in R3.
+until then.
+
+**R3 shipped the same day** — `rolap-server/src/logs.rs` owns the file naming,
+listing, tail scan and line parsing, and `control.rs` exposes it as
+`GET /logs/app/files` and `GET /logs/app` (SPEC §4): newest-first listing, one
+file per request, level/search/since filtering, `page` 0-based like
+`/logs/queries`, a 32 MiB scan budget answered honestly with `truncated`, and
+non-JSON lines as `level: RAW` rather than dropped. Path safety is one exact
+parse (`{prefix}.{YYYY-MM-DD}[.{n}]`) that runs before any filesystem access, so
+traversal, a foreign prefix and a URL-encoded separator are `400` without I/O
+and a well-formed absent name is `404`. `logs.app` is advertised now that the
+routes exist. 45 unit tests in the crate; live evidence from
+`test-workspace/scripts/remote-server-probe.ps1` (new, promoted from the
+session's probe) is 32/32 over HTTP and 32/32 over HTTPS with `--cacert`, plus
+6/6 on the R1 refusal, recorded in `test-workspace/README.md`.
 
 ---
 

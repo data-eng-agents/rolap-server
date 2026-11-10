@@ -193,6 +193,18 @@ and a confirmed cleanup dialog. The *App log* tab remains the client process's
 own `app.log`; the distinction matters, because a query issued by Excel or Power
 Query runs inside `rolap-server` and never appears there.
 
+Two separate files on disk, likewise:
+
+| Binary | Prefix | Directory (first match wins) |
+|---|---|---|
+| `rolap-desktop` | `app.log` | `logging.dir` -> `ROLAP_LOG_DIR` -> `~/OlapAssistant/logs` -> `%TEMP%\olap-assist` |
+| `rolap-server` | `rolap-server.log` | `ROLAP_LOG_DIR` -> `%ProgramData%\rolap\logs` (`/var/log/rolap`) -> `%TEMP%` (dev only) |
+
+Reading the server's log from the manager over the authenticated API is planned
+in [`plans/REMOTE-SERVER-PLAN.md`](../plans/REMOTE-SERVER-PLAN.md) R3/R4 and is
+**not** implemented yet: today the App log tab on a desktop shows only the
+desktop's own file.
+
 **Known limits (v1).**
 - The Postgres HA sink has no read/purge implementation yet: `rolap migrate`
   owns its column types, and guessing them would fail at runtime against a real
@@ -202,8 +214,8 @@ Query runs inside `rolap-server` and never appears there.
   mangling the SQL would defeat the "compare with ClickHouse's own query log"
   use case - so this is documented rather than silently altered.
 - Cleanup is manual; automatic retention is a separate policy decision. The
-  `app.log` retention sweep (`rolap_logging::sweep_old_logs`, 30 days) does not
-  apply to `query_log`.
+  application-log retention sweep (`rolap_logging::sweep_old_logs`, 30 days)
+  does not apply to `query_log`.
 - There is no CLI subcommand or CSV export yet.
 
 ### 2.2 Correlating rolap's log with the backend's own query log

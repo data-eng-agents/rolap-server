@@ -47,13 +47,38 @@ pub const RETENTION_SWEEP_DAYS: u32 = DEFAULT_RETENTION_DAYS;
 /// Filename prefix; the rolling appender appends `.<YYYY-MM-DD>`.
 pub const FILE_PREFIX: &str = "app.log";
 
-/// Cloneable handle onto the shared rolling appender.
+/// The two rotation policies a log sink can implement.
+///
+/// `Daily` is `tracing_appender`'s appender: one file per calendar day, no size
+/// limit. `Sized` adds a per-day byte cap so a single busy day cannot produce
+/// an unbounded file.
+enum Sink {
+    Daily(rolling::RollingFileAppender),
+    Sized(SizeRollingAppender),
+}
+
+impl std::io::Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Sink::Daily(a) => a.write(buf),
+            Sink::Sized(a) => a.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Sink::Daily(a) => a.flush(),
+            Sink::Sized(a) => a.flush(),
+        }
+    }
+}
+
+/// Cloneable handle onto the shared log sink.
 ///
 /// The `Mutex` lives *inside* the `Arc` so the open file handle is shared
-/// across writers. (`std` has no `impl Write for &W`, so a bare `&Appender`
+/// across writers. (`std` has no `impl Write for &W`, so a bare `&Sink`
 /// cannot be used as a writer.)
 #[derive(Clone)]
-struct SharedAppender(Arc<Mutex<rolling::RollingFileAppender>>);
+struct SharedAppender(Arc<Mutex<Sink>>);
 
 impl std::io::Write for SharedAppender {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -66,29 +91,124 @@ impl std::io::Write for SharedAppender {
     }
 }
 
+/// One day's file, capped at `max_size` bytes, rolling to `{prefix}.{date}.{n}`.
+///
+/// Naming keeps the day in every filename (`…log.2026-11-10`, `.1`, `.2`) so a
+/// plain directory listing sorts chronologically and [`sweep_old_logs`] can
+/// age them out by date alone. A write that would cross the cap starts a new
+/// index rather than splitting, so a file only exceeds the cap by a single
+/// oversized write.
+struct SizeRollingAppender {
+    dir: PathBuf,
+    prefix: String,
+    max_size: u64,
+    file: Option<std::fs::File>,
+    date: chrono::NaiveDate,
+    index: u32,
+    size: u64,
+}
+
+impl SizeRollingAppender {
+    fn new(dir: PathBuf, prefix: &str, max_size: u64) -> Self {
+        Self {
+            dir,
+            prefix: prefix.to_string(),
+            max_size,
+            file: None,
+            date: chrono::Utc::now().date_naive(),
+            index: 0,
+            size: 0,
+        }
+    }
+
+    /// `{prefix}.{date}` for index 0, `{prefix}.{date}.{n}` beyond it.
+    fn path_for(&self, date: chrono::NaiveDate, index: u32) -> PathBuf {
+        let day = date.format("%Y-%m-%d");
+        let name = if index == 0 {
+            format!("{}.{day}", self.prefix)
+        } else {
+            format!("{}.{day}.{index}", self.prefix)
+        };
+        self.dir.join(name)
+    }
+
+    /// Open `date`/`index` for appending, adopting the size already on disk so
+    /// a restarted process keeps counting against the same cap.
+    fn open(&mut self, date: chrono::NaiveDate, index: u32) -> std::io::Result<()> {
+        let path = self.path_for(date, index);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        self.file = Some(file);
+        self.date = date;
+        self.index = index;
+        Ok(())
+    }
+}
+
+impl std::io::Write for SizeRollingAppender {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let today = chrono::Utc::now().date_naive();
+        if self.file.is_none() || today != self.date {
+            // A new day always starts at index 0, whatever the size state was.
+            self.open(today, 0)?;
+        } else if self.size > 0 && self.size + buf.len() as u64 > self.max_size {
+            self.open(today, self.index + 1)?;
+        }
+        let file = self.file.as_mut().expect("opened above");
+        let n = file.write(buf)?;
+        self.size += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(f) => f.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
 /// A `MakeWriter` that follows the log directory, so the Settings page can move
 /// the log at runtime without rebuilding the subscriber.
 ///
 /// This is deliberately simpler than a `tracing_subscriber::reload` layer: the
 /// reload handle's type is an awkward generic, and swapping a path behind an
 /// `RwLock` gets the same result with none of that surface.
-type AppenderCache = Mutex<Option<(PathBuf, String, Arc<Mutex<rolling::RollingFileAppender>>)>>;
+type AppenderCache = Mutex<Option<(PathBuf, String, Arc<Mutex<Sink>>)>>;
 
 struct DirWriter {
     dir: Arc<RwLock<PathBuf>>,
+    prefix: String,
+    max_size: Option<u64>,
     cache: AppenderCache,
 }
 
 impl DirWriter {
-    fn new(dir: PathBuf) -> Self {
+    fn new(dir: PathBuf, prefix: &str, max_size: Option<u64>) -> Self {
         Self {
             dir: Arc::new(RwLock::new(dir)),
+            prefix: prefix.to_string(),
+            max_size,
             cache: Mutex::new(None),
         }
     }
 
     fn shared(&self) -> Arc<RwLock<PathBuf>> {
         self.dir.clone()
+    }
+
+    fn sink(&self, dir: &Path) -> Sink {
+        match self.max_size {
+            None => Sink::Daily(rolling::daily(dir, &self.prefix)),
+            Some(max) => Sink::Sized(SizeRollingAppender::new(
+                dir.to_path_buf(),
+                &self.prefix,
+                max,
+            )),
+        }
     }
 }
 
@@ -108,16 +228,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DirWriter {
             .is_some_and(|(d, day, _)| *d == dir && *day == today);
         if !reusable {
             let _ = std::fs::create_dir_all(&dir);
-            let appender = Arc::new(Mutex::new(rolling::daily(&dir, FILE_PREFIX)));
+            let appender = Arc::new(Mutex::new(self.sink(&dir)));
             *cache = Some((dir, today, appender));
         }
         match cache.as_ref() {
             Some((_, _, a)) => SharedAppender(a.clone()),
-            // Unreachable: the branch above always populates the cache.
-            None => SharedAppender(Arc::new(Mutex::new(rolling::daily(
-                default_dir(),
-                FILE_PREFIX,
-            )))),
+            None => SharedAppender(Arc::new(Mutex::new(self.sink(&default_dir())))),
         }
     }
 }
@@ -226,10 +342,20 @@ pub fn resolve_dir(explicit: Option<&Path>) -> PathBuf {
 
 /// Install the global subscriber. Safe to call once per process.
 ///
+/// `file_prefix` names the file family (`app.log` for the desktop,
+/// `rolap-server.log` for the server). `max_size` is the opt-in per-day byte
+/// cap: `None` keeps daily-only rotation, `Some(n)` rolls to
+/// `{prefix}.{date}.1`, `.2`, … once a day's file would exceed `n`.
+///
 /// Returns the directory actually used, so callers can log or display it.
-pub fn init(explicit_dir: Option<&Path>, retention_days: u32) -> PathBuf {
+pub fn init(
+    explicit_dir: Option<&Path>,
+    file_prefix: &str,
+    max_size: Option<u64>,
+    retention_days: u32,
+) -> PathBuf {
     let dir = resolve_dir(explicit_dir);
-    if let Err(e) = init_inner(&dir, retention_days) {
+    if let Err(e) = init_inner(&dir, file_prefix, max_size, retention_days) {
         // Never take the process down over logging, but never be silent either.
         eprintln!(
             "rolap-logging: could not install subscriber in {}: {e}",
@@ -240,13 +366,18 @@ pub fn init(explicit_dir: Option<&Path>, retention_days: u32) -> PathBuf {
     dir
 }
 
-fn init_inner(dir: &Path, retention_days: u32) -> Result<(), String> {
+fn init_inner(
+    dir: &Path,
+    file_prefix: &str,
+    max_size: Option<u64>,
+    retention_days: u32,
+) -> Result<(), String> {
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Err(format!("create_dir_all({}) failed: {e}", dir.display()));
     }
-    sweep_old_logs(dir, retention_days);
+    sweep_old_logs(dir, file_prefix, retention_days);
 
-    let writer = DirWriter::new(dir.to_path_buf());
+    let writer = DirWriter::new(dir.to_path_buf(), file_prefix, max_size);
     let shared = writer.shared();
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,rolap_server=debug,rolap_xmla=debug"));
@@ -272,7 +403,9 @@ fn init_inner(dir: &Path, retention_days: u32) -> Result<(), String> {
     tracing::info!(
         target: "logging",
         log_dir = %dir.display(),
-        log_file_prefix = FILE_PREFIX,
+        log_file_prefix = file_prefix,
+        // 0 means "no size cap"; the value is the resolved policy either way.
+        max_size_bytes = max_size.unwrap_or(0),
         retention_days,
         "centralized logging initialised"
     );
@@ -324,22 +457,27 @@ pub fn current_dir() -> PathBuf {
         .unwrap_or_else(default_dir)
 }
 
-/// Delete `app.log.<date>` files older than `retention_days`.
+/// Delete `{prefix}.<date>` and `{prefix}.<date>.<n>` files older than
+/// `retention_days`.
 ///
 /// Swept at startup. Unparseable names are left alone: deleting a file because
 /// its name looked wrong would be worse than keeping it.
-pub fn sweep_old_logs(dir: &Path, retention_days: u32) {
+pub fn sweep_old_logs(dir: &Path, file_prefix: &str, retention_days: u32) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days as i64);
+    let prefix = format!("{file_prefix}.");
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        // `{date}` or `{date}.{n}` — the size-rotation index is not part of the
+        // date, so take the first dot-separated segment after the prefix.
         let Some(date) = name
-            .strip_prefix(&format!("{FILE_PREFIX}."))
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.split('.').next())
             .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
         else {
             continue;
@@ -620,7 +758,7 @@ mod tests {
             std::fs::write(f, b"x").unwrap();
         }
 
-        sweep_old_logs(&dir, DEFAULT_RETENTION_DAYS);
+        sweep_old_logs(&dir, FILE_PREFIX, DEFAULT_RETENTION_DAYS);
 
         assert!(!old.exists(), "old log should be swept");
         assert!(recent.exists(), "today's log must survive");
@@ -632,6 +770,198 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The server must not write into the desktop's `app.log`.
+    ///
+    /// `init` installs a global subscriber and may only be called once per
+    /// process (`init_writes_a_self_documenting_first_line` owns that slot), so
+    /// the prefix contract is asserted through `DirWriter`, which is what
+    /// `init` constructs.
+    #[test]
+    fn init_uses_custom_prefix() {
+        use std::io::Write as _;
+        use tracing_subscriber::fmt::MakeWriter as _;
+
+        let dir = scratch("custom-prefix");
+        let writer = DirWriter::new(dir.clone(), "rolap-server.log", None);
+        let mut w = writer.make_writer();
+        w.write_all(b"server line\n").unwrap();
+        drop(w);
+
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let server = dir.join(format!("rolap-server.log.{today}"));
+        let desktop = dir.join(format!("{FILE_PREFIX}.{today}"));
+
+        assert!(server.exists(), "expected {}", server.display());
+        assert!(
+            std::fs::read_to_string(&server)
+                .unwrap()
+                .contains("server line"),
+            "the custom prefix must carry the written line"
+        );
+        assert!(
+            !desktop.exists(),
+            "a custom prefix must not create the desktop's {FILE_PREFIX}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_removes_old_files_with_custom_prefix() {
+        let dir = scratch("sweep-custom");
+        let prefix = "rolap-server.log";
+        let old = dir.join(format!("{prefix}.2000-01-01"));
+        let recent = dir.join(format!(
+            "{prefix}.{}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        ));
+        // A desktop file of the same age must not be swept by a server sweep.
+        let other_prefix = dir.join(format!("{FILE_PREFIX}.2000-01-01"));
+        for f in [&old, &recent, &other_prefix] {
+            std::fs::write(f, b"x").unwrap();
+        }
+
+        sweep_old_logs(&dir, prefix, DEFAULT_RETENTION_DAYS);
+
+        assert!(!old.exists(), "old {prefix} file should be swept");
+        assert!(recent.exists(), "today's {prefix} file must survive");
+        assert!(
+            other_prefix.exists(),
+            "a sweep for {prefix} must not delete {FILE_PREFIX} files"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_rotation_rolls_when_limit_reached() {
+        use std::io::Write as _;
+
+        let dir = scratch("size-roll");
+        let prefix = "rolap-server.log";
+        let max = 64;
+        let mut app = SizeRollingAppender::new(dir.clone(), prefix, max);
+
+        // Ten 16-byte writes: the cap is crossed several times.
+        for i in 0..10u8 {
+            app.write_all(&[b'a' + i; 16]).unwrap();
+        }
+        app.flush().unwrap();
+        // Close before measuring: the assertion is about what is on disk, not
+        // about what an open handle believes.
+        drop(app);
+
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let first = dir.join(format!("{prefix}.{today}"));
+        let second = dir.join(format!("{prefix}.{today}.1"));
+
+        assert!(first.exists(), "day file missing: {}", first.display());
+        assert!(
+            second.exists(),
+            "overflow must roll to {prefix}.{{date}}.1: {}",
+            second.display()
+        );
+        let first_len = std::fs::metadata(&first).unwrap().len();
+        assert!(
+            first_len <= max,
+            "the active day's first file must stay within the cap, got {first_len} > {max}"
+        );
+        // Nothing lost: every file of this prefix together holds every byte.
+        let mut total = 0u64;
+        let mut listing = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&format!("{prefix}.")) {
+                continue;
+            }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            total += len;
+            listing.push(format!("{name}={len}"));
+        }
+        assert_eq!(
+            total, 160,
+            "every byte must land in some file; saw {listing:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A date change must start at index 0 even when the previous day had
+    /// already rolled. The clock is simulated by opening a past day directly.
+    #[test]
+    fn size_rotation_respects_new_day() {
+        use std::io::Write as _;
+
+        let dir = scratch("size-new-day");
+        let prefix = "app.log";
+        let mut app = SizeRollingAppender::new(dir.clone(), prefix, 1024);
+        let yesterday = chrono::Utc::now().date_naive() - chrono::Duration::days(1);
+        app.open(yesterday, 3).unwrap();
+
+        app.write_all(b"after midnight\n").unwrap();
+        app.flush().unwrap();
+
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let today_file = dir.join(format!("{prefix}.{today}"));
+        let yesterday_rolled = dir.join(format!("{prefix}.{}.4", yesterday.format("%Y-%m-%d")));
+        assert!(
+            today_file.exists(),
+            "a new day starts {prefix}.{{newdate}}: {}",
+            today_file.display()
+        );
+        assert!(
+            !yesterday_rolled.exists(),
+            "the previous day's index must not be incremented"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_removes_size_rolled_files() {
+        let dir = scratch("sweep-sized");
+        let prefix = "rolap-server.log";
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let old_first = dir.join(format!("{prefix}.2000-01-01"));
+        let old_rolled = dir.join(format!("{prefix}.2000-01-01.2"));
+        let today_file = dir.join(format!("{prefix}.{today}"));
+        let today_rolled = dir.join(format!("{prefix}.{today}.1"));
+        for f in [&old_first, &old_rolled, &today_file, &today_rolled] {
+            std::fs::write(f, b"x").unwrap();
+        }
+
+        sweep_old_logs(&dir, prefix, DEFAULT_RETENTION_DAYS);
+
+        assert!(!old_first.exists(), "old day file should be swept");
+        assert!(!old_rolled.exists(), "old rolled file should be swept");
+        assert!(today_file.exists(), "today's file must survive");
+        assert!(
+            today_rolled.exists(),
+            "today's rolled file must survive too"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_max_size_is_daily_only() {
+        use std::io::Write as _;
+        use tracing_subscriber::fmt::MakeWriter as _;
+
+        let dir = scratch("no-size-cap");
+        let writer = DirWriter::new(dir.clone(), FILE_PREFIX, None);
+        for _ in 0..200 {
+            let mut w = writer.make_writer();
+            w.write_all(&[b'z'; 512]).unwrap();
+        }
+
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        assert!(
+            dir.join(format!("{FILE_PREFIX}.{today}")).exists(),
+            "the daily file must exist"
+        );
+        assert!(
+            !dir.join(format!("{FILE_PREFIX}.{today}.1")).exists(),
+            "with max_size = None there must never be a rolled file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn init_writes_a_self_documenting_first_line() {
         // A global subscriber can only be installed once per process, so this
@@ -639,7 +969,7 @@ mod tests {
         // directly below so the file-writing behaviour is still covered
         // without a second init.
         let dir = scratch("init");
-        let used = init(Some(&dir), DEFAULT_RETENTION_DAYS);
+        let used = init(Some(&dir), FILE_PREFIX, None, DEFAULT_RETENTION_DAYS);
         assert_eq!(used, dir);
         tracing::info!(target: "test", "hello from the test");
         let target = dir.join(format!(
@@ -715,7 +1045,7 @@ mod tests {
         use tracing_subscriber::fmt::MakeWriter as _;
         let first = scratch("writer-a");
         let second = scratch("writer-b");
-        let writer = DirWriter::new(first.clone());
+        let writer = DirWriter::new(first.clone(), FILE_PREFIX, None);
         let shared = writer.shared();
 
         let mut w = writer.make_writer();

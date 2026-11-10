@@ -47,6 +47,10 @@ pub fn run() {
             // project folder's logs/ dir, then %TEMP%\olap-assist.
             let log_dir = rolap_logging::init(
                 Some(&assist_config.default_log_dir()),
+                rolap_logging::FILE_PREFIX,
+                // The desktop writes little; daily rotation is enough and keeps
+                // its Settings card describing one file per day.
+                None,
                 rolap_logging::DEFAULT_RETENTION_DAYS,
             );
             tracing::info!(target: "startup", log_dir = %log_dir.display(), "desktop starting");

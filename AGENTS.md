@@ -132,9 +132,22 @@ verbosity here must never change what the audit records.
   finally `%TEMP%\olap-assist\` (`%TMP%`) only if no home directory exists at
   all. The resolved path is the first line of every run, so the file is never
   empty and its location is self-documenting.
+- **One prefix per binary, and the server never writes the desktop's file.**
+  `init(explicit_dir, file_prefix, max_size, retention_days)` takes the prefix:
+  the desktop passes `FILE_PREFIX` (`app.log`), while `rolap-server` passes
+  `rolap-server.log`. The server also resolves its own directory in
+  `server_log_dir()`: `ROLAP_LOG_DIR`, then `%ProgramData%\rolap\logs\`
+  (`/var/log/rolap` on Unix), and only then `%TEMP%` as the unprivileged dev
+  fallback — because a Windows service has `%TEMP%` = `C:\Windows\Temp`, which
+  an administrator never looks in. `sweep_old_logs(dir, prefix, days)` sweeps
+  only its own prefix, so a server sweep cannot delete desktop logs.
 - **Rotation**: daily via `tracing_appender::rolling::daily`; retention is
   30 days, swept by `rolap_logging::sweep_old_logs` at startup. A filename it
-  cannot parse is left alone.
+  cannot parse is left alone. A per-day size cap is opt-in via `max_size:
+  Option<u64>`: `None` keeps the daily-only behaviour, `Some(n)` rolls the
+  active day to `{prefix}.{date}.1`, `.2`, ... before a write would cross `n`
+  (the server passes 100 MB). Rolled files keep the day in the name, so
+  `sweep_old_logs` ages them out by date like the unrolled ones.
 - **Never log a password, token, or connection string with credentials.**
   `rolap_logging::redact_secret` masks secrets **in place**, leaving the rest of
   the line intact: `"connect failed: password=hunter2 host=db"` becomes

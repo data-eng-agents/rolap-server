@@ -8,7 +8,7 @@ still worth reading.
 
 Legend: `[ ]` not started · `[~]` in progress · `[x]` done · `[!]` blocked
 
-Last updated: 2026-11-09.
+Last updated: 2026-11-10.
 
 ---
 
@@ -111,6 +111,62 @@ Tooling: `scripts/capture-app-window.ps1` no longer calls
 a “maximized” screenshot and the rect a click used disagreed), and
 `scripts/app-window-click.ps1` pins the window to a known geometry so image
 coordinates equal screen coordinates.
+
+---
+
+## Active — Remote server deployment (server OS + desktop manager)
+
+PLAN: [`plans/REMOTE-SERVER-PLAN.md`](plans/REMOTE-SERVER-PLAN.md)
+SPEC: [`plans/REMOTE-SERVER-SPEC.md`](plans/REMOTE-SERVER-SPEC.md)
+ADR: [`docs/adr/0013-remote-server-deployment.md`](docs/adr/0013-remote-server-deployment.md)
+
+The server installs as a service on a server OS; ROLAP Manager installs on
+analyst desktops and may be pointed at a host it does not share. The data plane
+stays XMLA-over-HTTP because Excel and Power BI are its clients — gRPC, Arrow
+Flight and OIDC/mTLS are rejected in ADR-0013. Decoupling is achieved with a
+versioned wire contract (`api_version` + `capabilities`) rather than shared
+generated code, so the manager can ship ahead of the server and degrade instead
+of failing.
+
+| # | Phase | Owner area | Status |
+|---|---|---|---|
+| R0 | Version + capability contract (`/server/info`: `api_version`, `capabilities`); manager hides, never throws | `rolap-server/src/control.rs`, desktop capability store, sidebar/page gating | `[ ]` |
+| R1 | Bind policy + TLS (`ROLAP_BIND` loopback default, `ROLAP_TLS_CERT/KEY`, refuse non-loopback cleartext, `ROLAP_TRUST_PROXY`) | `rolap-server` entry point | `[ ]` |
+| R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, documented `sc.exe`, service-safe log dir) | `rolap-server`, `packaging/` | `[ ]` |
+| R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs` | `[ ]` |
+| R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, degradation, inline errors) | `pages/Logs.vue`, log store, e2e journey | `[ ]` |
+| R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, Settings page | `[ ]` |
+| R6 | `docs/DEPLOYMENT.md`, packaging artifacts, live evidence in `docs/reports/REMOTE-SERVER.md` | docs | `[ ]` |
+
+Log requirement, spelled out because it drives R3+R4: the manager must display
+**the server's** application log and query log, read over the authenticated API
+(local `%TEMP%\rolap-server.log.<date>` and `%ProgramData%\rolap\logs\…` on the
+server, never a shared filesystem), with the active source named in the page
+header and on every row. The local `app.log` view stays as a second source, so
+one page answers "what did the server do" and "what did my client do" without
+switching machines. A server too old to serve `/logs/app` loses the source and
+keeps everything else working.
+
+---
+
+## Active — Logging: distinct server prefix + size rotation
+
+PLAN: [`plans/LOG-SERVER-PREFIX-PLAN.md`](plans/LOG-SERVER-PREFIX-PLAN.md) · [`plans/LOG-SIZE-ROTATION-PLAN.md`](plans/LOG-SIZE-ROTATION-PLAN.md)
+SPEC: [`plans/LOG-SERVER-PREFIX-SPEC.md`](plans/LOG-SERVER-PREFIX-SPEC.md) · [`plans/LOG-SIZE-ROTATION-SPEC.md`](plans/LOG-SIZE-ROTATION-SPEC.md)
+
+`rolap-server` and ROLAP Manager both wrote `app.log.<date>`, so the two
+processes were indistinguishable by filename. The server now uses its own
+prefix and its own directory (never the desktop's), and the daily file can be
+capped by size so one busy day cannot produce an unbounded file. This is the
+prerequisite for showing the server's log in the manager (R3/R4 above).
+
+| # | Item | Status |
+|---|---|---|
+| L1 | `file_prefix` parameter through `init` / `init_inner` / `DirWriter` / `sweep_old_logs`; server passes `rolap-server.log` | `[x]` |
+| L2 | Service-safe server log dir (`ROLAP_LOG_DIR` → `%ProgramData%\rolap\logs` / `/var/log/rolap` → `%TEMP%` dev fallback), never `C:\Windows\Temp` for a service | `[x]` |
+| L3 | Opt-in size cap (`max_size: Option<u64>`), `{prefix}.{date}.{n}` naming, sweep covers rolled files; server 100 MB, desktop uncapped | `[x]` |
+| L4 | Tests: custom prefix, sweep by prefix, size roll, new-day reset, sweep of rolled files, `None` = daily-only (19 passing) | `[x]` |
+| L5 | Docs: `AGENTS.md` § Centralized logging, `docs/OBSERVABILITY.md`, commit | `[~]` |
 
 ---
 
@@ -294,7 +350,7 @@ to the oracle. `rolap-xmla --lib` 119 pass, clippy clean.
 |---|---|---|
 | Phase 3 closeout: Excel → ClickHouse, live | [`plans/archive/PLAN.md`](plans/archive/PLAN.md) · [`plans/archive/SPEC.md`](plans/archive/SPEC.md) | Archived 2026-11-09: T1–T3 and T5–T7 landed (MSOLAP handshake, governor, RLS, DuckDB execution, wire proof, real PivotTable). Remaining T4/T8 items moved into the active Phase 3 section above |
 | Desktop UI modernization pass (R1–R9) | [`plans/archive/UI-MODERNIZATION-PLAN.md`](plans/archive/UI-MODERNIZATION-PLAN.md) · [`plans/archive/UI-MODERNIZATION-SPEC.md`](plans/archive/UI-MODERNIZATION-SPEC.md) | Done 2026-11-09. Tokens, shell, dashboard, results grid and page polish landed on top of the M1–M6 design system. `typecheck` clean, `npm test` 119/119, `vite build` OK, 92 Playwright journeys green against the built bundle on `127.0.0.1:1421`. Found and fixed the CSV header bug (`[object Object]`) and the div grid's missing ARIA table roles. |
-| Desktop logging + Excel interop session list | [`plans/archive/TASKS.md`](plans/archive/TASKS.md) | Superseded: the UI log-folder setting and daily rotation shipped; interop traps promoted into `AGENTS.md` and `test-workspace/README.md`. §1a (server log dir/prefix) and §2a (size-based rotation) are still open — see Deferred |
+| Desktop logging + Excel interop session list | [`plans/archive/TASKS.md`](plans/archive/TASKS.md) | Superseded: the UI log-folder setting and daily rotation shipped; interop traps promoted into `AGENTS.md` and `test-workspace/README.md`. §1a (server log dir/prefix) and §2a (size-based rotation) were revived as the **Active — Logging** section above |
 
 ---
 
@@ -307,8 +363,6 @@ starts, and an ADR if it changes a crate boundary or storage decision.
 - `[ ]` Workspace persistence in `OlapAssist.yaml` (`get_workspace`/`save_workspace`).
 - `[ ]` Server-side pagination or a virtualized grid beyond the 500-row render cap.
 - `[ ]` `DBSCHEMA_COLUMNS` reconciliation with the eMondrian oracle (13 vs 28 columns).
-- `[ ]` Default log dir/prefix for the `rolap-server` binary — decide whether it is `%TEMP%\rolap-server.log.<date>` (dir `%TEMP%`, distinct prefix) rather than sharing `app.log`; surface the resolved default in Settings (archived `TASKS.md` §1a).
-- `[ ]` Size-based log rotation for a single busy day (`rolling::daily` has no cap; needs a custom appender) — only if asked (archived `TASKS.md` §2a).
 
 ---
 

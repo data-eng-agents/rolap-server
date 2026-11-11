@@ -265,6 +265,21 @@ Check 'a well-formed but absent name is 404' ($absent.status -eq 404) "status $(
 $badLevel = Request "$BaseUrl/logs/app?level=loud"
 Check 'an unknown level is 400' ($badLevel.status -eq 400) "status $($badLevel.status): $($badLevel.body)"
 
+# SPEC §4.2 (R4): the manager's "errors and warnings" view is one request, so a
+# comma-separated level set must be accepted - and it must actually filter.
+$levelSet = Request "$BaseUrl/logs/app?level=ERROR,WARN&page_size=5"
+Check 'a level set is 200' ($levelSet.status -eq 200) "status $($levelSet.status): $($levelSet.body)"
+$levelSetJson = $null
+try { $levelSetJson = $levelSet.body | ConvertFrom-Json } catch { }
+if ($levelSetJson) {
+    $wrong = @($levelSetJson.items) | Where-Object { $_.level -ne 'ERROR' -and $_.level -ne 'WARN' }
+    Check 'a level set returns only those levels' ($wrong.Count -eq 0) $levelSet.body
+}
+$badSet = Request "$BaseUrl/logs/app?level=ERROR,loud"
+Check 'an unknown member of a level set is 400' ($badSet.status -eq 400) "status $($badSet.status): $($badSet.body)"
+$emptyMember = Request "$BaseUrl/logs/app?level=ERROR,"
+Check 'an empty member of a level set is 400' ($emptyMember.status -eq 400) "status $($emptyMember.status): $($emptyMember.body)"
+
 # SPEC §4.7: credentials travel only in the Authorization header.
 Check 'no credential appears in a probe URL' (
     ($BaseUrl -notmatch 'password=') -and ($BaseUrl -notmatch 'token=') -and ($BaseUrl -notmatch 'secret=')

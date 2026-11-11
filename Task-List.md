@@ -130,11 +130,11 @@ of failing.
 
 | # | Phase | Owner area | Status |
 |---|---|---|---|
-| R0 | Version + capability contract (`/server/info`: `api_version`, `capabilities`); manager hides, never throws | `rolap-server/src/control.rs`, desktop capability store, sidebar/page gating | `[~]` |
+| R0 | Version + capability contract (`/server/info`: `api_version`, `capabilities`; `get_server_capabilities`; manager hides, never throws) | `rolap-server/src/control.rs`, `commands/mod.rs`, log store | `[x]` |
 | R1 | Bind policy + TLS (`ROLAP_BIND` loopback default, `ROLAP_TLS_CERT/KEY`, refuse non-loopback cleartext, `ROLAP_TRUST_PROXY`) | `rolap-server` entry point | `[x]` |
 | R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, documented `sc.exe`, service-safe log dir) | `rolap-server`, `packaging/` | `[ ]` |
 | R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs`, `rolap-server/src/logs.rs` | `[x]` |
-| R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, degradation, inline errors) | `pages/Logs.vue`, log store, e2e journey | `[ ]` |
+| R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, Live poll, inline errors + Retry) | `pages/Logs.vue`, `stores/logs.ts`, `lib/serverLogs.ts`, e2e journeys | `[x]` |
 | R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, Settings page | `[ ]` |
 | R6 | `docs/DEPLOYMENT.md`, packaging artifacts, live evidence in `docs/reports/REMOTE-SERVER.md` | docs | `[ ]` |
 
@@ -169,6 +169,31 @@ routes exist. 45 unit tests in the crate; live evidence from
 `test-workspace/scripts/remote-server-probe.ps1` (new, promoted from the
 session's probe) is 32/32 over HTTP and 32/32 over HTTPS with `--cacert`, plus
 6/6 on the R1 refusal, recorded in `test-workspace/README.md`.
+
+**R0 and R4 shipped 2026-11-11** (R0's manager half lands with R4 because the log
+source is its first consumer). `get_server_capabilities` reduces `/server/info`
+to `{api_version, capabilities, version}` and treats a server too old to send the
+fields as api 0 with an empty list — absent capabilities mean "cannot serve it",
+not "unknown", which is the distinction that decides between hiding a feature and
+offering it so the read can explain itself.
+
+The Logs page now has a **source selector**: `This machine` and the configured
+server (`<host>:<port>` from its URL; R5 adds `server.profiles[]`). The active
+source is in the page header and on every remote row, and both sources share one
+table. Remote lines come from the new `read_server_logs` command over
+`GET /logs/app`, so level, search and paging are applied **server-side** and the
+file is never downloaded; switching source resets to page 1 and keeps the filter
+(§5.4). The page's level vocabulary maps onto the server's `level=`, which is why
+`logs::levels_from` now accepts a comma-separated set (`problems` →
+`ERROR,WARN`): one request, one `total`, one pager. A server whose capabilities
+lack `logs.app` loses the source and gets one inline sentence; an unreachable
+server keeps the source, and a failed read shows the status inline with **Retry**
+instead of an empty table that reads as "no logs" (§5.6). **Live** is a 1.5 s
+poll over the same authenticated command, skipped while the page is hidden; push
+tailing remains a non-goal (§7.5 now says poll explicitly). A `truncated` page
+says only the newest part of the file was scanned. 63 desktop unit tests, 136
+frontend tests, and J8.12–J8.15 cover the source switch, capability degradation,
+the inline error/Retry and the Live toggle.
 
 ---
 

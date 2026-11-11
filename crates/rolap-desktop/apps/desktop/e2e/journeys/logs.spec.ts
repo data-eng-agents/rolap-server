@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
-import { fails, invokeArgs, lastInvokeArgs } from '../harness/ipc'
+import { fails, invokeArgs, invokedCommands, lastInvokeArgs } from '../harness/ipc'
 import { withFixture } from '../harness/fixtures'
 import {
   assertErrorWasLogged,
@@ -79,7 +79,7 @@ test.describe('J8 errors and logs', () => {
   test('J8.2 the level filter re-queries from the first page', async ({ page }) => {
     await openLogs(page)
 
-    await page.locator('select').first().selectOption('error')
+    await page.locator('#level-filter').selectOption('error')
 
     await expect.poll(async () => (await logQuery(page)).level).toBe('error')
     // Changing the filter must not leave the user on page 7 of the old result.
@@ -214,6 +214,124 @@ test.describe('J8 errors and logs', () => {
       command: 'read_logs',
       messageFragment: 'not readable',
     })
+    await assertJourneyInvariants(page)
+  })
+
+  // --- J8.12-J8.15: the server's own log (SPEC §4/§5) ----------------------
+
+  /** The filter the page sent to the server, as the shell would receive it. */
+  async function serverFilter(page: Page) {
+    const args = await lastInvokeArgs(page, 'read_server_logs')
+    return (args?.filter ?? {}) as {
+      file?: string
+      levels?: string
+      search?: string
+      page?: number
+      page_size?: number
+    }
+  }
+
+  /**
+   * A fragment of the *local* fixture's line (`read_logs`). Both directions
+   * matter: the server view must not show it, and the local view must still show
+   * it after a capability gap. A shared fragment that neither fixture contains
+   * would make both assertions vacuous.
+   */
+  const LOCAL_LINE = "Cannot read properties of undefined (reading 'length')"
+
+  test('J8.12 the server source shows that server\'s lines and filters them server-side', async ({ page }) => {
+    await openLogs(page)
+    const localReads = (await invokedCommands(page)).filter((c) => c === 'read_logs').length
+
+    await page.getByRole('button', { name: '127.0.0.1:8081' }).click()
+
+    // The server's line, and *not* the local one: identical fixtures would let a
+    // page that never left the local log pass.
+    await expect(page.getByText('clickhouse refused the members query')).toBeVisible()
+    await expect(page.getByText(LOCAL_LINE)).toHaveCount(0)
+
+    const filter = await serverFilter(page)
+    expect(filter.file).toBe('rolap-server.log.2026-11-10')
+    // SPEC §5.4: the default view is one server-side level set, not two reads
+    // merged in the client.
+    expect(filter.levels).toBe('ERROR,WARN')
+    expect(filter.page).toBe(0)
+
+    // §5.1: the active source is in the page header, not only in the control.
+    await expect(
+      page.getByText('127.0.0.1:8081 · /var/log/rolap · rolap-server.log.2026-11-10'),
+    ).toBeVisible()
+    // §5.3: the rows themselves carry the profile tag.
+    await expect(page.locator('td').filter({ hasText: '127.0.0.1:8081' })).toHaveCount(1)
+
+    // §5.9: remote logs are HTTP only. The local filesystem reader ran for the
+    // initial local page and not once after the switch — a fallback to `read_logs`
+    // here would mean the "remote" table was really this machine's file.
+    const commands = await invokedCommands(page)
+    expect(commands.filter((c) => c === 'read_server_logs').length).toBeGreaterThan(0)
+    expect(commands.filter((c) => c === 'read_logs').length).toBe(localReads)
+
+    await assertJourneyInvariants(page)
+  })
+
+  test('J8.13 a server without logs.app offers no remote source and says why', async ({ page }) => {
+    await startJourney(page, withFixture('server-without-app-logs', {}))
+    await openPage(page, '/#/logs', 'read_logs')
+
+    // §5.5: one inline sentence, no dialog, and the remote entry is absent.
+    await expect(
+      page.getByText(/server 0\.0\.9 does not provide application logs/),
+    ).toBeVisible()
+    await expect(page.getByRole('button', { name: '127.0.0.1:8081' })).toHaveCount(0)
+
+    // The local source keeps working: a capability gap must not break diagnosis.
+    await expect(page.getByText(LOCAL_LINE)).toBeVisible()
+
+    await assertJourneyInvariants(page)
+  })
+
+  test('J8.14 a failed remote read shows the status and a working Retry', async ({ page }) => {
+    await startJourney(page, withFixture('populated', {
+      read_server_logs: fails('control plane returned 502: bad gateway'),
+    }))
+    await openPage(page, '/#/logs', 'read_logs')
+
+    await page.getByRole('button', { name: '127.0.0.1:8081' }).click()
+
+    // §5.6: an inline error with the status, never an empty table that reads
+    // as "this server has no log lines".
+    await expect(page.getByText(/Could not read the log: .*502/)).toBeVisible()
+    await expect(page.getByText('No entries match the current filter.')).toHaveCount(0)
+
+    await page.getByRole('button', { name: 'Retry' }).click()
+    await expect
+      .poll(
+        async () => (await invokedCommands(page)).filter((c) => c === 'read_server_logs').length,
+      )
+      .toBe(2)
+
+    await assertErrorWasLogged(page, {
+      command: 'read_server_logs',
+      messageFragment: '502',
+    })
+    await assertJourneyInvariants(page)
+  })
+
+  test('J8.15 Live re-reads the log while it is on, and stops when switched off', async ({ page }) => {
+    await openLogs(page)
+    const reads = async () => (await invokedCommands(page)).filter((c) => c === 'read_logs').length
+    const before = await reads()
+
+    await page.getByRole('button', { name: 'Live' }).click()
+    await expect.poll(reads, { timeout: 10_000 }).toBeGreaterThan(before)
+
+    await page.getByRole('button', { name: 'Live' }).click()
+    // One in-flight tick may land after the toggle; after that the count freezes.
+    await page.waitForTimeout(2500)
+    const stopped = await reads()
+    await page.waitForTimeout(2500)
+    expect(await reads()).toBe(stopped)
+
     await assertJourneyInvariants(page)
   })
 })

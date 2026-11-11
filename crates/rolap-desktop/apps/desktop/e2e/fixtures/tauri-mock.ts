@@ -75,6 +75,41 @@ export const RESPONSES: Record<string, unknown> = {
   },
   set_log_dir: { dir: 'C:/Users/test/OlapAssistant/logs' },
 
+  // --- the server's own application log (SPEC §4) ---------------------------
+  // `GET /logs/app/files`: newest first, only files this server wrote.
+  list_server_log_files: {
+    dir: '/var/log/rolap',
+    prefix: 'rolap-server.log',
+    max_bytes: 104857600,
+    files: [
+      { name: 'rolap-server.log.2026-11-10', size: 4096, modified: '2026-11-10T13:07:58Z' },
+      { name: 'rolap-server.log.2026-11-09', size: 2048, modified: '2026-11-09T23:59:00Z' },
+    ],
+  },
+  // `GET /logs/app`: the same shape as `/logs/queries` but with log lines.
+  // Deliberately a different level/target/message from `read_logs` above, so a
+  // journey that renders the local fixture while claiming to show the server
+  // fails instead of passing on identical data.
+  read_server_logs: {
+    items: [
+      {
+        ts: '2026-11-10T13:07:58.964Z',
+        level: 'ERROR',
+        target: 'rolap_server::control',
+        message: 'clickhouse refused the members query',
+        fields: { backend: 'clickhouse', rows: 7 },
+        raw: '{"timestamp":"2026-11-10T13:07:58.964Z","level":"ERROR","target":"rolap_server::control","fields":{"message":"clickhouse refused the members query","rows":7}}',
+      },
+    ],
+    total: 1,
+    page: 0,
+    page_size: 50,
+    file: 'rolap-server.log.2026-11-10',
+    truncated: false,
+    has_next: false,
+    has_prev: false,
+  },
+
   // --- server query history -------------------------------------------------
   // What `GET /logs/queries` returns for the Queries tab. Two rows so a journey
   // can assert both the successful path (SQL present) and the failed one
@@ -326,10 +361,42 @@ get_server_settings: {
   // are what it must actually ask.
   get_server_info: {
     version: '0.1.0',
+    // R0: the wire contract the manager gates UI on. `logs.app` is what makes
+    // the Logs page offer the server as a source (SPEC §5.1/§5.5), so a fixture
+    // that omits it would make every remote-log journey unreachable.
+    api_version: 1,
+    capabilities: [
+      'server.info',
+      'xmla.discover',
+      'xmla.execute',
+      'schema.validate',
+      'schema.reload',
+      'schema.list',
+      'logs.queries',
+      'logs.app',
+    ],
     backend: 'clickhouse',
     uptime: '42s',
     schema_path: 'schemas/examples/foodmart_cube.yaml',
     cube_count: 1,
+  },
+
+  // R0: what `get_server_capabilities` returns (the reduced contract fields).
+  // Kept in step with `get_server_info` above; a fixture that answered an empty
+  // list would remove the server log source from every journey.
+  get_server_capabilities: {
+    api_version: 1,
+    version: '0.1.0',
+    capabilities: [
+      'server.info',
+      'xmla.discover',
+      'xmla.execute',
+      'schema.validate',
+      'schema.reload',
+      'schema.list',
+      'logs.queries',
+      'logs.app',
+    ],
   },
 
   // Shape of the `list_databases` Tauri command: { databases: [...] } with the

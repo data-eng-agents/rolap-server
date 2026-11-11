@@ -180,6 +180,18 @@ verbosity here must never change what the audit records.
 - **Viewing logs in the app**: the bug icon in the header (next to the theme
   toggle) opens the table with a count badge; `/logs` is the full page with
   next/prev pagination, row expansion and raw-JSON copy.
+- **The Logs page has a source selector**: `This machine` (the local
+  `app.log.<date>` file, read by the `read_logs` command) and the configured
+  server, labelled `<host>:<port>`, whose lines come from `read_server_logs` →
+  `GET /logs/app` over the authenticated control plane. The remote read is
+  server-side paged and filtered (`problems` → `level=ERROR,WARN`), never a file
+  download, and never a shared filesystem or a shell command — that rule is what
+  makes it work across a firewall and is asserted by the J8 journeys. A server
+  whose `capabilities` lack `logs.app` loses the source with one inline note;
+  an unreachable server keeps it and reports the failure inline with **Retry**
+  rather than rendering an empty table. **Live** re-reads the visible page every
+  1.5 s while the tab is visible; it is a poll over the same command, not a
+  socket (SPEC §5.7, §7.5).
 
 ### Check the log for every user-reported error (required)
 

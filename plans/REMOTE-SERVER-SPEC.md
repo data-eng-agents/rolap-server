@@ -139,7 +139,7 @@ Newest first, only files matching `{prefix}.{YYYY-MM-DD}` or
 `{prefix}.{YYYY-MM-DD}.{n}` — rolled files included, so a size-rotated day is
 fully readable.
 
-2. `GET /logs/app?file=<name>&level=<LEVEL>&search=<text>&since=<RFC3339>&page=<n>&page_size=<n>`
+2. `GET /logs/app?file=<name>&level=<LEVEL>[,<LEVEL>…]&search=<text>&since=<RFC3339>&page=<n>&page_size=<n>`
    returns the same envelope shape as `/logs/queries`:
 
 ```json
@@ -160,6 +160,10 @@ fully readable.
 4. `page_size` default `200`, cap `500`; `page` cap `10_000`; a single request
    reads at most one file; `truncated: true` when `search`/`total` exceeds the
    scan budget, so a huge file degrades into a paged view rather than a timeout.
+   `level` accepts one name or a comma-separated set (`level=ERROR,WARN`),
+   case-insensitive, duplicates collapsed; an empty or unknown member is a
+   `400` naming it. A set exists so the manager's "errors and warnings" view is
+   **one** request whose `total` and page boundaries describe one filter.
 5. Lines that are not valid JSON (a panic message, a partial write at roll time)
    are returned with `level: "RAW"` and the raw text in `message`, never dropped.
 6. Ordering is newest first, stable across pages (a line's position does not
@@ -173,13 +177,15 @@ fully readable.
 
 1. The Logs page has a **source selector** with at least: `This machine` and one
    entry per configured remote profile that advertises `logs.app`. The active
-   source is visible in the page header, not only in a dropdown value.
+   source is visible in the page header, not only in a dropdown value. Until R5
+   adds `server.profiles[]`, the one configured server contributes a single entry
+   labelled `<host>:<port>` from its URL.
 2. Selecting a remote source lists that server's files (§4.1), newest first, and
    selecting a file renders its lines in the existing table (level, timestamp,
    target, message, expandable raw JSON). No new table component is written; the
    local and remote views share it.
-3. Rows from a server carry a visible tag with the **profile name**, so a
-   screenshot identifies where the line came from.
+3. Rows from a server carry a visible tag with the **profile name** (today: the
+   `<host>:<port>` label), so a screenshot identifies where the line came from.
 4. Level filter, search, and paging are applied **server-side** for a remote
    source (the desktop does not download the file). Switching source resets the
    page to 1 and keeps the level filter.
@@ -189,9 +195,12 @@ fully readable.
 6. When the request fails (server down, 401, timeout): the table shows an inline
    error with a Retry control and the HTTP status; it never renders an empty
    table that looks like "no logs".
-7. Reload is manual by default, with an optional 5-second auto-refresh that stops
-   when the page is not visible. Live streaming (websocket/SSE tail) is an
-   explicit non-goal.
+7. Reload is manual by default, with an optional **Live** toggle that re-reads
+   the visible page every 1.5 s. Live is a *poll* over the same authenticated
+   command, stops while the page is hidden and stops when the toggle is off;
+   push streaming (WebSocket/SSE tail) remains an explicit non-goal (§7.5).
+   Each poll re-scans the server's tail window, so the page size stays small
+   (`page_size` ≤ 500) and a byte-offset cursor is future work, not a promise.
 8. Query logs are unaffected: the Queries tab keeps `/logs/queries` and, for a
    remote source, reads it from the same server profile, so both tabs agree about
    which server they are describing.

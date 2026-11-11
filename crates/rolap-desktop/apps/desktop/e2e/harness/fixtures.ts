@@ -13,6 +13,7 @@ export const FIXTURE_NAMES = [
   'connection-probe-fails',
   'no-databases',
   'database-list-unreadable',
+  'server-without-app-logs',
 ] as const
 export type FixtureName = (typeof FIXTURE_NAMES)[number]
 
@@ -43,6 +44,23 @@ export const fixtures: Record<FixtureName, Record<string, unknown>> = {
   'database-list-unreadable': {
     ...RESPONSES,
     list_databases: fails('cannot read OlapAssist.yaml: invalid type at line 4'),
+  },
+
+  // A server that predates `logs.app` (or runs a build without it). SPEC §5.5:
+  // the remote source is *absent* from the selector and one inline sentence
+  // explains why - no dialog, and the local source stays fully working.
+  'server-without-app-logs': {
+    ...RESPONSES,
+    get_server_info: {
+      ...(RESPONSES.get_server_info as Record<string, unknown>),
+      version: '0.0.9',
+      capabilities: ['server.info', 'xmla.discover', 'xmla.execute', 'logs.queries'],
+    },
+    get_server_capabilities: {
+      api_version: 1,
+      version: '0.0.9',
+      capabilities: ['server.info', 'xmla.discover', 'xmla.execute', 'logs.queries'],
+    },
   },
 }
 

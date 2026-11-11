@@ -418,7 +418,7 @@ async fn read_app_log(
 /// Build a [`logs::LogFilter`] from the query string.
 fn app_filter_from(params: &HashMap<String, String>) -> Result<logs::LogFilter, String> {
     Ok(logs::LogFilter {
-        level: logs::level_from(params)?,
+        levels: logs::levels_from(params)?,
         search: params
             .get("search")
             .map(|v| v.trim().to_string())
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn app_log_filters_are_optional_and_validated() {
         let empty = app_filter_from(&params(&[])).expect("no filters");
-        assert!(empty.level.is_none() && empty.search.is_none() && empty.since.is_none());
+        assert!(empty.levels.is_none() && empty.search.is_none() && empty.since.is_none());
 
         let filled = app_filter_from(&params(&[
             ("level", "error"),
@@ -755,9 +755,20 @@ mod tests {
             ("since", "2026-11-10T00:00:00Z"),
         ]))
         .expect("filled");
-        assert_eq!(filled.level.as_deref(), Some("ERROR"), "normalised");
+        assert_eq!(
+            filled.levels.as_deref(),
+            Some(["ERROR".to_string()].as_slice()),
+            "normalised"
+        );
         assert_eq!(filled.search.as_deref(), Some("clickhouse"), "trimmed");
         assert!(filled.since.is_some());
+
+        // SPEC §5.4: the manager's "errors + warnings" is one server-side filter.
+        let problems = app_filter_from(&params(&[("level", "error,warn")])).expect("set");
+        assert_eq!(
+            problems.levels.as_deref(),
+            Some(["ERROR".to_string(), "WARN".to_string()].as_slice())
+        );
 
         let bad_level = app_filter_from(&params(&[("level", "loud")])).expect_err("unknown");
         assert!(bad_level.contains("loud"), "{bad_level}");

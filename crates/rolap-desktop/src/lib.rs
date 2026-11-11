@@ -76,6 +76,7 @@ pub fn run() {
             commands::list_schemas,
             commands::reload_schema,
             commands::get_server_info,
+            commands::get_server_capabilities,
             commands::get_server_settings,
             commands::set_server_settings,
             commands::execute_mdx,
@@ -88,6 +89,8 @@ pub fn run() {
             commands::logs::set_log_dir,
             commands::query_log::query_history,
             commands::query_log::purge_query_history,
+            commands::server_logs::list_server_log_files,
+            commands::server_logs::read_server_logs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running rolap-desktop");

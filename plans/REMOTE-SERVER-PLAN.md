@@ -79,7 +79,7 @@ a box that upgrades in a maintenance window and N desktops that upgrade per user
 
 ## 4. Phases
 
-### P0 — Version and capability contract (`[ ]`)
+### P0 - Version and capability contract (`[x]`)
 
 `crates/rolap-server/src/control.rs`:
 
@@ -108,7 +108,7 @@ Why first: P3 and P4 need a place to declare "this server can serve logs" and
 "this server can pin a certificate", and P0 is purely additive — it can ship
 alone and is what makes every later phase safe to land out of order.
 
-### P1 — Bind policy and TLS (`[ ]`)
+### P1 - Bind policy and TLS (`[x]`)
 
 - `ROLAP_BIND` (default `127.0.0.1:8081`; the current default of `0.0.0.0` is
   what makes every install a network install by accident). The dev launcher sets
@@ -168,11 +168,13 @@ alone and is what makes every later phase safe to land out of order.
   `ROLAP_LOG_DIR` → `%ProgramData%\rolap\logs` / `/var/log/rolap` → `%TEMP%` as
   the unprivileged dev fallback).
 
-### P3 — Remote application log access (`[ ]`)
+### P3 — Remote application log access (`[x]`)
 
-- `GET /logs/app?file=&since=&level=&page=&page_size=` returns the same envelope
-  as `/logs/queries` (`items`, `total`, `page`, `page_size`) so the desktop's
-  table component is unchanged.
+- `GET /logs/app?file=&since=&level=&search=&page=&page_size=` returns the same
+  envelope as `/logs/queries` (`items`, `total`, `page`, `page_size`) so the
+  desktop's table component is unchanged. `level` accepts a comma-separated set
+  (`ERROR,WARN`) so the manager's "errors and warnings" view is one request with
+  one `total` and one pager (§4.2).
 - Bounded and non-escapable by construction: `file` must match
   `{configured_prefix}.{YYYY-MM-DD}` or `…{YYYY-MM-DD}.{n}` **after** being
   reduced to a bare file name; no path separators, no `..`, no absolute paths;
@@ -180,8 +182,13 @@ alone and is what makes every later phase safe to land out of order.
   capped exactly like `/logs/queries` (200), and a single request reads at most
   one file.
 - The desktop Logs page gains a source selector: **This machine** / **<server
-  profile name>**. Server rows carry the profile name so a screenshot is
-  unambiguous about where a line came from.
+  profile name>**. Until P4 adds `server.profiles[]` the single configured server
+  is labelled `<host>:<port>` from its URL. Server rows carry that label so a
+  screenshot is unambiguous about where a line came from, a server whose
+  capabilities lack `logs.app` loses the entry with one inline sentence, and a
+  failed read is an inline error with **Retry** rather than an empty table
+  (§5.5/§5.6). **Live** is a 1.5 s poll of the visible page over the same
+  authenticated command (§5.7).
 - Rationale for a second endpoint rather than forwarding server logs into the
   desktop log: the two files exist precisely because they are different
   processes with different retention and different readers.

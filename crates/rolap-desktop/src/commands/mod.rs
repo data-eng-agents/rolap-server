@@ -159,6 +159,30 @@ async fn control_post(
         .map_err(|e| cmd_err("control.parse", format!("malformed server response: {e}")))
 }
 
+/// Append query parameters to a path, percent-encoding values.
+///
+/// Shared by every control-plane reader so the query string is built one way:
+/// a file name, a search term or a level set containing `&` or `,` must be
+/// encoded, and a hand-built format string is how that gets forgotten.
+pub(crate) fn with_query(path: &str, pairs: &[(String, String)]) -> String {
+    // A fixed, never-contacted base exists only to borrow the URL crate's
+    // encoder; the returned value is a path plus query, not a URL.
+    let mut url = reqwest::Url::parse("http://control.invalid").expect("static base URL");
+    url.set_path(path);
+    if !pairs.is_empty() {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in pairs {
+            query.append_pair(key, value);
+        }
+    }
+    let mut out = url.path().to_string();
+    if let Some(query) = url.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    out
+}
+
 /// Turn a control-plane failure into a message the UI can act on.
 fn control_error(status: u16, body: &str) -> String {
     let detail = serde_json::from_str::<serde_json::Value>(body)
@@ -188,6 +212,56 @@ pub async fn reload_schema(state: State<'_, AppState>) -> Result<serde_json::Val
 #[tauri::command]
 pub async fn get_server_info(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     control_get(&state, "/server/info").await
+}
+
+/// The versioned wire contract, reduced to what a page gates on.
+///
+/// `api_version` and `capabilities` are what let the manager ship ahead of the
+/// server (ADR-0013): a page asks this command whether the endpoint it wants to
+/// offer exists, instead of trying it and failing. A server old enough to predate
+/// the fields answers without them, which is *not* an error — it is
+/// `api_version: 0` and an empty list, so the caller hides the feature and keeps
+/// working (§1.1).
+#[tauri::command]
+pub async fn get_server_capabilities(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let info = control_get(&state, "/server/info").await?;
+    let (api_version, capabilities, version) = capabilities_from(&info);
+    Ok(serde_json::json!({
+        "api_version": api_version,
+        "capabilities": capabilities,
+        "version": version,
+    }))
+}
+
+/// Read the contract fields from a `/server/info` body, tolerating their absence.
+///
+/// A missing `capabilities` means "no capabilities", not "unknown": the server
+/// answered, so it is a build that predates the list. That distinction is what
+/// decides between hiding a feature (spec §1.1) and offering it so the read can
+/// report why it failed (§5.6).
+fn capabilities_from(info: &serde_json::Value) -> (u64, Vec<String>, String) {
+    let api_version = info
+        .get("api_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let capabilities = info
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let version = info
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    (api_version, capabilities, version)
 }
 
 /// List configured databases from OlapAssist.yaml.
@@ -408,6 +482,7 @@ where
 pub mod logs;
 pub mod query_log;
 pub mod schema;
+pub mod server_logs;
 
 /// Degraded by design (DESKTOP_SPEC.md 4.2): when the control plane is
 /// unreachable, disabled, or rejects the credentials, this returns a report
@@ -1199,5 +1274,46 @@ mod tests {
     fn save_without_expected_token_skips_conflict_check() {
         let d = decide_save(&ok_local(), &ok_remote(), "old", "new", None);
         assert!(matches!(d, SaveDecision::Proceed { .. }));
+    }
+
+    #[test]
+    fn capabilities_are_read_from_the_contract_fields() {
+        let (api, caps, version) = capabilities_from(&serde_json::json!({
+            "version": "0.1.0",
+            "api_version": 1,
+            "capabilities": ["server.info", "logs.app"],
+        }));
+        assert_eq!(api, 1);
+        assert_eq!(caps, vec!["server.info", "logs.app"]);
+        assert_eq!(version, "0.1.0");
+    }
+
+    #[test]
+    fn a_server_without_the_contract_fields_is_old_not_broken() {
+        // A 0.0.x server answers /server/info with the pre-R0 shape. Treating
+        // that as an error would make the manager look broken against a server
+        // that is merely older; instead it is api 0 with no capabilities, and
+        // pages hide what the server cannot serve (SPEC §1.1).
+        let (api, caps, version) = capabilities_from(&serde_json::json!({
+            "version": "0.0.9",
+            "backend": "clickhouse",
+        }));
+        assert_eq!(api, 0);
+        assert!(caps.is_empty());
+        assert_eq!(version, "0.0.9");
+    }
+
+    #[test]
+    fn malformed_capabilities_are_ignored_rather_than_failing_the_page() {
+        let (api, caps, _) = capabilities_from(&serde_json::json!({
+            "api_version": "1",
+            "capabilities": ["logs.app", 7, null, "logs.queries"],
+        }));
+        assert_eq!(api, 0, "a string api_version is not a number we can trust");
+        assert_eq!(
+            caps,
+            vec!["logs.app", "logs.queries"],
+            "non-string entries are dropped, the rest still gate the UI"
+        );
     }
 }

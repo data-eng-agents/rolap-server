@@ -240,8 +240,12 @@ pub fn parse_line(raw: &str) -> LogLine {
 /// What the client asked to see in one file.
 #[derive(Debug, Clone, Default)]
 pub struct LogFilter {
-    /// Exact level, uppercase, as accepted by [`LEVEL_NAMES`].
-    pub level: Option<String>,
+    /// Accepted levels, uppercase, each one of [`LEVEL_NAMES`]; `None` = any.
+    ///
+    /// A set rather than one value because the manager's default view is
+    /// "errors and warnings" (`SPEC §5.4`: filtering happens server-side, and
+    /// two round trips merged in the client would page wrongly).
+    pub levels: Option<Vec<String>>,
     /// Case-insensitive substring of the raw line.
     pub search: Option<String>,
     /// Keep lines at or after this instant. Lines without a timestamp are kept:
@@ -251,8 +255,8 @@ pub struct LogFilter {
 
 impl LogFilter {
     fn matches(&self, line: &LogLine) -> bool {
-        if let Some(level) = &self.level {
-            if !line.level.eq_ignore_ascii_case(level) {
+        if let Some(levels) = &self.levels {
+            if !levels.iter().any(|level| line.level.eq_ignore_ascii_case(level)) {
                 return false;
             }
         }
@@ -423,7 +427,12 @@ pub fn resolve_log_file(
 }
 
 /// Parse `?level=` against [`LEVEL_NAMES`].
-pub fn level_from(params: &HashMap<String, String>) -> Result<Option<String>, String> {
+///
+/// One name or a comma-separated set (`level=ERROR,WARN`), uppercased and
+/// deduplicated. The manager asks for "errors and warnings" as a single
+/// request so paging and `total` describe one consistent filter; merging two
+/// responses client-side would double-count and page wrongly.
+pub fn levels_from(params: &HashMap<String, String>) -> Result<Option<Vec<String>>, String> {
     let Some(raw) = params
         .get("level")
         .map(|v| v.trim())
@@ -431,15 +440,28 @@ pub fn level_from(params: &HashMap<String, String>) -> Result<Option<String>, St
     else {
         return Ok(None);
     };
-    let upper = raw.to_uppercase();
-    if LEVEL_NAMES.contains(&upper.as_str()) {
-        Ok(Some(upper))
-    } else {
-        Err(format!(
-            "unknown level '{raw}'; expected one of {}",
-            LEVEL_NAMES.join(", ")
-        ))
+
+    let mut levels: Vec<String> = Vec::new();
+    for token in raw.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(format!(
+                "empty level in '{raw}'; expected one of {} (comma-separated for several)",
+                LEVEL_NAMES.join(", ")
+            ));
+        }
+        let upper = token.to_uppercase();
+        if !LEVEL_NAMES.contains(&upper.as_str()) {
+            return Err(format!(
+                "unknown level '{token}'; expected one of {} (comma-separated for several)",
+                LEVEL_NAMES.join(", ")
+            ));
+        }
+        if !levels.contains(&upper) {
+            levels.push(upper);
+        }
     }
+    Ok(Some(levels))
 }
 
 #[cfg(test)]
@@ -638,6 +660,7 @@ mod tests {
         let lines = vec![
             json_line("INFO", "starting up"),
             json_line("ERROR", "clickhouse refused"),
+            json_line("WARN", "slow query"),
             json_line("INFO", "clickhouse retry ok"),
             "thread 'main' panicked at src/main.rs:42".to_string(),
         ];
@@ -646,7 +669,7 @@ mod tests {
         let errors = read_app_log(
             &path,
             &LogFilter {
-                level: Some("ERROR".to_string()),
+                levels: Some(vec!["ERROR".to_string()]),
                 ..Default::default()
             },
             0,
@@ -656,6 +679,24 @@ mod tests {
         .expect("level filter");
         assert_eq!(errors.total, 1);
         assert_eq!(errors.items[0].message, "clickhouse refused");
+
+        // One request for the manager's default "errors + warnings" view.
+        let problems = read_app_log(
+            &path,
+            &LogFilter {
+                levels: Some(vec!["ERROR".to_string(), "WARN".to_string()]),
+                ..Default::default()
+            },
+            0,
+            50,
+            SCAN_BUDGET_BYTES,
+        )
+        .expect("level set");
+        assert_eq!(problems.total, 2, "the ERROR and the WARN match; INFO does not");
+        assert!(problems
+            .items
+            .iter()
+            .all(|l| l.level == "ERROR" || l.level == "WARN"));
 
         let search = read_app_log(
             &path,
@@ -673,7 +714,7 @@ mod tests {
         let raw_only = read_app_log(
             &path,
             &LogFilter {
-                level: Some(RAW_LEVEL.to_string()),
+                levels: Some(vec![RAW_LEVEL.to_string()]),
                 ..Default::default()
             },
             0,
@@ -787,17 +828,40 @@ mod tests {
     #[test]
     fn level_parameter_is_validated_against_known_names() {
         let mut params = HashMap::new();
-        assert_eq!(level_from(&params).expect("absent"), None);
+        assert_eq!(levels_from(&params).expect("absent"), None);
 
         params.insert("level".to_string(), " warn ".to_string());
         assert_eq!(
-            level_from(&params).expect("known"),
-            Some("WARN".to_string())
+            levels_from(&params).expect("known"),
+            Some(vec!["WARN".to_string()])
+        );
+
+        // The manager's default view: one request, one page, one `total`.
+        params.insert("level".to_string(), "error, warn".to_string());
+        assert_eq!(
+            levels_from(&params).expect("set"),
+            Some(vec!["ERROR".to_string(), "WARN".to_string()]),
+            "comma-separated sets are accepted, trimmed and uppercased"
+        );
+
+        params.insert("level".to_string(), "WARN,WARN".to_string());
+        assert_eq!(
+            levels_from(&params).expect("duplicates"),
+            Some(vec!["WARN".to_string()]),
+            "repeats collapse so a filter cannot inflate"
         );
 
         params.insert("level".to_string(), "nope".to_string());
-        let err = level_from(&params).expect_err("unknown level");
+        let err = levels_from(&params).expect_err("unknown level");
         assert!(err.contains("unknown level 'nope'"), "{err}");
         assert!(err.contains("RAW"), "lists the accepted names: {err}");
+
+        params.insert("level".to_string(), "ERROR,".to_string());
+        let err = levels_from(&params).expect_err("trailing comma");
+        assert!(err.contains("empty level"), "{err}");
+
+        params.insert("level".to_string(), "ERROR,LOUD".to_string());
+        let err = levels_from(&params).expect_err("one bad member");
+        assert!(err.contains("'LOUD'"), "names the bad member: {err}");
     }
 }

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tauri::State;
 
-use super::{cmd_err, control_delete, control_get};
+use super::{cmd_err, control_delete, control_get, with_query};
 use crate::AppState;
 
 /// What to read from the server's query log.
@@ -108,26 +108,6 @@ fn purge_pairs(request: &PurgeRequest) -> Result<Vec<(String, String)>, String> 
             "older_than_days must be a positive number of days (got {days})"
         )),
     }
-}
-
-/// Append query parameters to a path, percent-encoding values.
-fn with_query(path: &str, pairs: &[(String, String)]) -> String {
-    // A fixed, never-contacted base exists only to borrow the URL crate's
-    // encoder; the returned value is a path plus query, not a URL.
-    let mut url = reqwest::Url::parse("http://control.invalid").expect("static base URL");
-    url.set_path(path);
-    if !pairs.is_empty() {
-        let mut query = url.query_pairs_mut();
-        for (key, value) in pairs {
-            query.append_pair(key, value);
-        }
-    }
-    let mut out = url.path().to_string();
-    if let Some(query) = url.query() {
-        out.push('?');
-        out.push_str(query);
-    }
-    out
 }
 
 /// One page of server-side query history, newest first.

@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, type Component } from 'vue'
 import {
   Bug, RefreshCw, Copy, Check, ChevronLeft, ChevronRight, FolderOpen,
   XCircle, AlertTriangle, Info, RotateCcw, AlertCircle, Trash2, Database,
+  Server, Radio,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
-import { useLogStore, type LogEntry } from '@/stores/logs'
+import { useLogStore, LIVE_INTERVAL_MS, type LogEntry } from '@/stores/logs'
 import { useQueryLogStore } from '@/stores/queryLog'
 import { QUERY_STATUS_OPTIONS, queryStatusLabel, type QueryStatusName } from '@/lib/queryLog'
 import { useToast } from '@/composables/useToast'
@@ -38,7 +39,50 @@ const LEVELS = [
   { value: 'debug', label: 'Debug' },
 ]
 
+/**
+ * Where the lines come from (SPEC §5.1). `This machine` is always present; the
+ * server entry appears only when that server advertises `logs.app`, and the
+ * note below explains its absence instead of hiding the reason (§5.5).
+ */
+const sourceOptions = computed(() => {
+  const options: { value: 'local' | 'server'; label: string; icon: Component }[] = [
+    { value: 'local', label: 'This machine', icon: Bug },
+  ]
+  if (store.serverSourceAvailable) {
+    options.push({ value: 'server', label: store.serverLabel, icon: Server })
+  }
+  return options
+})
+
+const showSourceNote = computed(
+  () => !store.serverSourceAvailable && store.serverCapabilities !== null,
+)
+
+/** Where the file list came from, shown under the header for a remote source. */
+const locationLine = computed(() => {
+  if (store.source === 'server') {
+    const dir = store.listing?.dir ?? ''
+    const file = store.page?.file ?? store.selectedFile
+    return [store.serverLabel, dir, file].filter(Boolean).join(' · ')
+  }
+  return `${store.page?.logDir ?? ''} · ${store.page?.files?.join(', ') || 'no log file yet'}`
+})
+
 const entries = computed(() => store.page?.entries ?? [])
+/** Live is a poll, not a socket (SPEC §5.7); the title says how often. */
+const LIVE_SECONDS = LIVE_INTERVAL_MS / 1000
+/** An empty remote list means the server has not written a line yet. */
+const emptyText = computed(() => {
+  if (store.source === 'server' && !(store.listing?.files.length ?? 0)) {
+    return 'The server has not written a log file yet.'
+  }
+  return 'No entries match the current filter.'
+})
+const sizeLabel = (bytes: number) => {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${bytes} B`
+}
 const totalPages = computed(() => {
   const p = store.page
   if (!p || p.pageSize <= 0) return 1
@@ -107,6 +151,8 @@ const saveDir = async () => {
 
 const selectTab = (next: 'app' | 'queries') => {
   tab.value = next
+  // Live belongs to the log table; the query log is read on demand.
+  if (next !== 'app') store.stopLive()
   // Lazy: the query log is a server round trip, and most visits are here for
   // the local app log.
   if (next === 'queries' && !queryStore.page && !queryStore.loading) {
@@ -115,8 +161,14 @@ const selectTab = (next: 'app' | 'queries') => {
   syncBreadcrumbs()
 }
 
+/** Switch between this machine's log and the server's (SPEC §5.4). */
+const selectSource = (next: 'local' | 'server') => {
+  void store.setSource(next)
+  syncBreadcrumbs()
+}
+
 const refresh = () => {
-  if (tab.value === 'app') return store.load(store.currentPage)
+  if (tab.value === 'app') return store.retry()
   return queryStore.load(queryStore.currentPage)
 }
 
@@ -142,11 +194,22 @@ const confirmPurge = async () => {
 }
 
 onMounted(async () => {
+  // Local first: the page's own log must render even when the server is down.
   await store.load(0)
-  const s = await store.loadSettings()
-  dirInput.value = s?.dir ?? ''
+  try {
+    const s = await store.loadSettings()
+    dirInput.value = s?.dir ?? ''
+  } catch (e: any) {
+    // A settings read must not take the whole page down with it.
+    toast.error(String(e?.message ?? e))
+  }
+  // Whether the server offers `logs.app` is a capability question, answered in
+  // the background (§5.5); the local table never waits on it.
+  void store.loadServerInfo().then(syncBreadcrumbs)
   syncBreadcrumbs()
 })
+
+onUnmounted(() => store.stopLive())
 
 /**
  * `Errors & Logs > <source> > <level or page>`.
@@ -174,8 +237,12 @@ function syncBreadcrumbs() {
   const total = store.page?.total ?? 0
   const size = store.page?.pageSize ?? store.pageSize ?? 50
   const pages = Math.max(1, Math.ceil(total / size))
+  // The source is in the trail as well as the selector: a screenshot of the
+  // header must say which machine these lines came from (§5.1).
+  const source = store.source === 'server' ? store.serverLabel : 'This machine'
   setBreadcrumbs([
     { label: 'Errors & Logs', to: '/logs' },
+    { label: `App log · ${source}` },
     { label: level },
     { label: `Page ${store.currentPage + 1} of ${pages}` },
   ])
@@ -184,6 +251,8 @@ function syncBreadcrumbs() {
 watch(
   () => [
     tab.value,
+    store.source,
+    store.serverLabel,
     store.level,
     store.currentPage,
     store.page?.total,
@@ -203,7 +272,7 @@ watch(
           <Bug class="h-5 w-5" /> Errors &amp; Logs
         </h1>
         <p v-if="tab === 'app'" class="text-sm text-muted-foreground">
-          {{ store.page?.logDir }} · {{ store.page?.files?.join(', ') || 'no log file yet' }}
+          {{ locationLine }}
         </p>
         <p v-else class="text-sm text-muted-foreground">
           Recorded by rolap-server on every XMLA execute · newest first
@@ -211,11 +280,28 @@ watch(
       </div>
       <div class="flex items-center gap-2">
         <span v-if="tab === 'app'" class="text-xs text-muted-foreground">
-          {{ store.errorCount }} errors · {{ (store.page?.warnCount ?? 0) }} warnings
+          <template v-if="store.source === 'local'">
+            {{ store.errorCount }} errors · {{ (store.page?.warnCount ?? 0) }} warnings
+          </template>
+          <!-- The server totals only matching lines, not per-level counts. -->
+          <template v-else>{{ store.page?.total ?? 0 }} matching lines</template>
         </span>
         <span v-else class="text-xs text-muted-foreground">
           {{ queryTotal }} queries recorded
         </span>
+        <Button
+          v-if="tab === 'app'"
+          variant="outline"
+          size="sm"
+          class="h-8 px-2 text-xs"
+          :class="store.liveActive ? 'border-success/60 text-success' : ''"
+          :aria-pressed="store.liveActive"
+          :title="store.liveActive ? 'Stop refreshing automatically' : `Refresh every ${LIVE_SECONDS}s while this page is visible`"
+          @click="store.toggleLive()"
+        >
+          <Radio class="mr-1 h-3.5 w-3.5" :class="{ 'animate-pulse': store.liveActive }" />
+          Live
+        </Button>
         <Button variant="outline" size="sm" class="h-8 px-2 text-xs" @click="refresh">
           <RefreshCw
             class="mr-1 h-3.5 w-3.5"
@@ -233,7 +319,7 @@ watch(
     <div
       class="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
       role="tablist"
-      aria-label="Log source"
+      aria-label="Log view"
     >
       <button
         role="tab"
@@ -256,6 +342,41 @@ watch(
     </div>
 
     <template v-if="tab === 'app'">
+      <!--
+        Which machine's log (SPEC §5.1). The remote entry exists only when that
+        server advertises `logs.app`; an older server gets one inline sentence
+        saying so rather than a silent omission or an error dialog (§5.5).
+      -->
+      <div class="flex items-center gap-3 flex-wrap">
+        <div
+          class="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
+          role="group"
+          aria-label="Log source"
+        >
+          <button
+            v-for="option in sourceOptions"
+            :key="option.value"
+            type="button"
+            :aria-pressed="store.source === option.value"
+            class="inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors"
+            :class="store.source === option.value ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+            @click="selectSource(option.value)"
+          >
+            <component :is="option.icon" class="h-3.5 w-3.5" /> {{ option.label }}
+          </button>
+        </div>
+        <p v-if="showSourceNote" class="text-xs text-muted-foreground">
+          {{ store.serverUnavailableReason }} — showing this machine's log only.
+        </p>
+        <p
+          v-else-if="store.source === 'server' && store.serverInfoError"
+          class="text-xs text-muted-foreground"
+          :title="store.serverInfoError"
+        >
+          Server details could not be read; the log request below is the real test.
+        </p>
+      </div>
+
       <Card class="p-3">
         <div class="flex items-end gap-3 flex-wrap">
           <div>
@@ -278,7 +399,23 @@ watch(
               @update:model-value="store.setSearch(String($event ?? ''))"
             />
           </div>
-          <div class="min-w-[20rem]">
+          <!-- Remote: which file on the server, newest first (SPEC §5.2). -->
+          <div v-if="store.source === 'server'" class="min-w-[18rem]">
+            <label class="text-xs font-medium mb-1 block" for="server-file">File</label>
+            <select
+              id="server-file"
+              :value="store.selectedFile"
+              class="h-8 w-full rounded border bg-background px-2 text-xs font-mono"
+              @change="store.setServerFile(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="f in store.listing?.files ?? []" :key="f.name" :value="f.name">
+                {{ f.name }} ({{ sizeLabel(f.size) }})
+              </option>
+              <option v-if="!(store.listing?.files ?? []).length" value="">no log files yet</option>
+            </select>
+            <p class="mt-1 text-[10px] text-muted-foreground font-mono">{{ store.listing?.dir }}</p>
+          </div>
+          <div v-else class="min-w-[20rem]">
             <label class="text-xs font-medium mb-1 block">Log folder</label>
             <div class="flex items-center gap-1">
               <Input v-model="dirInput" class="h-8 text-xs font-mono" placeholder="<project>\logs" />
@@ -328,11 +465,38 @@ watch(
           class="flex items-start gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
         >
           <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>Could not read the log: {{ store.loadError }}</span>
+          <span class="flex-1">Could not read the log: {{ store.loadError }}</span>
+          <!-- SPEC §5.6: an inline error with a Retry, never an empty table that
+               looks like "no logs". -->
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-7 px-2 text-[11px]"
+            :disabled="store.loading"
+            @click="store.retry()"
+          >
+            Retry
+          </Button>
+        </div>
+        <!--
+          The server scans at most its newest 32 MiB per request (SPEC §4.4), so
+          a page that is not the whole file says so. Silent partial results are
+          how a DBA concludes "the error is not in the log".
+        -->
+        <div
+          v-if="store.page?.truncated && !store.loadError"
+          class="flex items-start gap-2 border-b border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-warning"
+        >
+          <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            Only the newest part of {{ store.page?.file }} was scanned — narrow the filter
+            (level or search) to reach older lines.
+          </span>
         </div>
         <table class="w-full text-xs">
           <thead class="bg-muted/40">
             <tr class="text-left">
+              <th v-if="store.source === 'server'" class="w-[8.5rem] px-2 py-2 font-medium">Source</th>
               <th class="w-[11rem] px-3 py-2 font-medium">Timestamp</th>
               <th class="w-[5rem] px-2 py-2 font-medium">Level</th>
               <th class="w-[11rem] px-2 py-2 font-medium">Module</th>
@@ -347,6 +511,17 @@ watch(
               class="border-t align-top hover:bg-accent/40 cursor-pointer"
               @click="toggle(e.id)"
             >
+              <!-- SPEC §5.3: a screenshot of a remote row says which machine it
+                   came from, not just the header above it. -->
+              <td v-if="store.source === 'server'" class="px-2 py-2">
+                <span
+                  class="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                  :title="store.listing?.dir"
+                >
+                  <Server class="h-3 w-3 shrink-0" />
+                  <span class="truncate max-w-[6rem]">{{ store.serverLabel }}</span>
+                </span>
+              </td>
               <td class="px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
                 {{ timeOf(e.timestamp) }}
               </td>
@@ -380,9 +555,9 @@ watch(
                 </Button>
               </td>
             </tr>
-            <tr v-if="!entries.length">
-              <td colspan="5" class="px-3 py-12 text-center text-muted-foreground">
-                No entries match the current filter.
+            <tr v-if="!entries.length && !store.loadError">
+              <td :colspan="store.source === 'server' ? 6 : 5" class="px-3 py-12 text-center text-muted-foreground">
+                {{ emptyText }}
               </td>
             </tr>
           </tbody>

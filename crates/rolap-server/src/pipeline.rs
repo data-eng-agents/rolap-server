@@ -76,7 +76,43 @@ pub fn governor_limits() -> rolap_governor::Limits {
 
 /// Build the full AppState for the server.
 pub fn app_state() -> anyhow::Result<AppState> {
-    let model = load_model()?;
+    app_state_at(&rolap_xmla::routes::default_schema_path())
+}
+
+/// Build the full AppState from an explicit schema file.
+///
+/// A service must use this: its working directory is not the repository, so the
+/// relative default path resolves to nothing and the process exits at startup.
+pub fn app_state_at(schema: &std::path::Path) -> anyhow::Result<AppState> {
+    let model = load_model_from(schema)?;
     let connector = clickhouse_connector()?;
-    Ok(AppState::new(Arc::new(model), Arc::new(connector)).with_limits(governor_limits()))
+    Ok(AppState::new(Arc::new(model), Arc::new(connector))
+        .with_schema_path(schema)
+        .with_limits(governor_limits()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example_schema() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml")
+    }
+
+    /// The service path, end to end: an absolute schema file loads, and the state
+    /// reports *that* file. `AppState::new` assumes the relative default, so
+    /// before `with_schema_path` a service answered `/server/info` with a path it
+    /// had never read and reloaded through a path that does not exist for it.
+    #[test]
+    fn app_state_reports_the_schema_file_it_loaded() {
+        let path = example_schema();
+        assert!(path.is_file(), "missing {}", path.display());
+        let state = app_state_at(&path).expect("an absolute schema path loads");
+        assert_eq!(state.schema_path(), path.as_path());
+    }
 }

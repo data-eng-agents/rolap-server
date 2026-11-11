@@ -5,520 +5,453 @@
 //! process. See `docs/ARCHITECTURE.md#2-system-topology` and
 //! `docs/OBSERVABILITY.md` for the full picture.
 //!
-//! Phase 3 Step 3.5: the `/xmla` route is the real `rolap_xmla::routes::router`
-//! (Discover + Execute), and the query-log sink is attached to `AppState` so every
-//! Execute lands in the `query_log` table.
+//! The binary is deliberately thin: it parses the command line, resolves the
+//! configuration (`rolap_server::config`), and either prints something useful or
+//! hands the settings to `rolap_server::runtime::serve`. Everything that decides
+//! *what* the server does lives in the library, so a console run and a service
+//! run cannot drift apart.
 
-use axum::{routing::get, Router};
-use rolap_audit::{QueryLogSink, TursoSink};
-use rolap_server::logs::{server_log_dir, SERVER_LOG_MAX_BYTES, SERVER_LOG_PREFIX};
-use rolap_server::{control, pipeline};
-use rolap_xmla::routes;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use clap::{Parser, Subcommand};
+use rolap_server::config::{self, CliOverrides, Settings};
+use std::path::PathBuf;
 
-/// How the server should listen: plaintext HTTP or TLS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TlsMode {
-    Plain,
-    Tls,
-}
+#[derive(Parser)]
+#[command(
+    name = "rolap-server",
+    version,
+    about = "ROLAP XMLA server (Excel / Power BI endpoint)",
+    long_about = "ROLAP XMLA server.\n\n\
+        With no subcommand it serves, so every existing script keeps working. \
+        `init` prepares a machine, `check-config` proves the configuration would \
+        start, and `service` runs under the Windows Service Control Manager."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
 
-/// Default listen address: loopback only.
-///
-/// The old default was `0.0.0.0:8081`, which exposed an unauthenticated-by-
-/// default XMLA port to every network the host was on. Loopback is the safe
-/// default; exposing the server is now an explicit `ROLAP_BIND` (with TLS).
-const DEFAULT_BIND: &str = "127.0.0.1:8081";
+    /// Configuration file (default: /etc/rolap/rolap.toml or %ProgramData%\rolap\rolap.toml)
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
 
-/// Resolve the listen address from the environment.
-///
-/// Precedence, highest first:
-/// 1. `ROLAP_BIND` — full `addr:port`, and the only way to bind a non-loopback
-///    address.
-/// 2. `ROLAP_SERVER_PORT` — port only, kept working for every script and
-///    deployment written before `ROLAP_BIND` existed. It binds **loopback**;
-///    it is deliberately not a sneaky way to expose the port, because exposing
-///    requires TLS and a port number carries no certificate.
-/// 3. [`DEFAULT_BIND`].
-///
-/// A set-but-empty variable is treated as unset, so a shell that exported
-/// `ROLAP_BIND=` does not fail the whole server on startup.
-fn resolve_bind(bind_var: Option<&str>, port_var: Option<&str>) -> anyhow::Result<SocketAddr> {
-    if let Some(raw) = bind_var.map(str::trim).filter(|s| !s.is_empty()) {
-        return raw
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid ROLAP_BIND `{raw}`: {e}"));
-    }
-    if let Some(raw) = port_var.map(str::trim).filter(|s| !s.is_empty()) {
-        let port: u16 = raw
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid ROLAP_SERVER_PORT `{raw}`: {e}"))?;
-        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
-    }
-    DEFAULT_BIND
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid DEFAULT_BIND `{DEFAULT_BIND}`: {e}"))
-}
+    /// Listen address, e.g. 0.0.0.0:8443 (non-loopback requires TLS)
+    #[arg(long, global = true, value_name = "ADDR:PORT")]
+    bind: Option<String>,
 
-/// Decide whether a bind address may serve plaintext or requires TLS.
-///
-/// Loopback is the only place cleartext is allowed: that is a developer run on
-/// the same machine. Any non-loopback address must have a certificate, and a
-/// certificate without its key (or the reverse) is a misconfiguration rather
-/// than a hint.
-///
-/// `trust_proxy` exists for a reverse proxy on the *same host*: it only changes
-/// the refusal message, because a loopback bind already needs no TLS config.
-/// It is deliberately not an escape hatch — `ROLAP_TRUST_PROXY=1` plus a
-/// non-loopback bind is still refused.
-fn bind_policy(
-    bind: SocketAddr,
-    cert: Option<&str>,
-    key: Option<&str>,
+    /// Port only; binds loopback (the pre-ROLAP_BIND way)
+    #[arg(long, global = true, value_name = "PORT")]
+    port: Option<String>,
+
+    /// PEM certificate chain
+    #[arg(long, global = true, value_name = "PATH")]
+    tls_cert: Option<String>,
+
+    /// PEM private key
+    #[arg(long, global = true, value_name = "PATH")]
+    tls_key: Option<String>,
+
+    /// Accept that a reverse proxy on this host terminates TLS
+    #[arg(long, global = true)]
     trust_proxy: bool,
-) -> anyhow::Result<TlsMode> {
-    let has_cert = cert.is_some();
-    let has_key = key.is_some();
 
-    // Both or neither: a lone cert or key is a misconfiguration, not a hint.
-    if has_cert != has_key {
-        anyhow::bail!(
-            "both ROLAP_TLS_CERT and ROLAP_TLS_KEY are required \
-             (got only {}); HTTPS cannot start with half a pair",
-            if has_cert {
-                "ROLAP_TLS_CERT"
+    /// Embedded metadata / query-log database file
+    #[arg(long, global = true, value_name = "PATH")]
+    db_path: Option<String>,
+
+    /// Directory for rolap-server.log.<date>
+    #[arg(long, global = true, value_name = "PATH")]
+    log_dir: Option<String>,
+
+    /// Semantic model to serve (absolute; a service has no repository directory)
+    #[arg(long, global = true, value_name = "PATH")]
+    schema: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve XMLA and the control plane (the default)
+    Run,
+    /// Validate the configuration and exit; never opens a listener
+    CheckConfig,
+    /// Create the data, log and config locations, then print the service commands
+    Init {
+        /// Data directory to create (default: platform data directory)
+        #[arg(long, value_name = "PATH")]
+        data_dir: Option<PathBuf>,
+    },
+    /// Run under the Windows Service Control Manager (used by `sc.exe`)
+    Service,
+}
+
+impl Cli {
+    fn overrides(&self) -> CliOverrides {
+        CliOverrides {
+            bind: self.bind.clone(),
+            port: self.port.clone(),
+            tls_cert: self.tls_cert.clone(),
+            tls_key: self.tls_key.clone(),
+            trust_proxy: self.trust_proxy,
+            db_path: self.db_path.clone(),
+            log_dir: self.log_dir.clone(),
+            schema: self.schema.clone(),
+        }
+    }
+
+    /// Resolve the configuration from the file named on the command line (or the
+    /// platform default) plus the environment plus these flags.
+    fn settings(&self) -> anyhow::Result<(Option<PathBuf>, Settings)> {
+        let (path, file) = match &self.config {
+            Some(path) => (Some(path.clone()), config::load_file(path)?),
+            None => config::load_default()?,
+        };
+        let settings = config::resolve(&self.overrides(), |key| std::env::var(key).ok(), &file);
+        Ok((path, settings))
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut cli = Cli::parse();
+    // `take` rather than a match on a borrow: every arm wants the owned `Cli` for
+    // its flags, and a partial move of `cli.command` is what clap's derive shape
+    // otherwise produces.
+    let command = cli.command.take().unwrap_or(Command::Run);
+    match command {
+        Command::Run => run(cli),
+        Command::CheckConfig => check_config(cli),
+        Command::Init { data_dir } => init(&cli, data_dir),
+        Command::Service => service(cli),
+    }
+}
+
+/// Serve until interrupted.
+fn run(cli: Cli) -> anyhow::Result<()> {
+    let (path, settings) = cli.settings()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        if let Some(path) = path {
+            // Not a secret: it is the file the operator asked for, and it is the
+            // first thing to check when a setting "did not apply".
+            tracing::info!(target: "config", file = %path.display(), "using configuration file");
+        }
+        rolap_server::runtime::serve(&settings, rolap_server::runtime::console_shutdown()).await
+    })
+}
+
+/// Report every reason this configuration would not start (SPEC §3.3).
+///
+/// Exit code `2` distinguishes "the configuration is wrong" from "the checker
+/// itself failed" (`1`), so a unit file's `ExecStartPre=` can tell the two apart.
+fn check_config(cli: Cli) -> anyhow::Result<()> {
+    let (path, settings) = cli.settings()?;
+    match &path {
+        Some(path) => println!("config: {}", path.display()),
+        None => println!(
+            "config: none ({} does not exist)",
+            config::default_config_path().display()
+        ),
+    }
+
+    let problems = config::problems(&settings);
+    if let Ok(bind) = settings.bind_addr() {
+        println!(
+            "bind: {bind} (tls {})",
+            if settings.tls_cert.is_some() {
+                "on"
             } else {
-                "ROLAP_TLS_KEY"
+                "off"
             }
         );
     }
-
-    let is_loopback = bind.ip().is_loopback();
-
-    match (is_loopback, has_cert) {
-        // Developer loopback run without TLS: allowed, expected.
-        (true, false) => Ok(TlsMode::Plain),
-        // Loopback with TLS: fine, encrypts even local traffic.
-        (true, true) => Ok(TlsMode::Tls),
-        // Remote bind with TLS: required and satisfied.
-        (false, true) => Ok(TlsMode::Tls),
-        // Remote bind without TLS: refused. A reverse proxy on the same host
-        // terminates TLS and forwards to a loopback bind; it is not a licence
-        // to speak cleartext on a network interface.
-        (false, false) => {
-            let proxy_note = if trust_proxy {
-                " ROLAP_TRUST_PROXY=1 does not change this: put the proxy on this \
-                 host and bind it to loopback."
-            } else {
-                ""
-            };
-            anyhow::bail!(
-                "refusing to serve cleartext on {bind}: \
-                 set ROLAP_TLS_CERT and ROLAP_TLS_KEY, \
-                 or bind loopback with ROLAP_BIND=127.0.0.1:8081.{proxy_note}"
-            )
-        }
-    }
-}
-
-/// Load a rustls server config from PEM certificate and private key files.
-///
-/// The crypto provider is named explicitly instead of using
-/// `ServerConfig::builder()`: that call panics when more than one provider is
-/// linked, and `aws-lc-sys` is already in the graph through
-/// `clickhouse-arrow`'s rustls — `axum-server`'s `tls-rustls` feature turns the
-/// same provider on for us, so naming it costs no extra build.
-///
-/// ALPN advertises HTTP/1.1 only. Excel/MSOLAP and Power BI connect over
-/// HTTP/1.1, and restricting ALPN means a client cannot negotiate h2 and then
-/// meet a code path nothing in this repository has exercised.
-///
-/// Errors name the file *path* and the rustls/IO error. The key bytes are never
-/// part of a message (SPEC §2.6).
-fn load_tls_config(cert_path: &str, key_path: &str) -> anyhow::Result<Arc<rustls::ServerConfig>> {
-    let cert_file = std::fs::File::open(cert_path)
-        .map_err(|e| anyhow::anyhow!("cannot open ROLAP_TLS_CERT {cert_path}: {e}"))?;
-    let mut cert_reader = std::io::BufReader::new(cert_file);
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader)
-            .map(|r| r.map_err(|e| anyhow::anyhow!("cannot parse cert: {e}")))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-    if certs.is_empty() {
-        anyhow::bail!("ROLAP_TLS_CERT {cert_path} contains no certificates");
-    }
-
-    let key_file = std::fs::File::open(key_path)
-        .map_err(|e| anyhow::anyhow!("cannot open ROLAP_TLS_KEY {key_path}: {e}"))?;
-    let mut key_reader = std::io::BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| anyhow::anyhow!("cannot parse ROLAP_TLS_KEY {key_path}: {e}"))?
-        .ok_or_else(|| anyhow::anyhow!("ROLAP_TLS_KEY {key_path} contains no private key"))?;
-
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| anyhow::anyhow!("invalid TLS protocol versions: {e}"))?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| anyhow::anyhow!("invalid TLS certificate/key pair ({cert_path}): {e}"))?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
-}
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    // Centralized logging first, so everything after this point is recorded.
-    // The server has no OlapAssist.yaml, so it resolves its own directory (see
-    // `server_log_dir`) with a distinct prefix, so its logs never collide with
-    // the desktop app's app.log. The size cap keeps one busy day bounded.
-    let log_dir = rolap_logging::init(
-        Some(&server_log_dir()),
-        SERVER_LOG_PREFIX,
-        Some(SERVER_LOG_MAX_BYTES),
-        rolap_logging::DEFAULT_RETENTION_DAYS,
+    println!("database: {}", settings.db_path);
+    println!(
+        "log dir: {}",
+        settings
+            .log_dir
+            .clone()
+            .unwrap_or_else(|| rolap_server::logs::server_log_dir().display().to_string())
     );
-    // Route any Rust panic into the same log file so a crash leaves a trace
-    // instead of vanishing silently (a C segfault still can't be caught here,
-    // but this catches anything Rust-side).
-    std::panic::set_hook(Box::new(|info| {
-        let loc = info.location();
-        let loc_str = loc.map_or("<unknown>".to_string(), |l| {
-            format!("{}:{}", l.file(), l.line())
-        });
-        let payload = info.payload();
-        if let Some(s) = payload.downcast_ref::<&str>() {
-            tracing::error!(target: "panic", location = %loc_str, panic = %s, "server panic");
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            tracing::error!(target: "panic", location = %loc_str, panic = %s, "server panic");
-        } else {
-            tracing::error!(target: "panic", location = %loc_str, panic = "non-string payload", "server panic");
-        }
-    }));
-    tracing::info!(
-        target: "startup",
-        log_dir = %log_dir.display(),
-        schema = %rolap_xmla::routes::default_schema_path().display(),
-        "rolap-server starting"
-    );
+    println!("schema:  {}", settings.schema_path().display());
 
-    // Default control-plane store: embedded Turso, single file, no server
-    // process — see docs/OBSERVABILITY.md §2 for why this is the default
-    // and docs/ARCHITECTURE.md §3.4 for the Postgres HA upgrade path.
-    let db_path = std::env::var("ROLAP_DB_PATH").unwrap_or_else(|_| "rolap.db".to_string());
-    let query_log: Arc<dyn QueryLogSink> = match TursoSink::open(&db_path).await {
-        Ok(sink) => {
-            tracing::info!(path = %db_path, "opened embedded query log (Turso)");
-            Arc::new(sink)
-        }
-        Err(err) => {
-            tracing::warn!(%err, "failed to open embedded query log; falling back to noop (not persisted)");
-            Arc::new(rolap_audit::NoopSink)
-        }
-    };
-
-    // Build the XMLA app state (schema + connector). Failing fast here is
-    // preferable to serving 500s on every request. The audit sink is attached
-    // here: it used to be built and then dropped on the floor, which left the
-    // `query_log` table — `compiled_sql` column included — permanently empty.
-    let state = crate::pipeline::app_state()?.with_query_log(query_log);
-
-    // Read credentials once: the warning below and the gate further down must not be
-    // able to disagree about whether the server is enabled.
-    let creds = rolap_server::auth::configured();
-
-    // Warn loudly when nothing will be reachable: both planes fail closed.
-    if creds.is_none() {
-        tracing::warn!(
-            "server disabled: set ROLAP_USERNAME and ROLAP_PASSWORD to enable /xmla, \
-             /schema/validate, /schema/reload, /schema/list and /server/info"
+    // Credentials are a warning, not a failure: SPEC §3.3 makes the exit code
+    // about the config, the bind policy and the certificate pair. A server with
+    // no credentials still starts (disabled, 503 on every route) and says so in
+    // its log, which is more useful than an ExecStartPre that refuses with one
+    // unexplained line.
+    if rolap_server::auth::configured().is_none() {
+        println!(
+            "warning: ROLAP_USERNAME and ROLAP_PASSWORD are not both set, so every \
+             route will answer 503"
         );
     }
 
-    let catalog = control::catalog_for(&state);
-    let control_state = control::ControlState {
-        app: state.clone(),
-        catalog,
+    if problems.is_empty() {
+        println!("OK: this configuration would start");
+        return Ok(());
+    }
+    for problem in &problems {
+        println!("- {problem}");
+    }
+    eprintln!(
+        "{} problem(s): the server would refuse to start",
+        problems.len()
+    );
+    std::process::exit(2);
+}
+
+/// The paths `init` will create, decided without touching the filesystem.
+#[derive(Debug, Clone, PartialEq)]
+struct InitPlan {
+    data_dir: PathBuf,
+    log_dir: PathBuf,
+    db_path: PathBuf,
+    config_path: PathBuf,
+    bind: String,
+    /// Written uncommented only when the operator named one.
+    schema: Option<PathBuf>,
+}
+
+/// Decide what `init` should create.
+///
+/// `--log-dir` is the *global* flag rather than a second one on this subcommand:
+/// one word must not mean two things depending on where it appears, and clap
+/// rejects two arguments with the same id anyway (a clash that only shows up
+/// when the subcommand runs, which is why `every_subcommand_parses` exists).
+///
+/// The log directory is resolved through the same sources as `run` but without
+/// reading the config file: `init` normally runs *before* that file exists, so a
+/// missing `--config` means "create it", not "fail".
+fn plan_init(cli: &Cli, data_dir: Option<PathBuf>) -> InitPlan {
+    let data_dir = data_dir.unwrap_or_else(config::default_data_dir);
+    let settings = config::resolve(
+        &cli.overrides(),
+        |key| std::env::var(key).ok(),
+        &config::FileConfig::default(),
+    );
+    let log_dir = settings
+        .log_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(config::default_log_dir);
+    let db_path = match cli.db_path.as_ref() {
+        Some(path) => PathBuf::from(path),
+        None => data_dir.join("rolap.db"),
     };
+    InitPlan {
+        data_dir,
+        log_dir,
+        config_path: cli
+            .config
+            .clone()
+            .unwrap_or_else(config::default_config_path),
+        bind: cli
+            .bind
+            .clone()
+            .unwrap_or_else(|| config::DEFAULT_BIND.to_string()),
+        db_path,
+        schema: settings.schema.as_ref().map(PathBuf::from),
+    }
+}
 
-    // One gate on both planes. `/xmla` was deliberately left open while the
-    // control plane was gated, which meant anyone who could reach the port could
-    // run arbitrary MDX (backlog B11). Excel and Power BI both offer username and
-    // password, so requiring them costs those clients nothing.
-    let gate = |creds: Option<(String, String)>| {
-        axum::middleware::from_fn_with_state(creds, rolap_server::auth::verify)
-    };
+/// Prepare a machine: directories, a commented config, and the service commands.
+///
+/// SPEC §3.2: never overwrite an existing config (it may hold the only copy of a
+/// binding decision), and never write a credential.
+fn init(cli: &Cli, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let plan = plan_init(cli, data_dir);
+    let InitPlan {
+        data_dir,
+        log_dir,
+        db_path,
+        config_path,
+        bind,
+        schema,
+    } = plan;
 
-    let app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .merge(routes::router(state.clone()).layer(gate(creds.clone())))
-        .merge(control::router(control_state).layer(gate(creds.clone())));
+    config::probe_writable(&data_dir)?;
+    config::probe_writable(&log_dir)?;
+    if let Some(parent) = db_path.parent() {
+        config::probe_writable(parent)?;
+    }
+    println!("data dir: {}", data_dir.display());
+    println!("log dir:  {}", log_dir.display());
+    println!("database: {}", db_path.display());
+    match &schema {
+        Some(path) => println!("schema:   {}", path.display()),
+        None => println!(
+            "schema:   not set - the service will load {} unless the config names one",
+            config::Settings::default().schema_path().display()
+        ),
+    }
 
-    // Bind policy: ROLAP_BIND (full addr:port), else ROLAP_SERVER_PORT on
-    // loopback, else loopback:8081. TLS is required for non-loopback binds.
-    let bind_env = std::env::var("ROLAP_BIND").ok();
-    let port_env = std::env::var("ROLAP_SERVER_PORT").ok();
-    if port_env.as_deref().is_some_and(|p| !p.trim().is_empty())
-        && bind_env.as_deref().is_none_or(|b| b.trim().is_empty())
+    if config_path.exists() {
+        println!(
+            "config:   {} exists, left untouched (delete it yourself to regenerate)",
+            config_path.display()
+        );
+    } else {
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", parent.display()))?;
+        }
+        // The example the commented `schema` line points at is the default
+        // location for this platform, so an operator who copies their model there
+        // only has to uncomment one line.
+        let schema_example = config::default_log_dir()
+            .parent()
+            .map(|dir| dir.join("schema.yaml"))
+            .unwrap_or_else(|| PathBuf::from("schema.yaml"));
+        let template = config::render_template(
+            &bind,
+            &db_path,
+            &log_dir,
+            schema.as_deref(),
+            &schema_example,
+        );
+        std::fs::write(&config_path, template)
+            .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", config_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The file names paths and a port; it is not secret, but a service
+            // config should not be world-writable either.
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644));
+        }
+        println!("config:   {} written", config_path.display());
+    }
+
+    println!();
+    println!("Credentials are not stored in the config. Create an environment file");
+    println!("readable only by the service user, for example:");
+    println!();
+    #[cfg(windows)]
     {
-        tracing::info!(
-            "ROLAP_SERVER_PORT binds loopback only; set ROLAP_BIND=addr:port (+ ROLAP_TLS_CERT/KEY) to expose the server"
+        println!("  $env:ROLAP_USERNAME = 'studio'");
+        println!("  $env:ROLAP_PASSWORD = 'change-me'");
+        println!();
+        println!("Then install the service (run in an administrator shell):");
+        println!();
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "rolap-server.exe".to_string());
+        // Single quotes around the whole value: PowerShell strips the inner
+        // double quotes otherwise, and `sc.exe` then reads the spaces in the exe
+        // path as more arguments to itself. `\"` inside a PowerShell string is
+        // not an escape at all, which is what made an earlier printed line wrong.
+        println!(
+            "  sc.exe create rolap-server binPath= '\"{exe}\" service --config \"{}\"' start= auto",
+            config_path.display()
         );
+        println!("  sc.exe failure rolap-server reset= 86400 actions= restart/5000/restart/5000/restart/30000");
+        println!("  sc.exe start rolap-server");
+        println!();
+        println!("  packaging\\install-windows-service.ps1 -Config <path> runs exactly these");
+        println!("  commands and fails loudly instead of leaving a half-installed service.");
     }
-    let bind = resolve_bind(bind_env.as_deref(), port_env.as_deref())?;
-    let cert = std::env::var("ROLAP_TLS_CERT").ok();
-    let key = std::env::var("ROLAP_TLS_KEY").ok();
-    let trust_proxy = std::env::var("ROLAP_TRUST_PROXY")
-        .map(|v| v.trim() == "1")
-        .unwrap_or(false);
-
-    let tls_mode = bind_policy(bind, cert.as_deref(), key.as_deref(), trust_proxy)?;
-    if trust_proxy {
-        tracing::warn!(
-            "ROLAP_TRUST_PROXY=1 is set; it permits nothing beyond the bind policy \
-             (a loopback bind needs no certificate, a network bind still needs TLS)"
-        );
+    #[cfg(not(windows))]
+    {
+        println!("  # /etc/rolap/rolap.env  (chmod 0600, owned by rolap)");
+        println!("  ROLAP_USERNAME=studio");
+        println!("  ROLAP_PASSWORD=change-me");
+        println!();
+        println!("Then install the unit:");
+        println!();
+        println!("  install -m 0644 packaging/rolap-server.service /etc/systemd/system/");
+        println!("  systemctl daemon-reload && systemctl enable --now rolap-server");
+        println!("  systemctl status rolap-server");
     }
-
-    match tls_mode {
-        TlsMode::Plain => {
-            let listener = tokio::net::TcpListener::bind(bind).await?;
-            tracing::info!(
-                bind = %bind,
-                tls = "off",
-                "rolap-server listening on http://{bind} (xmla endpoint at /xmla)"
-            );
-            axum::serve(listener, app).await?;
-        }
-        TlsMode::Tls => {
-            let cert_path = cert.as_deref().expect("bind_policy ensures cert is Some");
-            let key_path = key.as_deref().expect("bind_policy ensures key is Some");
-            let tls_config = load_tls_config(cert_path, key_path)?;
-            tracing::info!(
-                bind = %bind,
-                tls = "on",
-                cert = %cert_path,
-                "rolap-server listening on https://{bind} (xmla endpoint at /xmla)"
-            );
-            let config = axum_server::tls_rustls::RustlsConfig::from_config(tls_config);
-            axum_server::bind_rustls(bind, config)
-                .serve(app.into_make_service())
-                .await?;
-        }
-    }
+    println!();
+    println!(
+        "Before starting, prove it: rolap-server check-config --config {}",
+        config_path.display()
+    );
     Ok(())
+}
+
+/// Run under the platform's service manager.
+fn service(cli: Cli) -> anyhow::Result<()> {
+    let (_, settings) = cli.settings()?;
+    rolap_server::service::run(settings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn addr(s: &str) -> SocketAddr {
-        s.parse().expect("test address parses")
-    }
-
-    // -- listen address resolution -----------------------------------------
-
+    /// Every subcommand must parse. This is the regression test for a real bug:
+    /// `init` once declared its own `--log-dir` (a `PathBuf`) beside the global
+    /// `--log-dir` (a `String`), and clap does not reject that at definition
+    /// time — it panics with "Mismatch between definition and access" the first
+    /// time the subcommand runs, i.e. on the operator's machine, not in a test.
     #[test]
-    fn bind_wins_then_port_then_the_loopback_default() {
-        assert_eq!(
-            resolve_bind(Some("10.0.0.5:9000"), Some("1234")).expect("bind wins"),
-            addr("10.0.0.5:9000"),
-            "ROLAP_BIND is the full address and must beat ROLAP_SERVER_PORT"
-        );
-        assert_eq!(
-            resolve_bind(None, Some("1234")).expect("port"),
-            addr("127.0.0.1:1234"),
-            "the legacy port keeps working"
-        );
-        assert_eq!(
-            resolve_bind(None, None).expect("default"),
-            addr(DEFAULT_BIND),
-            "the default is loopback, not 0.0.0.0"
-        );
-    }
-
-    /// A shell that exports `ROLAP_BIND=` (or a service unit that substitutes an
-    /// empty value) must fall through to the next source, not kill the server.
-    #[test]
-    fn empty_variables_are_treated_as_unset() {
-        assert_eq!(
-            resolve_bind(Some("   "), Some("1234")).expect("port after blank bind"),
-            addr("127.0.0.1:1234")
-        );
-        assert_eq!(
-            resolve_bind(Some(""), Some(" ")).expect("default after two blanks"),
-            addr(DEFAULT_BIND)
-        );
-    }
-
-    /// The legacy port variable must never be a way to expose the server: a port
-    /// carries no certificate, so it can only mean loopback.
-    #[test]
-    fn legacy_port_binds_loopback_only() {
-        let bind = resolve_bind(None, Some("8081")).expect("port");
-        assert!(
-            bind.ip().is_loopback(),
-            "ROLAP_SERVER_PORT must not produce a network bind, got {bind}"
-        );
-    }
-
-    #[test]
-    fn invalid_values_name_the_variable_they_came_from() {
-        let bind_err = resolve_bind(Some("not-an-addr"), None)
-            .expect_err("bad ROLAP_BIND")
-            .to_string();
-        assert!(
-            bind_err.contains("ROLAP_BIND") && bind_err.contains("not-an-addr"),
-            "{bind_err}"
-        );
-
-        let port_err = resolve_bind(None, Some("99999"))
-            .expect_err("out-of-range port")
-            .to_string();
-        assert!(
-            port_err.contains("ROLAP_SERVER_PORT") && port_err.contains("99999"),
-            "{port_err}"
-        );
-    }
-
-    // -- bind policy matrix (SPEC §2.3) -------------------------------------
-
-    #[test]
-    fn loopback_without_tls_is_plain() {
-        for bind in ["127.0.0.1:8081", "[::1]:8081"] {
-            assert_eq!(
-                bind_policy(addr(bind), None, None, false).expect("plain loopback"),
-                TlsMode::Plain,
-                "{bind}"
-            );
+    fn every_subcommand_parses() {
+        let cases: &[&[&str]] = &[
+            &["rolap-server"],
+            &["rolap-server", "run"],
+            &["rolap-server", "check-config"],
+            &["rolap-server", "init"],
+            &["rolap-server", "init", "--data-dir", "D:/rolap/data"],
+            &["rolap-server", "service"],
+            &["rolap-server", "run", "--config", "D:/rolap/rolap.toml"],
+        ];
+        for args in cases {
+            Cli::try_parse_from(*args).unwrap_or_else(|e| panic!("{args:?} does not parse: {e}"));
         }
     }
 
+    /// `--log-dir` on `init` is the global flag, and it must reach the template:
+    /// an operator who runs `init --log-dir D:\logs` and then gets a config
+    /// pointing at `%ProgramData%\rolap\logs` has been told the wrong thing.
     #[test]
-    fn any_bind_with_a_certificate_is_tls() {
-        for bind in ["127.0.0.1:8081", "0.0.0.0:8081", "192.168.1.10:8081"] {
-            assert_eq!(
-                bind_policy(addr(bind), Some("c.pem"), Some("k.pem"), false).expect("tls"),
-                TlsMode::Tls,
-                "{bind}"
-            );
-        }
-    }
+    fn init_plans_the_paths_the_flags_name() {
+        let cli = Cli::try_parse_from([
+            "rolap-server",
+            "init",
+            "--data-dir",
+            "D:/rolap/data",
+            "--log-dir",
+            "D:/rolap/logs",
+            "--bind",
+            "0.0.0.0:8443",
+            "--config",
+            "D:/rolap/rolap.toml",
+            "--schema",
+            "D:/rolap/schema.yaml",
+        ])
+        .expect("init parses");
 
-    /// SPEC §2.4: the refusal must name the address, both variables, and the
-    /// loopback alternative. A bare "TLS required" is not enough.
-    #[test]
-    fn cleartext_off_loopback_is_refused_with_an_actionable_message() {
-        let err = bind_policy(addr("0.0.0.0:8081"), None, None, false)
-            .expect_err("must refuse")
-            .to_string();
-        assert!(err.contains("0.0.0.0:8081"), "names the address: {err}");
-        assert!(err.contains("ROLAP_TLS_CERT"), "names the cert var: {err}");
-        assert!(err.contains("ROLAP_TLS_KEY"), "names the key var: {err}");
-        assert!(
-            err.contains("127.0.0.1"),
-            "names the loopback alternative: {err}"
-        );
-    }
-
-    /// SPEC §2.5: `ROLAP_TRUST_PROXY=1` does not waive TLS off loopback.
-    #[test]
-    fn trust_proxy_does_not_waive_tls_off_loopback() {
-        let err = bind_policy(addr("0.0.0.0:8081"), None, None, true)
-            .expect_err("still refused")
-            .to_string();
-        assert!(
-            err.contains("ROLAP_TRUST_PROXY"),
-            "the refusal must say why the flag did not help: {err}"
-        );
-        // ...and it changes nothing about the loopback case either.
-        assert_eq!(
-            bind_policy(addr("127.0.0.1:8081"), None, None, true).expect("plain"),
-            TlsMode::Plain
-        );
+        let plan = plan_init(&cli, Some(PathBuf::from("D:/rolap/data")));
+        assert_eq!(plan.data_dir, PathBuf::from("D:/rolap/data"));
+        assert_eq!(plan.log_dir, PathBuf::from("D:/rolap/logs"));
+        assert_eq!(plan.bind, "0.0.0.0:8443");
+        assert_eq!(plan.config_path, PathBuf::from("D:/rolap/rolap.toml"));
+        assert_eq!(plan.schema, Some(PathBuf::from("D:/rolap/schema.yaml")));
+        // The database lives beside the data unless it was named explicitly.
+        assert_eq!(plan.db_path, PathBuf::from("D:/rolap/data/rolap.db"));
     }
 
     #[test]
-    fn half_a_certificate_pair_is_refused_and_names_the_missing_half() {
-        let only_cert = bind_policy(addr("127.0.0.1:8081"), Some("c.pem"), None, false)
-            .expect_err("cert without key")
-            .to_string();
-        assert!(
-            only_cert.contains("ROLAP_TLS_CERT") && only_cert.contains("ROLAP_TLS_KEY"),
-            "{only_cert}"
-        );
-
-        let only_key = bind_policy(addr("127.0.0.1:8081"), None, Some("k.pem"), false)
-            .expect_err("key without cert")
-            .to_string();
-        assert!(
-            only_key.contains("ROLAP_TLS_CERT") && only_key.contains("ROLAP_TLS_KEY"),
-            "{only_key}"
-        );
+    fn an_explicit_database_path_wins_over_the_data_directory() {
+        let cli = Cli::try_parse_from([
+            "rolap-server",
+            "init",
+            "--data-dir",
+            "D:/rolap/data",
+            "--db-path",
+            "E:/audit/rolap.db",
+        ])
+        .expect("init parses");
+        let plan = plan_init(&cli, Some(PathBuf::from("D:/rolap/data")));
+        assert_eq!(plan.db_path, PathBuf::from("E:/audit/rolap.db"));
     }
 
-    // -- TLS material loading ----------------------------------------------
-
-    /// A scratch directory per test, so two tests never share PEM files.
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rolap-tls-{}-{}-{name}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
-    }
-
-    /// SPEC §2.6: a load failure reports the path and the error, never the PEM.
+    /// A bare invocation has always meant "serve"; every script in the repository
+    /// and every connection string written before R2 depends on that.
     #[test]
-    fn a_missing_certificate_file_names_the_variable_and_path() {
-        let dir = scratch("missing");
-        let missing = dir.join("nope.pem");
-        let err = load_tls_config(&missing.to_string_lossy(), &missing.to_string_lossy())
-            .expect_err("missing file")
-            .to_string();
-        assert!(err.contains("ROLAP_TLS_CERT"), "{err}");
-        assert!(err.contains("nope.pem"), "names the path: {err}");
-        assert!(!err.contains("BEGIN"), "never echoes PEM: {err}");
-    }
-
-    #[test]
-    fn a_certificate_file_without_certificates_is_an_error() {
-        let dir = scratch("empty");
-        let cert = dir.join("cert.pem");
-        let key = dir.join("key.pem");
-        std::fs::write(&cert, b"# nothing here\n").expect("write cert");
-        std::fs::write(&key, b"# nothing here\n").expect("write key");
-        let err = load_tls_config(&cert.to_string_lossy(), &key.to_string_lossy())
-            .expect_err("no certificates")
-            .to_string();
-        assert!(err.contains("no certificates"), "{err}");
-    }
-
-    #[test]
-    fn a_generated_self_signed_pair_loads_and_advertises_http11_only() {
-        let dir = scratch("pair");
-        let pair = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-            .expect("generate self-signed pair");
-        let cert = dir.join("cert.pem");
-        let key = dir.join("key.pem");
-        std::fs::write(&cert, pair.cert.pem()).expect("write cert");
-        std::fs::write(&key, pair.key_pair.serialize_pem()).expect("write key");
-
-        let config = load_tls_config(&cert.to_string_lossy(), &key.to_string_lossy())
-            .expect("valid pair loads");
-        assert_eq!(
-            config.alpn_protocols,
-            vec![b"http/1.1".to_vec()],
-            "ALPN must not offer a protocol this server has never served"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+    fn no_subcommand_still_means_run() {
+        let mut cli = Cli::try_parse_from(["rolap-server"]).expect("bare invocation parses");
+        assert!(cli.command.is_none());
+        let command = cli.command.take().unwrap_or(Command::Run);
+        assert!(matches!(command, Command::Run));
     }
 }

@@ -132,11 +132,11 @@ of failing.
 |---|---|---|---|
 | R0 | Version + capability contract (`/server/info`: `api_version`, `capabilities`; `get_server_capabilities`; manager hides, never throws) | `rolap-server/src/control.rs`, `commands/mod.rs`, log store | `[x]` |
 | R1 | Bind policy + TLS (`ROLAP_BIND` loopback default, `ROLAP_TLS_CERT/KEY`, refuse non-loopback cleartext, `ROLAP_TRUST_PROXY`) | `rolap-server` entry point | `[x]` |
-| R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, documented `sc.exe`, service-safe log dir) | `rolap-server`, `packaging/` | `[ ]` |
+| R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, Windows service dispatcher, service-safe log dir) | `rolap-server`, `packaging/` | `[x]` |
 | R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs`, `rolap-server/src/logs.rs` | `[x]` |
 | R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, Live poll, inline errors + Retry) | `pages/Logs.vue`, `stores/logs.ts`, `lib/serverLogs.ts`, e2e journeys | `[x]` |
 | R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, Settings page | `[ ]` |
-| R6 | `docs/DEPLOYMENT.md`, packaging artifacts, live evidence in `docs/reports/REMOTE-SERVER.md` | docs | `[ ]` |
+| R6 | `docs/DEPLOYMENT.md`, packaging artifacts, live evidence in `docs/reports/REMOTE-SERVER.md` | docs | `[x]` |
 
 Log requirement, spelled out because it drives R3+R4: the manager must display
 **the server's** application log and query log, read over the authenticated API
@@ -194,6 +194,52 @@ tailing remains a non-goal (§7.5 now says poll explicitly). A `truncated` page
 says only the newest part of the file was scanned. 63 desktop unit tests, 136
 frontend tests, and J8.12–J8.15 cover the source switch, capability degradation,
 the inline error/Retry and the Live toggle.
+
+**R2 shipped 2026-11-11** — the service half. `main.rs` is a real clap CLI with
+`run` (the default), `check-config`, `init` and `service`; `config.rs` resolves
+CLI flag > `ROLAP_*` > `rolap.toml` > default, with `deny_unknown_fields` so a
+typo fails loudly, and `check-config` exits `2` for bind/TLS/db/log/schema
+problems while missing credentials stay a warning (a disabled server is a
+legitimate state, and the manager's Logs page is how you find out it answers
+503). `schema` is a config key, not a relative default: a service starts in
+`C:\Windows\System32` or `/var/lib/rolap`, so the repository-relative path never
+resolves and the process exited immediately. The Linux unit
+(`packaging/rolap-server.service`) is hardened and asserted by a test; on Windows
+`sc.exe` on a console binary fails with **1053**, so `service.rs` is a real
+`StartServiceCtrlDispatcherW` integration and
+`packaging/install-windows-service.ps1` registers it (any `ROLAP_*` key, not just
+the two credentials — measured: otherwise a service could never be pointed at a
+remote ClickHouse, and `localhost` resolves to `::1` first, ADR-0010). Live
+evidence, in [`docs/reports/REMOTE-SERVER.md`](docs/reports/REMOTE-SERVER.md): the
+SCM restarted a killed process in **5.2 s** (SPEC §3.7 asks < 30 s) and the log
+landed in the configured `log_dir`, not `C:\Windows\Temp`.
+
+Two bugs the acceptance probes caught, both fixed and now asserted permanently
+(they were invisible to unit tests):
+
+- the log API re-derived the directory from the environment instead of the
+  configured one, so the manager showed a directory nobody wrote to while the
+  server itself was healthy. `ControlState.log_dir` now carries the resolved
+  path; `remote-server-probe.ps1 -ExpectLogDir` asserts the API answers about
+  the directory the process was given, and `remote-server-e2e.ps1` re-runs the
+  probe against a deliberately wrong directory to prove the check still fails.
+- `/server/info` reported the relative default schema path rather than the file
+  the process loaded, so `POST /schema/reload` looked broken from the manager.
+  `AppState::with_schema_path` fixes it and `-ExpectSchemaPath` pins it.
+
+A clippy `--all-targets` pass also found `mdschema_catalogs_rowset_lists_the_catalog`
+without its `#[tokio::test]` attribute — a rowset test that had never executed.
+
+**R6 shipped 2026-11-11**: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) is the
+operator guide for both OSes — configuration reference table (CLI / env /
+`rolap.toml` / default), Linux and Windows service installation, all four TLS
+variants with client trust, firewall rules, the Excel/Power BI connection
+strings, `GET /healthz` and `/server/info` for monitoring, logs, upgrades and
+backup, and a troubleshooting table keyed by symptom. The live evidence is in
+[`docs/reports/REMOTE-SERVER.md`](docs/reports/REMOTE-SERVER.md).
+`docs/OBSERVABILITY.md` now documents the `/logs/app` contract (it still said
+"not implemented yet"), and the plan/spec pair stays in `plans/` until P4
+closes the task.
 
 ---
 

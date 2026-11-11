@@ -5573,6 +5573,7 @@ dependencies = [
  "axum",
  "axum-server",
  "chrono",
+ "clap",
  "http-body-util",
  "rcgen",
  "rolap-audit",
@@ -5591,10 +5592,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml 0.8.2",
  "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

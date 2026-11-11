@@ -198,12 +198,48 @@ Two separate files on disk, likewise:
 | Binary | Prefix | Directory (first match wins) |
 |---|---|---|
 | `rolap-desktop` | `app.log` | `logging.dir` -> `ROLAP_LOG_DIR` -> `~/OlapAssistant/logs` -> `%TEMP%\olap-assist` |
-| `rolap-server` | `rolap-server.log` | `ROLAP_LOG_DIR` -> `%ProgramData%\rolap\logs` (`/var/log/rolap`) -> `%TEMP%` (dev only) |
+| `rolap-server` | `rolap-server.log` | `log_dir` in `rolap.toml` / `--log-dir` -> `ROLAP_LOG_DIR` -> `%ProgramData%\rolap\logs` (`/var/log/rolap`) -> `%TEMP%` (dev only) |
 
-Reading the server's log from the manager over the authenticated API is planned
-in [`plans/REMOTE-SERVER-PLAN.md`](../plans/REMOTE-SERVER-PLAN.md) R3/R4 and is
-**not** implemented yet: today the App log tab on a desktop shows only the
-desktop's own file.
+The server's directory is resolved **once** and used by both the writer and the
+log API. They used to disagree: the writer honoured `--log-dir` while
+`GET /logs/app` re-derived the path from the environment, so the manager showed
+a directory nobody wrote to and `/logs/app` answered `404 no log files yet`
+against a perfectly healthy server (found by
+`test-workspace/scripts/remote-server-probe.ps1 -ExpectLogDir`, which asserts the
+reported `files.dir` equals the directory the process was started with).
+
+### Reading the server's log from the manager (`/logs/app`)
+
+Shipped in R3/R4: the manager's Logs page has a source selector (`This machine`
+| the configured server) and reads **the server's own file** over the
+authenticated control plane, never over a shared filesystem and never by running
+a shell command on the server - that rule is what makes it work across a
+firewall.
+
+| Route | Purpose |
+|---|---|
+| `GET /logs/app/files` | The server's own log files, newest first: `{prefix, dir, files: [{name, size, modified}]}` |
+| `GET /logs/app` | One page of one file: `?file=&page=&page_size=&level=&search=&since=` |
+
+Contract details that matter to a client:
+
+- **`file` is one exact parse** (`{prefix}.{YYYY-MM-DD}[.{n}]`) that runs *before*
+  any filesystem access. Traversal, a foreign prefix (`app.log.…`) or a wrong
+  date shape is `400` with no I/O; a well-formed but absent name is `404`.
+- **`level` accepts a comma-separated set** (`level=ERROR,WARN`), so the
+  manager's "errors and warnings" view is one request with one `total` and one
+  pager. An unknown level, an unknown member, or an empty member is `400` - the
+  server narrows to its own vocabulary rather than widening the filter.
+- **`page` is zero-based**, the same convention as `/logs/queries`, so one pager
+  serves both tabs.
+- **A 32 MiB scan budget** is answered honestly with `truncated: true` rather
+  than by returning a partial page that looks complete.
+- **Non-JSON lines** are served as `level: RAW`, never dropped - a line written
+  before tracing was initialised still reaches the operator.
+- The whole plane sits behind the same Basic gate as `/xmla`: `401` for anonymous
+  callers, `503` when credentials are not configured.
+- A server whose `capabilities` lack `logs.app` is **older** than this contract:
+  the manager hides the source and says so, rather than showing an empty table.
 
 **Known limits (v1).**
 - The Postgres HA sink has no read/purge implementation yet: `rolap migrate`

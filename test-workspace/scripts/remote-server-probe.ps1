@@ -37,6 +37,24 @@
 .PARAMETER ExpectPrefix
     The log file prefix to expect, default rolap-server.log.
 
+.PARAMETER ExpectLogDir
+    The directory the server was *started with* (--log-dir, ROLAP_LOG_DIR or
+    `log_dir` in the config). When given, GET /logs/app/files must report that
+    same directory.
+
+    Why this check exists: the writer and the reader disagreed. The process wrote
+    its lines to the configured directory while the log API re-derived the path
+    from the environment and answered `404 no log files yet` for a different
+    one, so the manager showed a directory nobody writes to. Comparing the two
+    paths is the only way to catch it from outside the process - 24 of the 36
+    checks below failed while the server was perfectly healthy.
+
+.PARAMETER ExpectSchemaPath
+    The semantic model the server was started with. When given, /server/info's
+    `schema_path` must be that file. A service loads an absolute path from
+    `rolap.toml`; reporting the relative default instead named a file the
+    process never read and made `POST /schema/reload` look broken.
+
 .PARAMETER CheckRefusal
     Run the startup-refusal check instead of the HTTP probe.
 
@@ -55,6 +73,12 @@
         -BaseUrl https://127.0.0.1:8098 -Cacert C:\rolap\tls\cert.pem -Username studio -Password s3cret
 
 .EXAMPLE
+    powershell -ExecutionPolicy Bypass -File test-workspace/scripts/remote-server-probe.ps1 `
+        -BaseUrl http://127.0.0.1:8099 -Username studio -Password s3cret `
+        -ExpectLogDir "$env:TEMP\rolap-logs" `
+        -ExpectSchemaPath F:\MyProjects\ROLAP\schemas\examples\foodmart_cube.yaml
+
+.EXAMPLE
     powershell -ExecutionPolicy Bypass -File test-workspace/scripts/remote-server-probe.ps1 -CheckRefusal
 #>
 [CmdletBinding()]
@@ -64,6 +88,8 @@ param(
     [string]$Password = 's3cret',
     [string]$Cacert,
     [string]$ExpectPrefix = 'rolap-server.log',
+    [string]$ExpectLogDir,
+    [string]$ExpectSchemaPath,
     [switch]$CheckRefusal,
     [string]$ServerExe,
     [int]$Port = 18099
@@ -172,6 +198,20 @@ function Note-Transport([hashtable]$response, [string]$url) {
     }
 }
 
+# Compare two filesystem paths that came from different places: one the caller
+# typed, one the server derived. Windows is case-insensitive and a trailing
+# separator is not a difference, so neither may be reported as a mismatch -
+# equally, a *different* directory must not pass because both exist.
+function SamePath([string]$expected, [string]$actual) {
+    if ([string]::IsNullOrWhiteSpace($expected) -or [string]::IsNullOrWhiteSpace($actual)) { return $false }
+    try {
+        $a = [System.IO.Path]::GetFullPath($expected).TrimEnd('\', '/')
+        $b = [System.IO.Path]::GetFullPath($actual).TrimEnd('\', '/')
+    }
+    catch { return $false }
+    return [string]::Equals($a, $b, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 Write-Host "probing $BaseUrl"
 
 # -- /server/info: the contract the manager reads (SPEC §1) ------------------
@@ -189,6 +229,13 @@ if ($json) {
     if ($json.capabilities) { $caps = @($json.capabilities) }
     foreach ($expected in @('server.info', 'xmla.execute', 'xmla.discover', 'logs.queries', 'logs.app')) {
         Check "capability $expected is advertised" ($caps -contains $expected) ($caps -join ', ')
+    }
+    if ($ExpectSchemaPath) {
+        # Relative-vs-absolute is the failure this catches: both "look like" a
+        # schema path, only one is the file the process read.
+        Check 'schema_path is the file the server was given' (
+            SamePath $ExpectSchemaPath $json.schema_path
+        ) "expected $(if ($ExpectSchemaPath) { $ExpectSchemaPath }), got $($json.schema_path)"
     }
 }
 
@@ -208,6 +255,11 @@ $firstName = $null
 if ($filesJson) {
     Check 'prefix is reported' ($filesJson.prefix -eq $ExpectPrefix) "prefix = $($filesJson.prefix)"
     Check 'dir is reported' (-not [string]::IsNullOrWhiteSpace($filesJson.dir)) "dir = $($filesJson.dir)"
+    if ($ExpectLogDir) {
+        Check 'dir is the directory the server was started with' (
+            SamePath $ExpectLogDir $filesJson.dir
+        ) "expected $ExpectLogDir, got $($filesJson.dir)"
+    }
     $names = @()
     if ($filesJson.files) { $names = @($filesJson.files | ForEach-Object { $_.name }) }
     Check 'at least one log file is listed' ($names.Count -gt 0) ($names -join ', ')

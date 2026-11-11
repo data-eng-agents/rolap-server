@@ -1,6 +1,6 @@
 # Remote server deployment — Plan
 
-**Status:** planned (2026-11-10)
+**Status:** in progress (2026-11-10) — P0, P1, P2, P3, P5 done; P4 open
 **Scope:** `crates/rolap-server` (bind policy, TLS, service entry point,
 `/server/info` contract, `/logs/app` endpoint), `crates/rolap-logging` (dir
 resolution for a service account), `crates/rolap-desktop` (connection profiles,
@@ -139,32 +139,46 @@ alone and is what makes every later phase safe to land out of order.
   second TLS stack. Decide in P1 with a one-paragraph note in the plan's result,
   not in a code comment nobody reads.
 
-### P2 — Service installation (`[ ]`)
+### P2 — Service installation (`[x]`)
 
 - `rolap-server` gains subcommands via `clap`:
-  - `rolap-server init [--data-dir] [--log-dir] [--bind]` — create directories
-    with the right permissions, write a commented `rolap.toml` if absent, and
-    print the service command for this OS. Never overwrite an existing config.
+  - `rolap-server init [--data-dir] [--bind] [--log-dir] [--schema]` — create
+    directories with the right permissions, write a commented `rolap.toml` if
+    absent, and print the service command for this OS. Never overwrite an
+    existing config.
   - `rolap-server check-config` — validate config, bind policy, cert/key
     readability and (optionally) chain-to-root; exit `0` valid, `2` invalid with
     one line per problem.
   - `rolap-server run` (today's behaviour) stays the default when no subcommand
     is given, so existing scripts keep working.
+  - `rolap-server service` — the Windows SCM dispatcher (`StartServiceCtrlDispatcherW`);
+    built on `windows-sys`, which is already in the dependency graph, rather than
+    the `windows-service` crate. On other platforms it refuses with a message
+    naming `run` and the systemd unit.
 - Configuration resolution, highest first: CLI flag, `ROLAP_*` env var,
   `rolap.toml` (`/etc/rolap/rolap.toml`, `%ProgramData%\rolap\rolap.toml`),
   built-in default. Every resolved value is printed once at startup in a single
-  `config` log line, with secrets redacted by `rolap_logging::redact_secret`.
+  `config` log line. Credentials are deliberately **not** in the file: they stay
+  in the service environment (`EnvironmentFile=` / the service's `Environment`
+  registry value), so a config copied into a ticket never carries a secret.
+- `schema` is a config key, not a relative default. Measured: a Windows service
+  starts in `C:\Windows\System32` and a systemd unit in its `WorkingDirectory=`,
+  so `schemas/examples/foodmart_cube.yaml` resolves to nothing and the process
+  exits at startup. `check-config` reports the resolved path and a missing file,
+  which is the check that turns "the service starts and dies" into one printed
+  line before installation.
 - Linux: `packaging/rolap-server.service` with a dedicated `rolap` user,
   `NoNewPrivileges=true`, `ProtectSystem=strict`, `PrivateTmp=true`,
   `ReadWritePaths=` the data and log dirs, `LimitNOFILE=` a documented value, and
-  `ExecStart=%{bindir}/rolap-server run --config /etc/rolap/rolap.toml`.
+  `ExecStart=/usr/local/bin/rolap-server run --config /etc/rolap/rolap.toml`
+  behind `ExecStartPre=... check-config`, so a bad config never becomes a
+  crash-looping unit.
 - Windows: documented `sc.exe create` with recovery flags
-  (`failure reset= 86400 actions= restart/5000/restart/5000/none/0`) plus a
-  `windows-service` crate integration **only if** P2's measurement shows the
-  dispatch loop is contained behind a feature flag. A working, documented
-  `sc.exe` path must exist either way — the service crate is convenience, not a
-  prerequisite.
-- Logs go beside data (`server_log_dir` in `main.rs`, already implemented:
+  (`failure reset= 86400 actions= restart/5000/restart/5000/restart/30000`) plus
+  the `service` subcommand. A plain console binary under `sc.exe` fails with
+  error 1053, so a documented-only `sc.exe` path would have been a lie; the
+  dispatcher is what makes the documented path true.
+- Logs go beside data (`server_log_dir` in `logs.rs`:
   `ROLAP_LOG_DIR` → `%ProgramData%\rolap\logs` / `/var/log/rolap` → `%TEMP%` as
   the unprivileged dev fallback).
 
@@ -216,7 +230,7 @@ alone and is what makes every later phase safe to land out of order.
   recorded in this plan and justified by the two gaps they close (G5, G2-trust),
   and neither is on the query path.
 
-### P5 — Deployment documentation and closeout (`[ ]`)
+### P5 — Deployment documentation and closeout (`[x]`)
 
 - `docs/DEPLOYMENT.md`: Linux/systemd install, Windows service install, TLS with
   (a) corporate CA, (b) public CA, (c) reverse proxy, (d) self-signed for
@@ -228,6 +242,11 @@ alone and is what makes every later phase safe to land out of order.
   server log directory and the `/logs/app` contract; `README.md` utilities.
 - Release artifacts: `rolap-server` binary + `packaging/rolap-server.service` +
   `packaging/rolap.toml.example`, documented in `DEPLOYMENT.md`.
+- Live evidence: `docs/reports/REMOTE-SERVER.md`.
+
+Done 2026-11-11. The archive move of this plan/spec pair is deferred until P4
+(P4 is the only open phase): a pair is archived when the whole task is, not
+phase by phase.
 
 ## 5. Dependencies and ordering
 

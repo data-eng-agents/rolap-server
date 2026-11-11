@@ -1,0 +1,76 @@
+# rolap-server as a systemd service.
+#
+# Install:
+#
+#   useradd --system --home /var/lib/rolap --shell /usr/sbin/nologin rolap
+#   install -d -o rolap -g rolap /var/lib/rolap /var/log/rolap /etc/rolap
+#   install -m 0644 packaging/rolap-server.service /etc/systemd/system/
+#   install -m 0644 packaging/rolap.toml.example /etc/rolap/rolap.toml
+#   install -m 0600 -o rolap -g rolap rolap.env /etc/rolap/rolap.env   # ROLAP_USERNAME / ROLAP_PASSWORD
+#   systemctl daemon-reload && systemctl enable --now rolap-server
+#
+# Check it before starting: rolap-server check-config --config /etc/rolap/rolap.toml
+#
+# `User=rolap`, `ProtectSystem=strict` and `ReadWritePaths=` are asserted by
+# rolap-server's own test suite (crates/rolap-server/src/config.rs), because a
+# unit file that is wrong only shows up when the server is already down.
+
+[Unit]
+Description=ROLAP XMLA server (Excel / Power BI endpoint)
+Documentation=file:/usr/share/doc/rolap/DEPLOYMENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rolap
+Group=rolap
+# The working directory matters: the default schema path is relative, and
+# `rolap.db` is created here when `db_path` is not absolute.
+WorkingDirectory=/var/lib/rolap
+
+# Credentials are not in rolap.toml. The leading `-` means "start anyway if the
+# file is missing", so the reason appears in the log the manager shows rather
+# than as a unit that refuses to start with no explanation.
+EnvironmentFile=-/etc/rolap/rolap.env
+
+# Refuse to start on a configuration that cannot work, naming every problem in
+# the journal instead of failing later on the first request.
+ExecStartPre=/usr/local/bin/rolap-server check-config --config /etc/rolap/rolap.toml
+ExecStart=/usr/local/bin/rolap-server run --config /etc/rolap/rolap.toml
+
+Restart=on-failure
+RestartSec=5s
+# Long enough for an in-flight Excel refresh; the server drains for 10s.
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+# --- hardening -------------------------------------------------------------
+# The server needs: its own files, one network port, and nothing else. These
+# are the flags that actually cost nothing to set.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# The two directories the server writes: the metadata database and
+# rolap-server.log.<date>. Everything else is read-only under ProtectSystem.
+ReadWritePaths=/var/lib/rolap /var/log/rolap
+
+# One connection per Excel/Power BI client plus the control plane; the default
+# 1024 is enough in practice, this leaves room for a busy gateway.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,51 @@
+# rolap-server configuration (example).
+#
+# Copy to /etc/rolap/rolap.toml (Linux) or
+# %ProgramData%\rolap\rolap.toml (Windows), then edit.
+#
+# Resolution order, highest first: CLI flag, ROLAP_* environment variable, this
+# file, built-in default. `rolap-server check-config` prints what the process
+# would actually use, which is the only reliable way to know which source won.
+#
+# Credentials are NOT in this file. A config in /etc is readable by the service
+# user and lands in every backup of that directory; put them in an environment
+# file the service manager reads (systemd `EnvironmentFile=`, or the service's
+# environment on Windows):
+#
+#   ROLAP_USERNAME=studio
+#   ROLAP_PASSWORD=change-me
+#
+# Without both, the server starts "disabled" and answers 503 on every route.
+
+# Full addr:port. Loopback (127.0.0.1 / [::1]) needs no certificate; any other
+# address REQUIRES tls_cert and tls_key, and the server refuses to start
+# otherwise. 8081 is the port every existing script and document uses.
+bind = "127.0.0.1:8081"
+
+# Port only, for deployments written before `bind` existed. It always binds
+# loopback: a port number carries no certificate, so it can never expose the
+# server.
+# port = "8081"
+
+# TLS: uncomment both to serve HTTPS. Both or neither; half a pair is refused.
+# tls_cert = "/etc/rolap/tls/server.crt"
+# tls_key = "/etc/rolap/tls/server.key"
+
+# Only changes the refusal message when a reverse proxy on THIS host terminates
+# TLS and forwards to loopback. It is not an escape hatch: a non-loopback bind
+# still needs a certificate.
+# trust_proxy = false
+
+# Embedded metadata + query log (Turso, one file). Keep it on the same disk as
+# the logs; it is the audit trail the manager's Queries tab reads.
+db_path = "/var/lib/rolap/rolap.db"
+
+# Where rolap-server.log.<date> is written, and what the Logs page's "server"
+# source reads. The systemd unit lists this in ReadWritePaths=.
+log_dir = "/var/log/rolap"
+
+# The semantic model to serve. Must be absolute: systemd runs the unit in
+# /var/lib/rolap and a Windows service starts in C:\Windows\System32, so the
+# repository-relative default (schemas/examples/foodmart_cube.yaml) is never
+# found and the service exits at startup. `check-config` reports a missing file.
+schema = "/etc/rolap/schema.yaml"

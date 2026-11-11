@@ -194,9 +194,12 @@ foreign prefix, wrong date shape) as `400`, a well-formed absent name as `404`,
 and `401` for anonymous callers.
 
 ```powershell
-# against a server on plain loopback (SPEC §2.3 row 1)
+# against a server on plain loopback (SPEC §2.3 row 1), with the two
+# config-plumbing checks (see below)
 powershell -ExecutionPolicy Bypass -File test-workspace/scripts/remote-server-probe.ps1 `
-    -BaseUrl http://127.0.0.1:8099 -Username studio -Password s3cret
+    -BaseUrl http://127.0.0.1:8099 -Username studio -Password s3cret `
+    -ExpectLogDir "$env:TEMP\rolap-logs" `
+    -ExpectSchemaPath F:\MyProjects\ROLAP\schemas\examples\foodmart_cube.yaml
 
 # against the same server over HTTPS with verification ON (SPEC §2.7)
 powershell -ExecutionPolicy Bypass -File test-workspace/scripts/remote-server-probe.ps1 `
@@ -214,10 +217,40 @@ that verification stays on, so the script refuses to run without a CA to verify
 against rather than offering a way to disable it. A development certificate is
 made by [`scripts/gen-dev-cert.ps1`](../scripts/gen-dev-cert.ps1).
 
-Verified 2026-11-11 against `target\debug\rolap-server.exe`: 32/32 over
-`http://127.0.0.1:8099`, 32/32 over `https://127.0.0.1:8098` with `--cacert`
-(and `curl` without it failing with exit 60, plain HTTP getting no application
-response from the TLS port), 6/6 on the refusal check.
+**Two checks exist because a healthy server can still be misconfigured.**
+`-ExpectLogDir` and `-ExpectSchemaPath` compare what the server *reports* with
+what it was *started with*: the log API once re-derived its directory from the
+environment while the writer honoured `--log-dir`, so `/logs/app/files` answered
+for a directory nobody writes to and `/logs/app` returned `404` — 24 of these
+checks failed while every unit test passed. `/server/info` likewise reported the
+repository-relative schema default instead of the file the process loaded. A
+path comparison from outside the process is the only thing that catches either.
+
+Verified 2026-11-11 against `target\debug\rolap-server.exe`: 38/38 over
+`http://127.0.0.1:8099` including those two checks, 6/6 on the refusal check,
+and a negative control that runs the same probe with a wrong `-ExpectLogDir` and
+fails exactly that one check (36 passed, 1 failed). Earlier, before those two
+checks existed: 32/32 over HTTP and 32/32 over `https://127.0.0.1:8098` with
+`--cacert` (and `curl` without it failing with exit 60, plain HTTP getting no
+application response from the TLS port).
+
+### Running the server and the probe together
+
+`test-workspace/scripts/remote-server-e2e.ps1` is the wrapper: it starts a real
+`rolap-server` on a throwaway loopback port and data directory, runs the probe
+with the paths it used, runs the negative control, checks the startup refusal,
+and stops the server. No test cluster needed — ClickHouse is not dialled at
+startup.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File test-workspace/scripts/remote-server-e2e.ps1
+```
+
+`test-workspace/scripts/windows-service-e2e.ps1` is the Windows service
+lifecycle test: install, query the SCM, kill the process, require a restart,
+read the log, uninstall. It **must be run elevated** and it installs a service
+named `rolap-server`, so do not run it on a machine with a real installation.
+
 
 ### Rowset shape is part of the contract
 

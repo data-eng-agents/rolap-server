@@ -167,6 +167,19 @@ impl AppState {
         &self.schema_path
     }
 
+    /// Record which schema file this state was built from.
+    ///
+    /// [`AppState::new`] assumes [`default_schema_path`], which is right for a
+    /// library user and for the relative default of a console run. A service
+    /// loads an explicit file (`schema` in `rolap.toml`) and must both *report*
+    /// and *reload* that file: reporting the relative default is how
+    /// `/server/info` came to name a path the process never read, and a reload
+    /// through it would silently fail with "cannot read schema".
+    pub fn with_schema_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.schema_path = path.into();
+        self
+    }
+
     /// Server uptime, for `/server/info`.
     pub fn uptime(&self) -> std::time::Duration {
         self.started_at.elapsed()

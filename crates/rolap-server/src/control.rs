@@ -34,6 +34,15 @@ pub struct ControlState {
     pub app: AppState,
     /// Cache for `system.*` lookups; None means "build from the app connector".
     pub catalog: Arc<PhysicalCatalog>,
+    /// The directory this process actually writes `rolap-server.log.<date>` to.
+    ///
+    /// It is passed in rather than looked up: `logs::server_log_dir()` reads the
+    /// environment, which knows nothing about `--log-dir` or `log_dir` in
+    /// `rolap.toml`. Measured: a server started with `--log-dir` wrote its lines
+    /// to that directory while `/logs/app` answered `404 no log files yet` for
+    /// `%ProgramData%\rolap\logs` - the manager showing a directory nobody
+    /// writes to. One resolved path, used by the writer and the reader.
+    pub log_dir: std::path::PathBuf,
 }
 
 /// Build the authenticated control router.
@@ -295,12 +304,12 @@ enum PurgeScope {
 ///
 /// An empty list is not an error: a fresh install has not written a line yet,
 /// and the manager shows "no log files" rather than a red banner.
-async fn list_app_log_files(State(_state): State<ControlState>, headers: HeaderMap) -> Response {
+async fn list_app_log_files(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if let Err(r) = gate(&headers) {
         return *r;
     }
-    let dir = logs::server_log_dir();
-    let files: Vec<Value> = logs::list_own_log_files(&dir, logs::SERVER_LOG_PREFIX)
+    let dir = &state.log_dir;
+    let files: Vec<Value> = logs::list_own_log_files(dir, logs::SERVER_LOG_PREFIX)
         .into_iter()
         .map(|f| {
             json!({
@@ -329,7 +338,7 @@ async fn list_app_log_files(State(_state): State<ControlState>, headers: HeaderM
 /// `page` is zero-based, like `/logs/queries`, so one pager implementation
 /// serves both tabs.
 async fn read_app_log(
-    State(_state): State<ControlState>,
+    State(state): State<ControlState>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -337,9 +346,9 @@ async fn read_app_log(
         return *r;
     }
 
-    let dir = logs::server_log_dir();
+    let dir = &state.log_dir;
     let (path, name) = match logs::resolve_log_file(
-        &dir,
+        dir,
         logs::SERVER_LOG_PREFIX,
         params.get("file").map(String::as_str),
     ) {

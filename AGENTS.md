@@ -719,7 +719,10 @@ MSVC environment for crates that compile C, cargo `-j 2` to avoid an OOM on
 | Bring up compatibility environment | `docker compose -f test-workspace/docker-compose.test.yml up -d emondrian foodmart-db clickhouse` |
 | Run the compatibility/harness suite | `cargo test --manifest-path test-workspace/Cargo.toml` |
 | Review golden-file changes | `cargo insta review` (run with CWD=`test-workspace`) |
-| Run the server locally | `cargo run -p rolap-server` |
+| Run the server locally | `cargo run -p rolap-server` (bare invocation = `run`; `--help` lists `init` / `check-config` / `service`) |
+| Prove a server config before starting it | `target\debug\rolap-server.exe check-config --config <path>` - exit `2` means it would refuse to start, one line per problem; credentials missing is a warning, not a failure (SPEC §3.3) |
+| Prepare a machine for the server | `rolap-server init` - creates the data/log directories and writes a commented `rolap.toml` only when none exists (never overwrites, never writes a credential) |
+| Install `rolap-server` as a Windows service | Elevated: `packaging/install-windows-service.ps1 -Config <path> -EnvPath <path>` (`-CredentialsPath` is an alias); `-Uninstall` removes it. On Linux install `packaging/rolap-server.service` and `systemctl enable --now rolap-server` |
 | Run the CLI | `cargo run -p rolap-cli -- <subcommand>` |
 | Type-check frontend | `cd crates/rolap-desktop/apps/desktop; npx vue-tsc -b` |
 | Build frontend | `cd crates/rolap-desktop/apps/desktop; npx vite build` |

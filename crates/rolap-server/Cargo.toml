@@ -12,6 +12,13 @@ path = "src/main.rs"
 [dependencies]
 tokio = { workspace = true }
 axum = { workspace = true }
+# Subcommands (`init`, `check-config`, `run`, `service`). Already a workspace
+# dependency for rolap-cli, so this adds no new crate to the build.
+clap = { workspace = true }
+# `rolap.toml`. Already in the dependency graph through the desktop stack; the
+# server had no config file before R2 and every setting was an environment
+# variable, which cannot describe a service installation.
+toml = "0.8"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
@@ -50,3 +57,10 @@ async-trait = { workspace = true }
 # and not against a hand-rolled approximation of them.
 tower = { workspace = true, features = ["util"] }
 http-body-util = "0.1"
+
+# The Windows Service Control Manager, for the `service` subcommand. `windows-sys`
+# is already in the dependency graph (tokio and tauri both use it), so this adds
+# no crate download; the `windows-service` crate (a safe wrapper) is deliberately
+# not used, because the whole integration is three calls and one static.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Services"] }

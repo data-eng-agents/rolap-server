@@ -2315,6 +2315,11 @@ mod tests {
         assert!(!other.contains("<row>"), "{other}");
     }
 
+    /// `MDSCHEMA_CATALOGS` is what the Excel/Power Query wizard lists before it
+    /// knows a cube. It had no `#[tokio::test]` attribute, so it never ran and
+    /// clippy reported it as dead code - a test that asserts nothing is worse
+    /// than no test, because the shape looks covered.
+    #[tokio::test]
     async fn mdschema_catalogs_rowset_lists_the_catalog() {
         let xml = rowset_mc(&model(), "MDSCHEMA_CATALOGS", &[]).await.unwrap();
         assert!(xml.starts_with("<root"), "{xml}");

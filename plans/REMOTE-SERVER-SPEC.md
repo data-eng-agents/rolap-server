@@ -226,6 +226,33 @@ fully readable.
 5. On connect, the status bar shows `server <version> · api <n> · <profile>`; a
    below-minimum `api_version` shows one banner and leaves read-only pages usable.
 
+### 6a. Faults carry a remediation (every user-visible failure)
+
+The rule: **no failure reaches the user as a bare sentence.** Every command that
+can fail because of something the user can change returns a `Fault` whose
+`Display` is `message` + `How to fix: remediation`, and whose log line carries
+`code`, `message`, `remediation` and (log-only) `detail`.
+
+6. The log entry and the toast cannot disagree: `Fault::log_and_render` writes
+   the entry *and* returns the rendered string, so one function produces both.
+   A test asserts the returned text equals `Display`.
+7. `detail` (OS error, status code, path) never appears in the rendered message.
+   A test asserts a fault built with `os error 10061` does not contain `10061`.
+8. Codes are stable, namespaced and unique (`keychain.unavailable`,
+   `server.auth_rejected`, `tls.pin_mismatch`, …). A test asserts every catalogue
+   entry has a dot and no duplicates.
+9. Every catalogue entry's remediation is non-empty and at least a sentence —
+   "check your settings" is a reworded panic, "unlock your keyring, or choose
+   'Store in config file' and the profile will be badged" is a next step.
+10. These paths produce catalogued faults, verified by test or by probe:
+    `config.load`/`config.save`, keychain read/write/delete, credential
+    resolution, control-plane 401/403 (`server.auth_rejected`), 503
+    (`server.disabled`), other statuses (`server.error`), connection failure
+    (`server.unreachable`), unparseable body (`server.malformed_response`), TLS
+    (`tls.invalid`), pin mismatch (`tls.pin_mismatch`), API too old
+    (`server.api_too_old`).
+
+
 ## 7. Explicit non-goals
 
 1. gRPC/`tonic`/protobuf, and any shared generated-contract crate.

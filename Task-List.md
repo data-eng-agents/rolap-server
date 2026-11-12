@@ -135,7 +135,7 @@ of failing.
 | R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, Windows service dispatcher, service-safe log dir) | `rolap-server`, `packaging/` | `[x]` |
 | R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs`, `rolap-server/src/logs.rs` | `[x]` |
 | R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, Live poll, inline errors + Retry) | `pages/Logs.vue`, `stores/logs.ts`, `lib/serverLogs.ts`, e2e journeys | `[x]` |
-| R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, Settings page | `[ ]` |
+| R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, `credentials.rs`, `fault.rs`, Settings page | `[~]` |
 | R6 | `docs/DEPLOYMENT.md`, packaging artifacts, live evidence in `docs/reports/REMOTE-SERVER.md` | docs | `[x]` |
 
 Log requirement, spelled out because it drives R3+R4: the manager must display
@@ -240,6 +240,33 @@ backup, and a troubleshooting table keyed by symptom. The live evidence is in
 `docs/OBSERVABILITY.md` now documents the `/logs/app` contract (it still said
 "not implemented yet"), and the plan/spec pair stays in `plans/` until P4
 closes the task.
+
+**R5 is in progress (P4a + P4b done, P4c + P4d open).** Profiles and the
+keychain half:
+
+- `AssistConfig::ensure_profiles` migrates a pre-R5 config into one profile named
+  `default` and keeps `server.url`/`server.credentials` as the derived view of the
+  active profile, so nothing that reads them changes. `add_profile`,
+  `select_profile`, `remove_profile` validate the name (it is the keychain key)
+  and the URL; `remove_profile` refuses to delete the last one.
+- `credentials.rs` holds the password in the OS keychain (`keyring` 4, ADR-0014)
+  keyed by profile name; the YAML keeps `credential_ref` only. `resolve` reads
+  the keychain, then the file (explicit opt-in or a pre-R5 migration), then fails
+  with a fault. `keychain_status` round-trips a probe entry so Settings can warn
+  before a save.
+- No silent fallback: `set_server_settings` returns `keychain.unavailable`, and
+  the Settings page renders a warning, a "How to fix:" line and a "store in
+  `OlapAssist.yaml`" checkbox; the opt-in arrives as its own
+  `allow_config_password` command and flags the profile so it stays badged.
+- `fault.rs`: every user-visible failure is a `Fault { code, message,
+  remediation, detail }` whose `Display` is `message` + `How to fix:
+  remediation`, logged by the same function that renders it, so the log and the
+  toast cannot disagree. The catalogue covers keychain, credential, 401/403, 503,
+  other statuses, unreachable, malformed response, TLS, pin mismatch and an API
+  version too old; the control-plane helpers and config paths use it.
+
+Still open: the fingerprint pin flow (P4c) and the connect-sequence/status bar
+(P4d).
 
 ---
 

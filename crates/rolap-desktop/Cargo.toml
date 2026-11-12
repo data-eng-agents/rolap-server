@@ -25,4 +25,5 @@ reqwest = { workspace = true }
 quick-xml = { workspace = true }
 chrono = { workspace = true }
 sha2 = { workspace = true }
+keyring = { workspace = true }
 rolap-logging = { path = "../rolap-logging" }

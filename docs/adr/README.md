@@ -23,6 +23,7 @@ is, and you can see when and why that changed.
 | [0011](0011-control-plane-over-http.md) | Schema control plane over authenticated HTTP; retires ADR-0006's management IPC | Accepted, except the unauthenticated-`/xmla` consequence superseded by ADR-0012 |
 | [0012](0012-authenticated-xmla-data-plane.md) | XMLA data plane uses the same authenticated HTTP gate | Accepted |
 | [0013](0013-remote-server-deployment.md) | Remote deployment keeps XMLA-over-HTTP; adds service install, TLS and capability discovery | Proposed |
+| [0014](0014-keychain-credential-storage.md) | Server credentials live in the OS keychain, referenced by the config | Proposed |
 
 ## When to write one
 

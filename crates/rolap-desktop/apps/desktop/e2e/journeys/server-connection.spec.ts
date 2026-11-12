@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { fails, invokeArgs } from '../harness/ipc'
+import { fails, invokeArgs, lastInvokeArgs } from '../harness/ipc'
 import { withFixture } from '../harness/fixtures'
 import {
   assertJourneyInvariants,
@@ -98,6 +98,50 @@ test.describe('J9 server endpoint and credentials', () => {
     // Leaving a credential sitting in an input after it has been persisted is how
     // it ends up in a screenshot.
     await expect(page.getByLabel('Server password')).toHaveValue('')
+
+    await assertNoSecretLeaked(page, [PASSWORD])
+    await assertJourneyInvariants(page)
+  })
+
+  test('J9.5 no keychain: the page warns and the opt-in is explicit', async ({ page }) => {
+    // ADR-0014. The backend refuses to write a password to the file on its own,
+    // so the decision has to be visible here: a warning with the fix, and a
+    // checkbox whose tick is what sends `allowConfigStorage: true`.
+    await startJourney(
+      page,
+      withFixture('populated', {
+        keychain_status: {
+          available: false,
+          code: 'keychain.unavailable',
+          message: 'The system keychain could not be used to store or read this password.',
+          remediation: 'Unlock your keyring, or choose config storage for this profile.',
+        },
+      }),
+    )
+    await openPage(page, '/#/settings', 'read_logs')
+
+    await expect(page.getByText('This machine has no usable keychain')).toBeVisible()
+    await expect(page.getByText(/How to fix:/)).toBeVisible()
+
+    await page.getByLabel('Server username').fill('studio')
+    await page.getByLabel('Server password').fill(PASSWORD)
+    await page.getByRole('button', { name: 'Save & Test' }).first().click()
+
+    // Unticked: nothing told the command to store a secret in the file.
+    await expect
+      .poll(async () => invokeArgs(page, 'set_server_settings'))
+      .toMatchObject({ allowConfigStorage: false })
+
+    await page.getByLabel('Server password').fill(PASSWORD)
+    await page.getByRole('checkbox').check()
+    await page.getByRole('button', { name: 'Save & Test' }).first().click()
+
+    // `lastInvokeArgs`, not `invokeArgs`: the latter reports the first call, so
+    // the unticked save above would satisfy it forever and the opt-in path would
+    // never actually be asserted.
+    await expect
+      .poll(async () => lastInvokeArgs(page, 'set_server_settings'))
+      .toMatchObject({ allowConfigStorage: true })
 
     await assertNoSecretLeaked(page, [PASSWORD])
     await assertJourneyInvariants(page)

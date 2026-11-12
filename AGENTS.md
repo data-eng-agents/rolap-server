@@ -172,6 +172,14 @@ verbosity here must never change what the audit records.
 - **Command failures** go through `cmd_err` in `src/commands/mod.rs` (which
   logs `target: "command"`), never a bare `map_err(|e| e.to_string())`. A
   toast and the log must never disagree about what failed.
+- **A failure the user has to resolve should be a `crate::fault::Fault`, not a
+  sentence.** `Fault { code, message, remediation, detail }` renders as
+  `message` + `How to fix: remediation` and logs `code`/`message`/
+  `remediation`/`detail` through the same call that produces the toast text, so
+  the two cannot drift. Give new failure paths a `Fault::` constructor (add one
+  to the catalogue in `fault.rs` if it is genuinely new) and return it through
+  `cmd_fault`, not `cmd_err`. The rule this encodes: a message without a next
+  step is a reworded panic.
 - **Frontend failures** are forwarded to the `log_frontend_event` Tauri
   command so they land in the same file. Import `invoke` from `@/lib/tauri`
   rather than `@tauri-apps/api/core` — the wrapper logs before rethrowing —

@@ -36,6 +36,36 @@ const activeDb = ref('')
 const hasServerCredentials = ref(false)
 
 /**
+ * Whether this machine has a usable OS keychain (ADR-0014).
+ *
+ * `null` until the probe answers. When it is false the page says so *before* a
+ * save is attempted, and offers the explicit "store in the config file"
+ * checkbox: the backend refuses to fall back on its own, so this is the only
+ * place that choice can be made.
+ */
+const keychainAvailable = ref<boolean | null>(null)
+const keychainMessage = ref('')
+const keychainRemediation = ref('')
+const storeInConfig = ref(false)
+
+const loadKeychainStatus = async () => {
+  try {
+    const res = await invoke<{
+      available: boolean
+      message?: string
+      remediation?: string
+    }>('keychain_status', {})
+    keychainAvailable.value = res.available
+    keychainMessage.value = res.message ?? ''
+    keychainRemediation.value = res.remediation ?? ''
+  } catch (e) {
+    // A failed probe is not a failed page: the save path still works and will
+    // report its own fault, so this stays "unknown" rather than blocking.
+    keychainAvailable.value = null
+  }
+}
+
+/**
  * What an empty credential box means.
  *
  * `get_server_settings` never returns the secret - it only says one is stored
@@ -70,8 +100,15 @@ const saveSettings = async () => {
       const hasCredentials = serverUser.value.trim() !== '' || serverPassword.value !== ''
       await invoke('set_server_settings', {
         url: serverUrl.value,
+        // ADR-0014: the password goes to the OS keychain. `allowConfigStorage` is
+        // the explicit opt-in above, and it is only ever sent when the user
+        // ticked the box after the page told them the keychain is unavailable.
         ...(hasCredentials
-          ? { username: serverUser.value, password: serverPassword.value }
+          ? {
+              username: serverUser.value,
+              password: serverPassword.value,
+              allowConfigStorage: storeInConfig.value,
+            }
           : {}),
       })
       serverStore.setUrl(serverUrl.value)
@@ -80,7 +117,11 @@ const saveSettings = async () => {
       serverPassword.value = ''
       await testConnection()
     } catch (e) {
+      // The message is a Fault: "what happened" followed by "How to fix: ...".
+      // Showing it verbatim is the requirement - a save failure whose next step
+      // is missing is the bug this whole path exists to prevent.
       toast.error(`Save failed: ${typeof e === 'string' ? e : String(e)}`)
+      if (keychainAvailable.value === null) await loadKeychainStatus()
     }
   }
 
@@ -186,6 +227,7 @@ const clearHistory = async () => {
 
 onMounted(() => {
   testConnection()
+  loadKeychainStatus()
   // Read the store's own state rather than guessing at a storage key, so the
   // figure cannot drift from what the Query console actually holds.
   const store = useQueryTabsStore()
@@ -295,6 +337,31 @@ watch([version, backend], syncBreadcrumbs)
           (<code>/xmla</code>), <code>/server/info</code>, and
           <code>/schema/*</code>. A secured server returns 401 without them and this page
           stays Disconnected. Not the ClickHouse password.
+        </p>
+        <!-- ADR-0014: the password is stored in the OS keychain by default. When
+             this machine has no usable keychain the choice is made visible here
+             rather than taken silently by the backend. -->
+        <div
+          v-if="keychainAvailable === false"
+          class="rounded-md border border-destructive/40 bg-destructive/5 p-3 space-y-2"
+        >
+          <p class="text-xs font-medium">This machine has no usable keychain</p>
+          <p class="text-xs text-muted-foreground">{{ keychainMessage }}</p>
+          <p v-if="keychainRemediation" class="text-xs text-muted-foreground">
+            How to fix: {{ keychainRemediation }}
+          </p>
+          <label class="flex items-start gap-2 text-xs">
+            <input v-model="storeInConfig" type="checkbox" class="mt-0.5" />
+            <span>
+              Store the password in <code>OlapAssist.yaml</code> instead. It will be
+              readable by anything that can read that file, and this profile stays
+              badged while the secret is there.
+            </span>
+          </label>
+        </div>
+        <p v-else-if="keychainAvailable" class="text-xs text-muted-foreground">
+          The password is stored in your operating system's keychain, not in
+          <code>OlapAssist.yaml</code>.
         </p>
         <div class="flex items-center gap-2">
           <Button @click="saveSettings" :disabled="testing">

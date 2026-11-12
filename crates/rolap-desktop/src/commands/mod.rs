@@ -8,7 +8,7 @@
 
 use tauri::State;
 
-use crate::config::{AssistConfig, DatabaseConfig};
+use crate::config::{AssistConfig, DatabaseConfig, PasswordStorage};
 use crate::xmla;
 use crate::AppState;
 
@@ -20,6 +20,17 @@ pub fn cmd_err(target: &str, err: impl std::fmt::Display) -> String {
     let msg = err.to_string();
     tracing::error!(target: "command", command = target, error = %msg, "command failed");
     msg
+}
+
+/// Log a [`crate::fault::Fault`] with its code, message, remediation and
+/// detail, and produce the string Tauri will reject with.
+///
+/// Prefer this over [`cmd_err`] for anything the user has to resolve. `cmd_err`
+/// records only that a command failed and repeats the raw text; a fault also
+/// records *why* and *what to do*, and returns the same text with the fix
+/// appended, so the log entry and the toast cannot disagree.
+pub fn cmd_fault(target: &str, fault: crate::fault::Fault) -> String {
+    fault.log_and_render(target)
 }
 
 /// Forward a frontend failure into the same log file.
@@ -61,7 +72,7 @@ async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, 
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         (
             config.server_url().to_string(),
-            config.server.credentials.clone(),
+            config.resolved_server_credentials(),
         )
     };
     let url = format!("{}{}", base.trim_end_matches('/'), path);
@@ -72,17 +83,17 @@ async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, 
     let resp = req
         .send()
         .await
-        .map_err(|e| cmd_err("control.request", format!("request to {url} failed: {e}")))?;
+        .map_err(|e| cmd_fault("control.request", crate::fault::Fault::unreachable(&url, e)))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| cmd_err("control.read", format!("read response: {e}")))?;
+        .map_err(|e| cmd_fault("control.read", crate::fault::Fault::malformed_response(e)))?;
     if !status.is_success() {
         return Err(control_error(status.as_u16(), &body));
     }
     serde_json::from_str(&body)
-        .map_err(|e| cmd_err("control.parse", format!("malformed server response: {e}")))
+        .map_err(|e| cmd_fault("control.parse", crate::fault::Fault::malformed_response(e)))
 }
 
 /// DELETE a control-plane endpoint with Basic Auth.
@@ -98,7 +109,7 @@ async fn control_delete(state: &AppState, path: &str) -> Result<serde_json::Valu
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         (
             config.server_url().to_string(),
-            config.server.credentials.clone(),
+            config.resolved_server_credentials(),
         )
     };
     let url = format!("{}{}", base.trim_end_matches('/'), path);
@@ -109,17 +120,17 @@ async fn control_delete(state: &AppState, path: &str) -> Result<serde_json::Valu
     let resp = req
         .send()
         .await
-        .map_err(|e| cmd_err("control.request", format!("request to {url} failed: {e}")))?;
+        .map_err(|e| cmd_fault("control.request", crate::fault::Fault::unreachable(&url, e)))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| cmd_err("control.read", format!("read response: {e}")))?;
+        .map_err(|e| cmd_fault("control.read", crate::fault::Fault::malformed_response(e)))?;
     if !status.is_success() {
         return Err(control_error(status.as_u16(), &body));
     }
     serde_json::from_str(&body)
-        .map_err(|e| cmd_err("control.parse", format!("malformed server response: {e}")))
+        .map_err(|e| cmd_fault("control.parse", crate::fault::Fault::malformed_response(e)))
 }
 
 /// POST JSON to a control-plane endpoint with Basic Auth.
@@ -135,7 +146,7 @@ async fn control_post(
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         (
             config.server_url().to_string(),
-            config.server.credentials.clone(),
+            config.resolved_server_credentials(),
         )
     };
     let url = format!("{}{}", base.trim_end_matches('/'), path);
@@ -146,17 +157,17 @@ async fn control_post(
     let resp = req
         .send()
         .await
-        .map_err(|e| cmd_err("control.request", format!("request to {url} failed: {e}")))?;
+        .map_err(|e| cmd_fault("control.request", crate::fault::Fault::unreachable(&url, e)))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| cmd_err("control.read", format!("read response: {e}")))?;
+        .map_err(|e| cmd_fault("control.read", crate::fault::Fault::malformed_response(e)))?;
     if !status.is_success() {
         return Err(control_error(status.as_u16(), &body));
     }
     serde_json::from_str(&body)
-        .map_err(|e| cmd_err("control.parse", format!("malformed server response: {e}")))
+        .map_err(|e| cmd_fault("control.parse", crate::fault::Fault::malformed_response(e)))
 }
 
 /// Append query parameters to a path, percent-encoding values.
@@ -184,16 +195,21 @@ pub(crate) fn with_query(path: &str, pairs: &[(String, String)]) -> String {
 }
 
 /// Turn a control-plane failure into a message the UI can act on.
+///
+/// Every branch is a [`Fault`], so the log line carries a stable code and the
+/// next step the user needs. The bare text used to be `control plane returned
+/// 500: ...`, which named the symptom and stopped there.
 fn control_error(status: u16, body: &str) -> String {
     let detail = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
         .unwrap_or_else(|| body.trim().to_string());
-    match status {
-        401 => format!("control plane rejected the credentials ({detail})"),
-        503 => format!("control plane is disabled: {detail}"),
-        other => format!("control plane returned {other}: {detail}"),
-    }
+    let fault = match status {
+        401 | 403 => crate::fault::Fault::auth_rejected(status),
+        503 => crate::fault::Fault::server_disabled(),
+        other => crate::fault::Fault::server_error(other).with_detail(&detail),
+    };
+    cmd_fault("control.request", fault)
 }
 
 /// List schemas currently loaded on the server.
@@ -716,6 +732,23 @@ pub fn get_server_settings(state: State<'_, AppState>) -> Result<serde_json::Val
         .active_database()
         .map(|d| d.name.clone())
         .unwrap_or_default();
+    let profiles: Vec<serde_json::Value> = config
+        .server_profiles()
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "url": p.url,
+                // Presence only - the password never crosses into the UI.
+                "has_credentials": p.credentials.is_configured(),
+                // True while a secret is actually sitting in the file, so the
+                // badge tracks the secret rather than outliving it.
+                "password_in_config": p.keeps_password_in_config(),
+                "credential_ref": p.credential_ref,
+                "pinned": p.pinned_fingerprint.is_some(),
+            })
+        })
+        .collect();
     Ok(serde_json::json!({
         "url": config.server_url(),
         "databases": databases,
@@ -723,7 +756,28 @@ pub fn get_server_settings(state: State<'_, AppState>) -> Result<serde_json::Val
         // Presence only. The UI needs to say whether server credentials exist;
         // it must never receive the password itself.
         "has_credentials": config.server.credentials.is_configured(),
+        "profiles": profiles,
+        "active_profile": config.active_profile_name(),
     }))
+}
+
+/// Whether the OS keychain can be used, so the Settings page can ask before it
+/// tries to save a password it cannot store (ADR-0014).
+///
+/// Returns `available: false` with the fault's message and remediation rather
+/// than an error: "no keychain" is a normal state on a server core install or in
+/// a container, and the page renders it as a warning, not as a failed command.
+#[tauri::command]
+pub fn keychain_status() -> Result<serde_json::Value, String> {
+    match crate::credentials::check_available() {
+        Ok(()) => Ok(serde_json::json!({ "available": true })),
+        Err(fault) => Ok(serde_json::json!({
+            "available": false,
+            "code": fault.code,
+            "message": fault.message,
+            "remediation": fault.remediation,
+        })),
+    }
 }
 
 /// Update the OlapAssistServer endpoint and control-plane credentials, and
@@ -734,12 +788,19 @@ pub fn get_server_settings(state: State<'_, AppState>) -> Result<serde_json::Val
 /// because the endpoint and its auth almost always change together. A config with
 /// a URL but no credentials produces exactly the confusing state this fixes: the
 /// app reports Offline against a server that is running and reachable.
+///
+/// The password goes to the OS keychain (ADR-0014). On a machine with no usable
+/// keychain the command fails with the `keychain.unavailable` fault instead of
+/// quietly writing a secret to disk; the Settings page catches that and offers
+/// the explicit opt-in, which arrives here as `allow_config_storage: true`.
 #[tauri::command]
 pub fn set_server_settings(
     state: State<'_, AppState>,
     url: String,
     username: Option<String>,
     password: Option<String>,
+    profile: Option<String>,
+    allow_config_storage: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let url = url.trim().trim_end_matches('/').to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -749,12 +810,106 @@ pub fn set_server_settings(
         .assist_config
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+    // Adding a profile and selecting an existing one both arrive here, and the
+    // name is validated before anything is written so a rejected edit does not
+    // half-apply.
+    if let Some(profile) = profile.as_deref() {
+        if config.active_profile_name() != profile && config.select_profile(profile).is_err() {
+            config
+                .add_profile(profile, &url)
+                .map_err(|e| cmd_err("profile.add", e))?;
+        }
+    }
     config.set_server_url(url);
     // Left alone when not supplied, so a caller that only wants to change the URL
     // does not silently wipe the credentials it already had.
     if username.is_some() || password.is_some() {
-        config.set_server_credentials(username.unwrap_or_default(), password.unwrap_or_default());
+        let username = username.unwrap_or_default();
+        let password = password.unwrap_or_default();
+        if password.is_empty() {
+            config
+                .clear_server_credentials()
+                .map_err(|f| cmd_fault("set_server_settings", f))?;
+            let _ = crate::credentials::forget_password(&config.active_profile_name());
+        } else {
+            // The keychain first; its failure is what the Settings page turns
+            // into the explicit opt-in, so it must reach the caller intact
+            // (ADR-0014: no silent fallback to the file).
+            match crate::credentials::save_password(&config.active_profile_name(), &password) {
+                Ok(()) => config
+                    .set_server_credentials(username, password, PasswordStorage::Keychain)
+                    .map_err(|f| cmd_fault("set_server_settings", f))?,
+                Err(fault) => {
+                    if !allow_config_storage.unwrap_or(false) {
+                        return Err(cmd_fault("set_server_settings", fault));
+                    }
+                    config
+                        .set_server_credentials(username, password, PasswordStorage::ConfigFile)
+                        .map_err(|f| cmd_fault("set_server_settings", f))?;
+                }
+            }
+        }
     }
+    config.save().map_err(|e| cmd_err("config.save", e))?;
+    Ok(serde_json::json!({ "success": true }))
+}
+
+/// Switch the active server profile, persisting the choice.
+#[tauri::command]
+pub fn select_server_profile(
+    state: State<'_, AppState>,
+    profile: String,
+) -> Result<serde_json::Value, String> {
+    let mut config = state
+        .assist_config
+        .lock()
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+    config
+        .select_profile(&profile)
+        .map_err(|e| cmd_err("profile.select", e))?;
+    config.save().map_err(|e| cmd_err("config.save", e))?;
+    Ok(serde_json::json!({ "success": true, "active_profile": profile }))
+}
+
+/// Forget a server profile and its keychain entry.
+#[tauri::command]
+pub fn remove_server_profile(
+    state: State<'_, AppState>,
+    profile: String,
+) -> Result<serde_json::Value, String> {
+    let mut config = state
+        .assist_config
+        .lock()
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+    // The credential goes first: if it cannot be removed, keeping the profile is
+    // better than leaving a password in the keychain that nothing references.
+    crate::credentials::forget_password(&profile)
+        .map_err(|f| cmd_fault("remove_server_profile", f))?;
+    config
+        .remove_profile(&profile)
+        .map_err(|e| cmd_err("profile.remove", e))?;
+    config.save().map_err(|e| cmd_err("config.save", e))?;
+    Ok(serde_json::json!({ "success": true }))
+}
+
+/// The explicit opt-in for writing a password into the config file.
+///
+/// Separate command on purpose: the Settings page can only get here after it has
+/// shown the warning, and a boolean smuggled into `set_server_settings` could
+/// arrive set by a stale caller without anyone having seen that warning.
+#[tauri::command]
+pub fn allow_config_password(
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+) -> Result<serde_json::Value, String> {
+    let mut config = state
+        .assist_config
+        .lock()
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+    config
+        .set_server_credentials(username, password, PasswordStorage::ConfigFile)
+        .map_err(|f| cmd_fault("allow_config_password", f))?;
     config.save().map_err(|e| cmd_err("config.save", e))?;
     Ok(serde_json::json!({ "success": true }))
 }
@@ -898,7 +1053,7 @@ pub async fn execute_mdx(
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         (
             config.server_url().to_string(),
-            config.server.credentials.clone(),
+            config.resolved_server_credentials(),
         )
     };
     // `?` here would hand the failure straight to the UI with no log entry at
@@ -931,7 +1086,7 @@ pub async fn xmla_discover(
             .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
         (
             config.server_url().to_string(),
-            config.server.credentials.clone(),
+            config.resolved_server_credentials(),
         )
     };
     let restrictions = restrictions.unwrap_or_default();

@@ -207,28 +207,48 @@ alone and is what makes every later phase safe to land out of order.
   desktop log: the two files exist precisely because they are different
   processes with different retention and different readers.
 
-### P4 — Connection profiles, trust and credentials (`[ ]`)
+### P4 — Connection profiles, trust and credentials (`[~]`)
 
-- `server.profiles[]` in `OlapAssist.yaml`: `{ name, url, username,
-  credential_ref, pinned_fingerprint }`. The active profile is a single name.
-  Existing single-server configs are migrated on load (one profile named
-  `default`) so no user loses a setting.
-- Password storage: OS keychain via `keyring` (Windows Credential Manager,
-  macOS Keychain, Secret Service) keyed by profile name. `credential_ref` is the
-  keychain key. If the keychain is unavailable, the Settings page offers
-  "store in config file" with an explicit warning and a visible badge on the
-  profile — never a silent fallback.
-- Trust: the system trust store by default. A **pin** flow shows the server's
-  SHA-256 certificate fingerprint (from `x509-parser` or a small DER reader on
-  the leaf) for out-of-band confirmation, then pins it per profile
-  (trust-on-first-use with consent). A changed fingerprint is a loud failure with
-  the old and new values, never an automatic re-pin.
-- Connect sequence: TCP → TLS → `/server/info` → capability/version check →
-  status bar shows `server <version> · api <n> · <name>`. The result is cached
-  for the session and refreshed on demand.
-- `keyring` and any certificate parsing crate are new dependencies; both are
-  recorded in this plan and justified by the two gaps they close (G5, G2-trust),
-  and neither is on the query path.
+Sub-phases, in order. P4a/P4b are in progress in one branch and are what the
+`[~]` means; P4c/P4d are not started.
+
+- **P4a — Profiles and migration (`[x]`).** `server.profiles[]` in
+  `OlapAssist.yaml`: `{ name, url, credentials, credential_ref,
+  store_password_in_config, pinned_fingerprint }`, with one `active_profile`
+  name. `AssistConfig::ensure_profiles` migrates a pre-R5 config into a single
+  profile named `default` (preserving URL and credentials) and keeps
+  `server.url`/`server.credentials` as the derived view of the active profile, so
+  nothing that already reads them changes. New commands: `select_server_profile`,
+  `remove_server_profile`; `get_server_settings` reports the profile list and,
+  for each, presence-only credential state plus `password_in_config` (the badge
+  flag). Adding a profile validates the name (it is the keychain key) and the
+  URL.
+- **P4b — Keychain, and the explicit fallback (`[x]`).** Passwords live in the
+  OS keychain via `keyring` 4 (Windows Credential Manager, macOS Keychain,
+  Secret Service) keyed by profile name; the YAML holds only `credential_ref`.
+  `credentials::resolve` reads the keychain, then the file (explicit opt-in or a
+  pre-R5 migration), then fails with a fault. The backend **never** falls back on
+  its own: `set_server_settings` returns the `keychain.unavailable` fault, and
+  the Settings page turns that into a visible checkbox plus a badge, whose opt-in
+  arrives as a separate `allow_config_password` command. `keychain_status`
+  round-trips a probe entry so the page can warn *before* a save is attempted.
+- **P4c — Pin flow (`[ ]`).** Trust is the system store by default. Show the
+  server's SHA-256 leaf fingerprint (`sha2`, already a dependency — no DER parser
+  needed beyond what `rustls`/`webpki` gives us for the leaf bytes) for
+  out-of-band confirmation, then pin it per profile (trust-on-first-use with
+  consent). A changed fingerprint is a loud failure carrying both values, never
+  an automatic re-pin.
+- **P4d — Connect sequence (`[ ]`).** TCP → TLS → `/server/info` →
+  capability/version check → status bar shows
+  `server <version> · api <n> · <profile>`. Cached for the session, refreshed on
+  demand. Each step's failure is the corresponding fault
+  (`server.unreachable`, `tls.invalid`, `tls.pin_mismatch`, `server.auth_rejected`,
+  `server.api_too_old`).
+
+- Dependency justification: `keyring` is the new dependency, recorded in
+  ADR-0014 with the alternatives that were rejected; it is desktop-only and off
+  the query path. `sha2` was already in the graph, so pinning adds none.
+
 
 ### P5 — Deployment documentation and closeout (`[x]`)
 

@@ -83,6 +83,12 @@ sqlparser = "0.63"
 
 # observability
 tracing = "0.1"
+
+# credential storage (ADR-0014: OS keychain, desktop only, never on the query path)
+# The default `v1` feature resolves to windows-native-keyring-store +
+# apple-native-keyring-store/keychain + zbus-secret-service-keyring-store, which
+# is the three platforms ADR-0014 names; nothing else is enabled.
+keyring = "4"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
 

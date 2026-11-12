@@ -159,6 +159,16 @@ export const RESPONSES: Record<string, unknown> = {
   // can leak into the DOM through a response.
   set_server_settings: { success: true },
 
+  // ADR-0014: the settings page asks whether this machine can store a password
+  // in the OS keychain. The fixture says yes, which is the shipped default; a
+  // journey that needs the warning overrides it with
+  // `keychain_status: { available: false, ... }`.
+  keychain_status: { available: true },
+
+  // The explicit opt-in for config-file storage, reachable only from the
+  // warning above.
+  allow_config_password: { success: true },
+
   // Per-database liveness probe. It is addressed by configured database name, so
   // the production command can look the stored credential up in the shell instead
   // of receiving it from the WebView.

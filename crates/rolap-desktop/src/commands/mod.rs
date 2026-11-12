@@ -912,6 +912,10 @@ pub fn set_server_settings(
         }
     }
     config.save().map_err(|e| cmd_err("config.save", e))?;
+    // The cached connect verdict described the settings that just changed.
+    // Clearing it means the status bar re-probes instead of showing a state that
+    // is now wrong (SPEC 6.5: the status bar is a probe, not a label).
+    state.server_status.clear();
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -929,6 +933,10 @@ pub fn select_server_profile(
         .select_profile(&profile)
         .map_err(|e| cmd_err("profile.select", e))?;
     config.save().map_err(|e| cmd_err("config.save", e))?;
+    // The cached connect verdict described the settings that just changed.
+    // Clearing it means the status bar re-probes instead of showing a state that
+    // is now wrong (SPEC 6.5: the status bar is a probe, not a label).
+    state.server_status.clear();
     Ok(serde_json::json!({ "success": true, "active_profile": profile }))
 }
 
@@ -950,6 +958,10 @@ pub fn remove_server_profile(
         .remove_profile(&profile)
         .map_err(|e| cmd_err("profile.remove", e))?;
     config.save().map_err(|e| cmd_err("config.save", e))?;
+    // The cached connect verdict described the settings that just changed.
+    // Clearing it means the status bar re-probes instead of showing a state that
+    // is now wrong (SPEC 6.5: the status bar is a probe, not a label).
+    state.server_status.clear();
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -972,6 +984,10 @@ pub fn allow_config_password(
         .set_server_credentials(username, password, PasswordStorage::ConfigFile)
         .map_err(|f| cmd_fault("allow_config_password", f))?;
     config.save().map_err(|e| cmd_err("config.save", e))?;
+    // The cached connect verdict described the settings that just changed.
+    // Clearing it means the status bar re-probes instead of showing a state that
+    // is now wrong (SPEC 6.5: the status bar is a probe, not a label).
+    state.server_status.clear();
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -1100,7 +1116,69 @@ pub fn clear_server_pin(
     config.save().map_err(|e| cmd_err("config.save", e))?;
     drop(config);
     crate::tls::forget_pin(&name);
+    // The pin was part of the cached verdict's key; forgetting it here means the
+    // status bar re-probes instead of reporting a mismatch it no longer has.
+    state.server_status.clear();
     Ok(serde_json::json!({ "success": true, "profile": name }))
+}
+
+/// Walk the connect sequence for the active profile (R5 P4d).
+///
+/// Returns a status object rather than an error on failure: the status bar has to
+/// render *something* for every profile, and "unreachable, here is why" is a
+/// state, not a command failure. Each step's failure carries the fault for that
+/// step (`server.unreachable`, `tls.invalid`, `tls.pin_mismatch`,
+/// `server.auth_rejected`, `server.api_too_old`, ...) with its remediation.
+///
+/// `refresh` spends a round trip; without it the session-cached verdict is
+/// returned, which is what the status bar's first render uses - so no server pays
+/// for a handshake per navigation.
+#[tauri::command]
+pub async fn server_status(
+    state: State<'_, AppState>,
+    refresh: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let (profile, credentials) = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+        match config.active_profile() {
+            Some(profile) => (profile.clone(), config.resolved_server_credentials()),
+            None => {
+                return Ok(serde_json::json!(
+                    crate::connect::ServerStatus::unconfigured()
+                ))
+            }
+        }
+    };
+
+    let key = crate::connect::StatusCache::key(&profile);
+    if !refresh.unwrap_or(false) {
+        if let Some(cached) = state.server_status.get(&key) {
+            return Ok(serde_json::json!(cached));
+        }
+    }
+
+    let status = crate::connect::probe(&profile, &credentials).await;
+    if let Some(fault) = &status.fault {
+        // One log line with code, message, remediation - the same four fields a
+        // toast would carry, so a user reporting what they saw can be matched to
+        // what the log recorded.
+        tracing::warn!(
+            target: "command",
+            command = "server_status",
+            profile = %status.profile,
+            url = %status.url,
+            code = fault.code,
+            state = %status.state_str(),
+            message = %fault.message,
+            remediation = %fault.remediation,
+            "connect sequence did not reach a usable server"
+        );
+    }
+    state.server_status.put(key, status.clone());
+    Ok(serde_json::json!(status))
 }
 
 /// Probe one configured ClickHouse connection and report whether it answers.

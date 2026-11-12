@@ -5,7 +5,7 @@
 .DESCRIPTION
     `rolap-server` refuses to serve cleartext on any non-loopback bind
     (ROLAP_BIND + ROLAP_TLS_CERT/ROLAP_TLS_KEY, see ADR-0013 and
-    plans/REMOTE-SERVER-SPEC.md §2). This makes the pair needed to try that
+    plans/archive/REMOTE-SERVER-SPEC.md §2). This makes the pair needed to try that
     locally, with the subject alternative names a client actually verifies:
     `localhost`, `127.0.0.1` and `::1` unless -Ip/-Dns say otherwise.
 

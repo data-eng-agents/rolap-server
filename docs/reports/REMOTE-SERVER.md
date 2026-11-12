@@ -1,8 +1,8 @@
 # R2/R6 report — remote server deployment: service install, evidence, docs
 
 Branch: `phase3-excel-clickhouse-closeout` · Date: 2026-11-11
-Plan: [`plans/REMOTE-SERVER-PLAN.md`](../../plans/REMOTE-SERVER-PLAN.md) P2/P5 ·
-Spec: [`plans/REMOTE-SERVER-SPEC.md`](../../plans/REMOTE-SERVER-SPEC.md) §2/§3/§4/§7.5 ·
+Plan: [`plans/archive/REMOTE-SERVER-PLAN.md`](../../plans/archive/REMOTE-SERVER-PLAN.md) P2/P5 ·
+Spec: [`plans/archive/REMOTE-SERVER-SPEC.md`](../../plans/archive/REMOTE-SERVER-SPEC.md) §2/§3/§4/§7.5 ·
 Decision: [`docs/adr/0013-remote-server-deployment.md`](../adr/0013-remote-server-deployment.md) ·
 Operator guide: [`docs/DEPLOYMENT.md`](../DEPLOYMENT.md)
 

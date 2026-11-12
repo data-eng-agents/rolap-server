@@ -762,7 +762,7 @@ MSVC environment for crates that compile C, cargo `-j 2` to avoid an OOM on
 | **Start everything** (Compose + server + Vite + client) | `scripts/rolap-start.ps1` — add `-Stop` to tear down, `-SkipInfra` if the containers are already up |
 | Full verification gate | `scripts/verify.ps1` — fmt, clippy, Rust tests, `vue-tsc`, frontend tests, build, Playwright |
 | Smoke-check the control plane | `scripts/test-control-plane.ps1` — the three auth outcomes plus a live L4 validation |
-| Check the remote server's control plane (capabilities, `/logs/app`, TLS, startup refusal) | `test-workspace/scripts/remote-server-probe.ps1` — `-CheckRefusal` for the bind policy, `-Cacert` for HTTPS with verification on (spec `plans/REMOTE-SERVER-SPEC.md` §1/§2/§4); needs no test cluster |
+| Check the remote server's control plane (capabilities, `/logs/app`, TLS, startup refusal) | `test-workspace/scripts/remote-server-probe.ps1` — `-CheckRefusal` for the bind policy, `-Cacert` for HTTPS with verification on (spec `plans/archive/REMOTE-SERVER-SPEC.md` §1/§2/§4); needs no test cluster |
 | Run the member harness vs the live stack | `scripts/test-harness.ps1` — `-TestTarget <name>` for one target |
 | Check the **real Excel client** end to end | `scripts/test-excel-compat.ps1` — MSOLAP preflight, an eMondrian control, then a real MDX query through `/xmla`. Needs Excel + a registered MSOLAP + a GUI session, so it is deliberately *not* in `verify.ps1`. `-NoUi` skips the Excel UI drive |
 | Start just the Vite dev server | `crates/rolap-desktop/scripts/start-vite.ps1` |

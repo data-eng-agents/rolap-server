@@ -199,4 +199,101 @@ test.describe('J9 server endpoint and credentials', () => {
 
     await assertJourneyInvariants(page)
   })
+  test('J9.8 the status bar reports the connect verdict for the active profile', async ({ page }) => {
+    // P4d: the status bar is the permanent answer to "is the server even there".
+    // It must carry the profile's own version and API version, which is what
+    // makes a screenshot identifiable and makes an old server obvious.
+    await startJourney(page)
+    await openPage(page, '/#/settings', 'server_status')
+
+    const statusBar = page.getByTestId('server-status')
+    await expect(statusBar).toContainText('server 0.1.0')
+    await expect(statusBar).toContainText('api 1')
+    await expect(statusBar).toContainText('default')
+    // It is a control, not a label: the cached verdict is only as fresh as the
+    // last deliberate check.
+    await expect(statusBar).toBeEnabled()
+
+    // Clicking re-probes with refresh: true, which is the only path that spends
+    // another round trip.
+    await statusBar.click()
+    await expect
+      .poll(async () => lastInvokeArgs(page, 'server_status'))
+      .toMatchObject({ refresh: true })
+
+    await assertJourneyInvariants(page)
+  })
+
+  test('J9.9 a server whose contract is too old gets one banner, not a dead app', async ({ page }) => {
+    // SPEC 6.5: a below-minimum api_version shows one banner and leaves the
+    // read-only pages usable. The dashboard must still render, and the banner
+    // must name the server to upgrade.
+    await startJourney(
+      page,
+      withFixture('populated', {
+        server_status: {
+          state: 'degraded',
+          profile: 'warehouse',
+          url: 'https://warehouse.example:8443',
+          version: '0.0.9',
+          api_version: 0,
+          capabilities: [],
+          label: 'server 0.0.9 · api 0 · warehouse',
+          fault: {
+            code: 'server.api_too_old',
+            message: 'The server speaks API version 0, but this app needs 1 or newer.',
+            remediation: 'Upgrade rolap-server on that host.',
+          },
+          checked_at_unix: 0,
+        },
+      }),
+    )
+    await openPage(page, '/#/settings', 'server_status')
+
+    const banner = page.getByTestId('api-banner')
+    await expect(banner).toContainText('API version 0')
+    await expect(banner).toContainText('Upgrade rolap-server')
+    await expect(banner).toContainText('warehouse')
+
+    // Dismissible, because the pages still work - a banner that cannot be
+    // dismissed is a nag, not an instruction.
+    await page.getByRole('button', { name: 'Dismiss' }).click()
+    await expect(banner).toHaveCount(0)
+
+    await assertJourneyInvariants(page)
+  })
+
+  test('J9.10 an unreachable server reports the reachability fault, not a blank bar', async ({ page }) => {
+    // A failed step has a fault with a remediation; the status bar is where the
+    // user sees it before clicking anything else.
+    await startJourney(
+      page,
+      withFixture('populated', {
+        server_status: {
+          state: 'failed',
+          profile: 'warehouse',
+          url: 'https://warehouse.example:8443',
+          version: '',
+          api_version: 0,
+          capabilities: [],
+          label: 'warehouse · not connected',
+          fault: {
+            code: 'server.unreachable',
+            message: 'Cannot reach the server at https://warehouse.example:8443.',
+            remediation: 'Check the URL and port in Settings -> Server.',
+          },
+          checked_at_unix: 0,
+        },
+      }),
+    )
+    await openPage(page, '/#/settings', 'server_status')
+
+    const statusBar = page.getByTestId('server-status')
+    await expect(statusBar).toContainText('warehouse')
+    // The remediation is reachable, not swallowed: the title carries both halves.
+    await expect(statusBar).toHaveAttribute('title', /Cannot reach the server/)
+    await expect(statusBar).toHaveAttribute('title', /Check the URL and port/)
+
+    await assertJourneyInvariants(page)
+  })
 })

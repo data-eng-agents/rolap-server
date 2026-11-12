@@ -1,8 +1,17 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted } from 'vue'
 import { useQueryTabsStore } from '@/stores/queryTabs'
+import { useServerStatusStore, statusTone } from '@/stores/serverStatus'
+import { RefreshCw } from '@lucide/vue'
 
 const store = useQueryTabsStore()
+const serverStatus = useServerStatusStore()
+
+// One cached verdict per session: the status bar never polls, and it shows
+// what the shell already knows rather than an unchecked label.
+onMounted(() => {
+  void serverStatus.ensure()
+})
 
 const activeTab = computed(() => store.activeTab)
 
@@ -25,6 +34,19 @@ const timing = computed(() => {
   const tab = activeTab.value
   return tab && tab.result ? `${tab.result.executionTimeMs} ms` : '—'
 })
+
+// R5 P4d: the status bar is where the connect sequence's verdict lives, so the
+// one question asked before every other click ("is the server even there?") has
+// a permanent answer. Clicking re-probes: the shell caches the verdict per
+// profile, so a re-check has to be deliberate rather than a background poll.
+const tone = computed(() => statusTone(serverStatus.status?.state ?? 'unconfigured'))
+const serverLabel = computed(() => serverStatus.status?.label ?? 'server unknown')
+const serverTitle = computed(() => {
+  if (!serverStatus.status) return 'Checking the server…'
+  const fault = serverStatus.status.fault
+  if (!fault) return serverStatus.status.label
+  return `${fault.message}\n${fault.remediation}`
+})
 </script>
 
 <template>
@@ -40,6 +62,34 @@ const timing = computed(() => {
       </span>
       <span v-if="activeTab?.result" class="text-fg-disabled">·</span>
       <span v-if="activeTab?.result">{{ activeTab.result.columns.length }} columns</span>
+      <span class="text-fg-disabled">·</span>
+      <!-- The connect sequence's verdict. A button, not a label: the cached answer
+           is only as fresh as the last deliberate check. -->
+      <button
+        data-testid="server-status"
+        class="flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-surface-3 hover:text-fg-secondary disabled:opacity-60"
+        :class="{
+          'text-success': tone === 'ok',
+          'text-warning': tone === 'warn',
+          'text-destructive': tone === 'error',
+        }"
+        :title="serverTitle"
+        :disabled="serverStatus.loading"
+        @click="serverStatus.refresh()"
+      >
+        <span
+          class="h-1.5 w-1.5 shrink-0 rounded-full"
+          :class="{
+            'bg-success': tone === 'ok',
+            'bg-warning': tone === 'warn',
+            'bg-destructive': tone === 'error',
+            'bg-fg-disabled': tone === 'idle',
+          }"
+          :aria-hidden="true"
+        />
+        <span>{{ serverLabel }}</span>
+        <RefreshCw class="h-2.5 w-2.5" :class="{ 'animate-spin': serverStatus.loading }" />
+      </button>
     </div>
     <div class="flex items-center gap-2">
       <span class="tabular-nums">round trip {{ timing }}</span>

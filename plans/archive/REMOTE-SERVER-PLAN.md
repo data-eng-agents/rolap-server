@@ -1,6 +1,6 @@
 # Remote server deployment — Plan
 
-**Status:** in progress (2026-11-10) — P0, P1, P2, P3, P5 done; P4 open
+**Status:** done (2026-11-12) — P0, P1, P2, P3, P4 (P4a–P4d) and P5 all complete
 **Scope:** `crates/rolap-server` (bind policy, TLS, service entry point,
 `/server/info` contract, `/logs/app` endpoint), `crates/rolap-logging` (dir
 resolution for a service account), `crates/rolap-desktop` (connection profiles,
@@ -207,9 +207,9 @@ alone and is what makes every later phase safe to land out of order.
   desktop log: the two files exist precisely because they are different
   processes with different retention and different readers.
 
-### P4 — Connection profiles, trust and credentials (`[~]`)
+### P4 — Connection profiles, trust and credentials (`[x]`)
 
-Sub-phases, in order. P4a–P4c are done; P4d is what the `[~]` now means.
+Sub-phases, in order. P4a–P4d are all done; nothing in P4 is left.
 
 - **P4a — Profiles and migration (`[x]`).** `server.profiles[]` in
   `OlapAssist.yaml`: `{ name, url, credentials, credential_ref,
@@ -242,12 +242,26 @@ Sub-phases, in order. P4a–P4c are done; P4d is what the `[~]` now means.
   fault, not a silent no-op. Enforced in every path that reaches the server
   (control plane and `/xmla`), cached for the session so the Live log poll does
   not open a handshake per request (ADR-0015).
-- **P4d — Connect sequence (`[ ]`).** TCP → TLS → `/server/info` →
-  capability/version check → status bar shows
-  `server <version> · api <n> · <profile>`. Cached for the session, refreshed on
-  demand. Each step's failure is the corresponding fault
-  (`server.unreachable`, `tls.invalid`, `tls.pin_mismatch`, `server.auth_rejected`,
-  `server.api_too_old`).
+- **P4d — Connect sequence (`[x]`).** `connect.rs` walks TCP → TLS/pin →
+  `/server/info` → `api_version` and answers with a *status* rather than an
+  error, so the status bar renders something for every profile. Cached per
+  profile/URL/pin for the session (`StatusCache`, cleared by every settings
+  change so a fix shows up immediately); `server_status(refresh: true)` is the
+  only path that spends a round trip. Each step's failure is that step's
+  catalogue fault (`server.unreachable`, `tls.invalid`, `tls.pin_mismatch`,
+  `server.auth_rejected`, `server.disabled`, `server.api_too_old`), carrying its
+  remediation while `detail` stays in the log. A below-minimum `api_version` is
+  `degraded` — amber, one dismissible banner, read-only pages usable — rather
+  than a failure. Two catalogue entries were added (`server.not_configured`,
+  `client.build`).
+  One trap worth recording: `reqwest`'s `Display` is only the outer line, and
+  Windows/Schannel puts the real reason two levels down ("…terminated in a root
+  certificate which is not trusted by the trust provider"), so the classifier
+  walks the source chain (`error_detail`) and both strings are unit-tested.
+  `a_pin_never_replaces_the_system_trust_store` proves the whole sequence
+  against a real handshake: a **matching** pin on an **untrusted** certificate
+  is still `tls.invalid`, never trusted (ADR-0015).
+  Status bar shows `server <version> · api <n> · <profile>`, click-to-reprobe.
 
 - Dependency justification: `keyring` is the new dependency, recorded in
   ADR-0014 with the alternatives that were rejected; it is desktop-only and off
@@ -271,9 +285,10 @@ Sub-phases, in order. P4a–P4c are done; P4d is what the `[~]` now means.
   `packaging/rolap.toml.example`, documented in `DEPLOYMENT.md`.
 - Live evidence: `docs/reports/REMOTE-SERVER.md`.
 
-Done 2026-11-11. The archive move of this plan/spec pair is deferred until P4
-(P4 is the only open phase): a pair is archived when the whole task is, not
-phase by phase.
+Done 2026-11-11. The archive move of this plan/spec pair was deferred until P4
+(P4 was the only open phase): a pair is archived when the whole task is, not
+phase by phase. **P4 closed 2026-11-12** (P4d, the connect sequence and status
+bar); with it the whole R5 task is done, and `Task-List.md` records that.
 
 ## 5. Dependencies and ordering
 

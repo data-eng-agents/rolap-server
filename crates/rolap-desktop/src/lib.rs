@@ -7,6 +7,7 @@
 
 mod commands;
 pub mod config;
+pub mod connect;
 mod credentials;
 pub mod fault;
 mod tls;
@@ -20,12 +21,15 @@ use tauri::Manager;
 pub struct AppState {
     /// Loaded OlapAssist.yaml configuration (wrapped in Mutex for mutability).
     pub assist_config: Mutex<config::AssistConfig>,
+    /// Last verdict of the connect sequence, per profile state (P4d).
+    pub server_status: connect::StatusCache,
 }
 
 impl AppState {
     pub fn new(assist_config: config::AssistConfig) -> Self {
         Self {
             assist_config: Mutex::new(assist_config),
+            server_status: connect::StatusCache::default(),
         }
     }
 }
@@ -89,6 +93,7 @@ pub fn run() {
             commands::server_certificate,
             commands::pin_server_certificate,
             commands::clear_server_pin,
+            commands::server_status,
             commands::execute_mdx,
             commands::xmla_discover,
             commands::probe_connection,

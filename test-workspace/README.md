@@ -186,7 +186,7 @@ could not run at all.
 ### Control-plane probe (remote server)
 
 `test-workspace/scripts/remote-server-probe.ps1` is the acceptance gate for
-[`plans/REMOTE-SERVER-SPEC.md`](../plans/REMOTE-SERVER-SPEC.md) §1, §2 and §4:
+[`plans/archive/REMOTE-SERVER-SPEC.md`](../plans/archive/REMOTE-SERVER-SPEC.md) §1, §2 and §4:
 it checks what a manager and an operator get over HTTP rather than what the
 code intends — `api_version` and the `capabilities` list, the log file listing,
 one paged read of the application log, every `?file=` rejection (traversal,

@@ -184,6 +184,21 @@ export const RESPONSES: Record<string, unknown> = {
   pin_server_certificate: { success: true, profile: 'default', pinned_fingerprint: null },
   clear_server_pin: { success: true, profile: 'default' },
 
+  // R5 P4d: the connect sequence's verdict. This is the *connected* shape; the
+  // journeys override it with `degraded` (an old api_version) or `failed` states
+  // to exercise the banner and the status bar's failure colour.
+  server_status: {
+    state: 'connected',
+    profile: 'default',
+    url: 'http://localhost:8081',
+    version: '0.1.0',
+    api_version: 1,
+    capabilities: ['server.info', 'logs.app'],
+    label: 'server 0.1.0 · api 1 · default',
+    fault: null,
+    checked_at_unix: 1_732_000_000,
+  },
+
   // Per-database liveness probe. It is addressed by configured database name, so
   // the production command can look the stored credential up in the shell instead
   // of receiving it from the WebView.

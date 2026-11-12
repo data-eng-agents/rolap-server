@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { ref, computed } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import { useTheme } from '@/composables/useTheme'
@@ -12,6 +12,7 @@ import ToggleTheme from '@/components/toggle-theme.vue'
 import ThemePopover from '@/components/theme-popover.vue'
 import Breadcrumbs from '@/components/Breadcrumbs.vue'
 import StatusBar from '@/components/status-bar.vue'
+import ApiVersionBanner from '@/components/ApiVersionBanner.vue'
 import TabBar from '@/components/tab-bar.vue'
 
 useTheme()
@@ -71,6 +72,9 @@ useShortcuts({
         <Breadcrumbs />
         <div class="flex items-center gap-1 text-[11px] text-fg-tertiary" />
       </div>
+
+      <!-- One banner, only for a server whose contract is too old. -->
+      <ApiVersionBanner />
 
       <!-- Main content. Full-bleed pages scroll themselves. -->
       <main

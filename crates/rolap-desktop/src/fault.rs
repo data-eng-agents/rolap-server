@@ -324,6 +324,31 @@ impl Fault {
              app will not send requests the server cannot understand.",
         )
     }
+
+    /// No profile exists, so the connect sequence has nothing to walk.
+    ///
+    /// Distinct from [`Fault::unreachable`]: the fix is in this app's Settings,
+    /// not on a server.
+    pub fn server_not_configured() -> Self {
+        Self::new(
+            "server.not_configured",
+            "No server profile is configured, so there is nothing to connect to.",
+            "Open Settings -> Server and add a profile with the server's URL and \
+             credentials. The status bar shows the active profile once one exists.",
+        )
+    }
+
+    /// The HTTP client itself could not be built (a process-level failure, not a
+    /// server one - there is nothing on the server to fix).
+    pub fn client_build(detail: impl fmt::Display) -> Self {
+        Self::new(
+            "client.build",
+            "This app could not create its HTTP client, so no server can be reached.",
+            "Restart ROLAP Manager. If it repeats, attach the log file (Logs -> \
+             This machine) to a bug report - the client build error is in it.",
+        )
+        .with_detail(detail)
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +375,8 @@ mod tests {
             Fault::server_error(500),
             Fault::malformed_response("bad json"),
             Fault::api_too_old(1, 3),
+            Fault::server_not_configured(),
+            Fault::client_build("builder error"),
         ];
         for fault in faults {
             assert!(
@@ -391,6 +418,8 @@ mod tests {
             Fault::server_error(500),
             Fault::malformed_response("bad json"),
             Fault::api_too_old(1, 3),
+            Fault::server_not_configured(),
+            Fault::client_build("builder error"),
         ];
         let mut seen = std::collections::HashSet::new();
         for fault in faults {

@@ -114,10 +114,10 @@ coordinates equal screen coordinates.
 
 ---
 
-## Active — Remote server deployment (server OS + desktop manager)
+## Completed — Remote server deployment (server OS + desktop manager)
 
-PLAN: [`plans/REMOTE-SERVER-PLAN.md`](plans/REMOTE-SERVER-PLAN.md)
-SPEC: [`plans/REMOTE-SERVER-SPEC.md`](plans/REMOTE-SERVER-SPEC.md)
+PLAN: [`plans/archive/REMOTE-SERVER-PLAN.md`](plans/archive/REMOTE-SERVER-PLAN.md)
+SPEC: [`plans/archive/REMOTE-SERVER-SPEC.md`](plans/archive/REMOTE-SERVER-SPEC.md)
 ADR: [`docs/adr/0013-remote-server-deployment.md`](docs/adr/0013-remote-server-deployment.md)
 
 The server installs as a service on a server OS; ROLAP Manager installs on
@@ -135,7 +135,7 @@ of failing.
 | R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, Windows service dispatcher, service-safe log dir) | `rolap-server`, `packaging/` | `[x]` |
 | R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs`, `rolap-server/src/logs.rs` | `[x]` |
 | R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, Live poll, inline errors + Retry) | `pages/Logs.vue`, `stores/logs.ts`, `lib/serverLogs.ts`, e2e journeys | `[x]` |
-| R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, `credentials.rs`, `tls.rs`, `fault.rs`, Settings page | `[~]` |
+| R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, `credentials.rs`, `tls.rs`, `connect.rs`, `fault.rs`, Settings page, status bar | `[x]` |
 | R6 | `docs/DEPLOYMENT.md`, packaging artifacts, live evidence in `docs/reports/REMOTE-SERVER.md` | docs | `[x]` |
 
 Log requirement, spelled out because it drives R3+R4: the manager must display
@@ -241,8 +241,8 @@ backup, and a troubleshooting table keyed by symptom. The live evidence is in
 "not implemented yet"), and the plan/spec pair stays in `plans/` until P4
 closes the task.
 
-**R5 is in progress (P4a-P4c done, P4d open).** Profiles, the keychain and
-pinning:
+**R5 is done (`[x]`).** Profiles, the keychain, pinning and the connect
+sequence:
 
 - `AssistConfig::ensure_profiles` migrates a pre-R5 config into one profile named
   `default` and keeps `server.url`/`server.credentials` as the derived view of the
@@ -293,7 +293,11 @@ pinning:
   non-blocking listener inherits that mode, and rustls then aborts with
   `WSAECONNABORTED` (10053).
 
-Still open: the connect-sequence/status bar (P4d).
+The connect sequence/status bar (P4d) closed 2026-11-12: `connect.rs` walks
+TCP → TLS/pin → `/server/info` → `api_version`, caches one verdict per profile
+for the session, and the status bar renders `server <version> · api <n> ·
+<profile>` with click-to-reprobe plus one dismissible banner for a
+below-minimum API version.
 
 **Live remote e2e (2026-11-12).** The journey suite runs the Vue app against a
 fake Tauri IPC bridge, so it proves the UI handles a *shape* of answer, not that
@@ -551,6 +555,7 @@ to the oracle. `rolap-xmla --lib` 119 pass, clippy clean.
 | Phase 3 closeout: Excel → ClickHouse, live | [`plans/archive/PLAN.md`](plans/archive/PLAN.md) · [`plans/archive/SPEC.md`](plans/archive/SPEC.md) | Archived 2026-11-09: T1–T3 and T5–T7 landed (MSOLAP handshake, governor, RLS, DuckDB execution, wire proof, real PivotTable). Remaining T4/T8 items moved into the active Phase 3 section above |
 | Desktop UI modernization pass (R1–R9) | [`plans/archive/UI-MODERNIZATION-PLAN.md`](plans/archive/UI-MODERNIZATION-PLAN.md) · [`plans/archive/UI-MODERNIZATION-SPEC.md`](plans/archive/UI-MODERNIZATION-SPEC.md) | Done 2026-11-09. Tokens, shell, dashboard, results grid and page polish landed on top of the M1–M6 design system. `typecheck` clean, `npm test` 119/119, `vite build` OK, 92 Playwright journeys green against the built bundle on `127.0.0.1:1421`. Found and fixed the CSV header bug (`[object Object]`) and the div grid's missing ARIA table roles. |
 | Desktop logging + Excel interop session list | [`plans/archive/TASKS.md`](plans/archive/TASKS.md) | Superseded: the UI log-folder setting and daily rotation shipped; interop traps promoted into `AGENTS.md` and `test-workspace/README.md`. §1a (server log dir/prefix) and §2a (size-based rotation) were revived as the **Active — Logging** section above |
+| Remote server deployment (R0–R6: bind policy, TLS, service install, remote logs, profiles/pin/keychain, connect sequence + status bar) | [`plans/archive/REMOTE-SERVER-PLAN.md`](plans/archive/REMOTE-SERVER-PLAN.md) · [`plans/archive/REMOTE-SERVER-SPEC.md`](plans/archive/REMOTE-SERVER-SPEC.md) | Done 2026-11-12. R0–R6 all `[x]`; the section above keeps the detail. Live evidence: the WSL install (`scripts/install-rolap-wsl.sh`) plus a real-HTTPS e2e run at 6/6 (`scripts/test-e2e-wsl.ps1`, certificate verification kept on). P4c pinning is an extra check beside the system trust store (ADR-0015); P4d's connect sequence is a session-cached status with a click-to-reprobe status bar and one dismissible banner for a too-old API version. |
 
 ---
 

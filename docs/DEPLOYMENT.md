@@ -13,8 +13,8 @@ login redirect, no second port. Everything this document adds is either a
 startup policy (bind/TLS), a lifecycle file (systemd unit, Windows service) or a
 place for configuration to live.
 
-- Spec: [`plans/REMOTE-SERVER-SPEC.md`](../plans/REMOTE-SERVER-SPEC.md) §3
-- Plan: [`plans/REMOTE-SERVER-PLAN.md`](../plans/REMOTE-SERVER-PLAN.md) P2
+- Spec: [`plans/archive/REMOTE-SERVER-SPEC.md`](../plans/archive/REMOTE-SERVER-SPEC.md) §3
+- Plan: [`plans/archive/REMOTE-SERVER-PLAN.md`](../plans/archive/REMOTE-SERVER-PLAN.md) P2
 - Decision: [`docs/adr/0013-remote-server-deployment.md`](adr/0013-remote-server-deployment.md)
 
 ---

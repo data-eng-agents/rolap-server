@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Acceptance probe for the remote-server control plane (plans/REMOTE-SERVER-SPEC.md).
+    Acceptance probe for the remote-server control plane (plans/archive/REMOTE-SERVER-SPEC.md).
 
 .DESCRIPTION
     Checks what a manager and an operator actually get over HTTP, not what the

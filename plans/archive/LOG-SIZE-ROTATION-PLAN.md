@@ -1,6 +1,6 @@
 # Size-based log rotation — Plan
 
-**Status:** planned
+**Status:** done (2026-11-13) — the size cap landed with L3; see the "Completed — Logging" section in `Task-List.md`
 **Scope:** `crates/rolap-logging` (`init`, `DirWriter`, new size-aware appender,
 `FILE_PREFIX`, `sweep_old_logs`), `crates/rolap-server/src/main.rs`,
 `crates/rolap-desktop/src/lib.rs`.

@@ -1,6 +1,6 @@
 # rolap-server distinct log prefix — Plan
 
-**Status:** planned
+**Status:** done (2026-11-13) — L1–L5 all landed; see the "Completed — Logging" section in `Task-List.md`
 **Scope:** `crates/rolap-logging` (`init`, `DirWriter`, `FILE_PREFIX`, `sweep_old_logs`),
 `crates/rolap-server/src/main.rs`, `crates/rolap-desktop/src/lib.rs`,
 `crates/rolap-desktop/src/commands/logs.rs`.

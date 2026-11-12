@@ -208,6 +208,22 @@ against a perfectly healthy server (found by
 `test-workspace/scripts/remote-server-probe.ps1 -ExpectLogDir`, which asserts the
 reported `files.dir` equals the directory the process was started with).
 
+### Rotation: daily by default, with an opt-in per-day size cap
+
+Every binary rotates **daily** (`tracing_appender::rolling::daily`), so a day
+is one file per prefix and the reader's file list stays small. Retention is
+30 days, swept by `rolap_logging::sweep_old_logs` at startup — each binary
+sweeps only its **own** prefix, so a server sweep can never delete the
+desktop's files, and a filename whose date cannot be parsed is left alone.
+
+The daily-only behaviour is the default (`max_size: None`). Opting in with
+`Some(n)` rolls the active day to `{prefix}.{date}.1`, `.2`, … **before** a
+write would cross `n`, so one busy day cannot produce an unbounded file. Rolled
+files keep the day in their name, which means `sweep_old_logs` ages them out by
+date exactly like the unrolled ones. `rolap-server` passes **100 MB**; the
+desktop passes `None`. The cap is a *day* cap, not a file cap: a new day starts
+back at no suffix.
+
 ### Reading the server's log from the manager (`/logs/app`)
 
 Shipped in R3/R4: the manager's Logs page has a source selector (`This machine`

@@ -353,10 +353,10 @@ meaningful and no password reaches `ps`.
 
 ---
 
-## Active — Logging: distinct server prefix + size rotation
+## Completed — Logging: distinct server prefix + size rotation
 
-PLAN: [`plans/LOG-SERVER-PREFIX-PLAN.md`](plans/LOG-SERVER-PREFIX-PLAN.md) · [`plans/LOG-SIZE-ROTATION-PLAN.md`](plans/LOG-SIZE-ROTATION-PLAN.md)
-SPEC: [`plans/LOG-SERVER-PREFIX-SPEC.md`](plans/LOG-SERVER-PREFIX-SPEC.md) · [`plans/LOG-SIZE-ROTATION-SPEC.md`](plans/LOG-SIZE-ROTATION-SPEC.md)
+PLAN: archived — [`plans/archive/LOG-SERVER-PREFIX-PLAN.md`](plans/archive/LOG-SERVER-PREFIX-PLAN.md) · [`plans/archive/LOG-SIZE-ROTATION-PLAN.md`](plans/archive/LOG-SIZE-ROTATION-PLAN.md)
+SPEC: archived — [`plans/archive/LOG-SERVER-PREFIX-SPEC.md`](plans/archive/LOG-SERVER-PREFIX-SPEC.md) · [`plans/archive/LOG-SIZE-ROTATION-SPEC.md`](plans/archive/LOG-SIZE-ROTATION-SPEC.md)
 
 `rolap-server` and ROLAP Manager both wrote `app.log.<date>`, so the two
 processes were indistinguishable by filename. The server now uses its own
@@ -370,7 +370,7 @@ prerequisite for showing the server's log in the manager (R3/R4 above).
 | L2 | Service-safe server log dir (`ROLAP_LOG_DIR` → `%ProgramData%\rolap\logs` / `/var/log/rolap` → `%TEMP%` dev fallback), never `C:\Windows\Temp` for a service | `[x]` |
 | L3 | Opt-in size cap (`max_size: Option<u64>`), `{prefix}.{date}.{n}` naming, sweep covers rolled files; server 100 MB, desktop uncapped | `[x]` |
 | L4 | Tests: custom prefix, sweep by prefix, size roll, new-day reset, sweep of rolled files, `None` = daily-only (19 passing) | `[x]` |
-| L5 | Docs: `AGENTS.md` § Centralized logging, `docs/OBSERVABILITY.md`, commit | `[~]` |
+| L5 | Docs: `AGENTS.md` § Centralized logging, `docs/OBSERVABILITY.md`, commit | `[x]` |
 
 ---
 
@@ -554,7 +554,8 @@ to the oracle. `rolap-xmla --lib` 119 pass, clippy clean.
 |---|---|---|
 | Phase 3 closeout: Excel → ClickHouse, live | [`plans/archive/PLAN.md`](plans/archive/PLAN.md) · [`plans/archive/SPEC.md`](plans/archive/SPEC.md) | Archived 2026-11-09: T1–T3 and T5–T7 landed (MSOLAP handshake, governor, RLS, DuckDB execution, wire proof, real PivotTable). Remaining T4/T8 items moved into the active Phase 3 section above |
 | Desktop UI modernization pass (R1–R9) | [`plans/archive/UI-MODERNIZATION-PLAN.md`](plans/archive/UI-MODERNIZATION-PLAN.md) · [`plans/archive/UI-MODERNIZATION-SPEC.md`](plans/archive/UI-MODERNIZATION-SPEC.md) | Done 2026-11-09. Tokens, shell, dashboard, results grid and page polish landed on top of the M1–M6 design system. `typecheck` clean, `npm test` 119/119, `vite build` OK, 92 Playwright journeys green against the built bundle on `127.0.0.1:1421`. Found and fixed the CSV header bug (`[object Object]`) and the div grid's missing ARIA table roles. |
-| Desktop logging + Excel interop session list | [`plans/archive/TASKS.md`](plans/archive/TASKS.md) | Superseded: the UI log-folder setting and daily rotation shipped; interop traps promoted into `AGENTS.md` and `test-workspace/README.md`. §1a (server log dir/prefix) and §2a (size-based rotation) were revived as the **Active — Logging** section above |
+| Desktop logging + Excel interop session list | [`plans/archive/TASKS.md`](plans/archive/TASKS.md) | Superseded: the UI log-folder setting and daily rotation shipped; interop traps promoted into `AGENTS.md` and `test-workspace/README.md`. §1a (server log dir/prefix) and §2a (size-based rotation) were completed as the **Logging** section above |
+| Distinct server log prefix + size-based rotation | [`plans/archive/LOG-SERVER-PREFIX-PLAN.md`](plans/archive/LOG-SERVER-PREFIX-PLAN.md) · [`plans/archive/LOG-SIZE-ROTATION-PLAN.md`](plans/archive/LOG-SIZE-ROTATION-PLAN.md) · [`plans/archive/LOG-SERVER-PREFIX-SPEC.md`](plans/archive/LOG-SERVER-PREFIX-SPEC.md) · [`plans/archive/LOG-SIZE-ROTATION-SPEC.md`](plans/archive/LOG-SIZE-ROTATION-SPEC.md) | Done 2026-11-13. L1–L5 all `[x]`: `file_prefix` through `init`/`DirWriter`/`sweep_old_logs`, a service-safe server log dir (never `C:\Windows\Temp`), an opt-in per-day size cap (`{prefix}.{date}.{n}`; server 100 MB, desktop uncapped), 19 unit tests, and the docs in `AGENTS.md` § Centralized logging plus `docs/OBSERVABILITY.md` § Rotation. |
 | Remote server deployment (R0–R6: bind policy, TLS, service install, remote logs, profiles/pin/keychain, connect sequence + status bar) | [`plans/archive/REMOTE-SERVER-PLAN.md`](plans/archive/REMOTE-SERVER-PLAN.md) · [`plans/archive/REMOTE-SERVER-SPEC.md`](plans/archive/REMOTE-SERVER-SPEC.md) | Done 2026-11-12. R0–R6 all `[x]`; the section above keeps the detail. Live evidence: the WSL install (`scripts/install-rolap-wsl.sh`) plus a real-HTTPS e2e run at 6/6 (`scripts/test-e2e-wsl.ps1`, certificate verification kept on). P4c pinning is an extra check beside the system trust store (ADR-0015); P4d's connect sequence is a session-cached status with a click-to-reprobe status bar and one dismissible banner for a too-old API version. |
 
 ---

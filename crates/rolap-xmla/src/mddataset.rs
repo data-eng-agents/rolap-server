@@ -329,40 +329,39 @@ fn encode_cells(x: &mut Xml, cs: &Cellset) {
             .and_then(|f| f.as_deref())
             .unwrap_or(DEFAULT_FORMAT_STRING);
         for property in &properties {
-                match property {
-                    CellProperty::Value => {
-                        // Empty cell: no `<Value>`, exactly as eMondrian.
-                        if let Some(n) = v {
-                            x.line(&format!(
-                                "<Value xsi:type=\"xsd:double\">{}</Value>",
-                                format_f64(*n)
-                            ));
-                        }
+            match property {
+                CellProperty::Value => {
+                    // Empty cell: no `<Value>`, exactly as eMondrian.
+                    if let Some(n) = v {
+                        x.line(&format!(
+                            "<Value xsi:type=\"xsd:double\">{}</Value>",
+                            format_f64(*n)
+                        ));
                     }
-                    // `FormatString` carries the measure's number format
-                    // itself, not the formatted value — that is why eMondrian
-                    // emits `#,###` here and nothing for an empty cell.
-                    CellProperty::FormatString => {
-                        if v.is_some() {
-                            x.line(&format!("<FormatString>{}</FormatString>", xml_escape(fmt)));
-                        }
-                    }
-                    CellProperty::FormattedValue => match v {
-                        Some(n) => x.line(&format!(
-                            "<FmtValue>{}</FmtValue>",
-                            xml_escape(&format_measure(*n, fmt))
-                        )),
-                        // eMondrian's empty-cell shape: FmtValue only, no Value.
-                        None => x.line("<FmtValue/>"),
-                    },
-                    // Declared but never materialized by the oracle: the
-                    // client reads its own default for these.
-                    CellProperty::Language | CellProperty::BackColor
-                    | CellProperty::ForeColor => {}
-                    CellProperty::FontFlags => x.line("<FontFlags>0</FontFlags>"),
                 }
+                // `FormatString` carries the measure's number format
+                // itself, not the formatted value — that is why eMondrian
+                // emits `#,###` here and nothing for an empty cell.
+                CellProperty::FormatString => {
+                    if v.is_some() {
+                        x.line(&format!("<FormatString>{}</FormatString>", xml_escape(fmt)));
+                    }
+                }
+                CellProperty::FormattedValue => match v {
+                    Some(n) => x.line(&format!(
+                        "<FmtValue>{}</FmtValue>",
+                        xml_escape(&format_measure(*n, fmt))
+                    )),
+                    // eMondrian's empty-cell shape: FmtValue only, no Value.
+                    None => x.line("<FmtValue/>"),
+                },
+                // Declared but never materialized by the oracle: the
+                // client reads its own default for these.
+                CellProperty::Language | CellProperty::BackColor | CellProperty::ForeColor => {}
+                CellProperty::FontFlags => x.line("<FontFlags>0</FontFlags>"),
             }
-            x.close("</Cell>");
+        }
+        x.close("</Cell>");
     }
     x.close("</CellData>");
 }
@@ -1090,8 +1089,14 @@ mod tests {
         let cell0 = xml.find("<Cell CellOrdinal=\"0\">").unwrap();
         let cell1 = xml.find("<Cell CellOrdinal=\"1\">").unwrap();
         let cell = &xml[cell0..cell1];
-        assert!(cell.contains("<Value xsi:type=\"xsd:double\">16</Value>"), "{cell}");
-        assert!(cell.contains("<FormatString>#,###</FormatString>"), "{cell}");
+        assert!(
+            cell.contains("<Value xsi:type=\"xsd:double\">16</Value>"),
+            "{cell}"
+        );
+        assert!(
+            cell.contains("<FormatString>#,###</FormatString>"),
+            "{cell}"
+        );
         assert!(cell.contains("<FontFlags>0</FontFlags>"), "{cell}");
         assert!(!cell.contains("<FmtValue"), "{cell}");
     }
@@ -1112,7 +1117,10 @@ mod tests {
         let cell0 = xml.find("<Cell CellOrdinal=\"0\">").unwrap();
         let cell1 = xml.find("<Cell CellOrdinal=\"1\">").unwrap();
         let cell = &xml[cell0..cell1];
-        assert!(cell.contains("<Value xsi:type=\"xsd:double\">16</Value>"), "{cell}");
+        assert!(
+            cell.contains("<Value xsi:type=\"xsd:double\">16</Value>"),
+            "{cell}"
+        );
         assert!(cell.contains("<FmtValue>16</FmtValue>"), "{cell}");
     }
 }

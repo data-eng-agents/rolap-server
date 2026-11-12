@@ -144,7 +144,10 @@ fn slicer_measure_selects_the_measure() {
         plan.render()
     );
     assert_eq!(plan.slicer_members[0].hierarchy, "[Measures]");
-    assert_eq!(plan.slicer_members[0].unique_name, "[Measures].[Store Sales]");
+    assert_eq!(
+        plan.slicer_members[0].unique_name,
+        "[Measures].[Store Sales]"
+    );
 }
 
 /// Two *drilled* hierarchies on one axis — the statement Excel sends when a

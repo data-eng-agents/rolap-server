@@ -124,7 +124,10 @@ mod tests {
         assert_eq!(
             pairs,
             vec![
-                ("file".to_string(), "rolap-server.log.2026-11-10".to_string()),
+                (
+                    "file".to_string(),
+                    "rolap-server.log.2026-11-10".to_string()
+                ),
                 ("level".to_string(), "ERROR,WARN".to_string()),
                 ("search".to_string(), "clickhouse".to_string()),
                 ("page".to_string(), "2".to_string()),

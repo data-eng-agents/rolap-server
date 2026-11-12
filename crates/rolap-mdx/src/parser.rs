@@ -412,11 +412,9 @@ pub fn parser() -> impl Parser<'static, ParserInput, SelectStatement, ParserExtr
         let drilldown = ident_named(&["drilldownlevel"])
             .ignore_then(kw(TokenKind::LParen))
             .ignore_then(
-                set_expr.clone().then(
-                    kw(TokenKind::Comma)
-                        .ignore_then(member_ref())
-                        .or_not(),
-                ),
+                set_expr
+                    .clone()
+                    .then(kw(TokenKind::Comma).ignore_then(member_ref()).or_not()),
             )
             .then_ignore(kw(TokenKind::RParen))
             .map(|(set, level)| SetExpression::DrilldownLevel {
@@ -531,12 +529,14 @@ pub fn parser() -> impl Parser<'static, ParserInput, SelectStatement, ParserExtr
         .then(dimension_properties.or_not())
         .then_ignore(kw(TokenKind::On))
         .then(axis_name_p())
-        .map(|(((non_empty, set_expression), properties), axis_name)| AxisSpec {
-            non_empty,
-            set_expression,
-            axis_name,
-            dimension_properties: properties.unwrap_or_default(),
-        })
+        .map(
+            |(((non_empty, set_expression), properties), axis_name)| AxisSpec {
+                non_empty,
+                set_expression,
+                axis_name,
+                dimension_properties: properties.unwrap_or_default(),
+            },
+        )
         .labelled("axis specification");
 
     let from_clause = bracketed_name_spanned()
@@ -624,8 +624,8 @@ fn with_member_tail() -> impl Parser<'static, ParserInput, WithItem, ParserExtra
 
 #[cfg(test)]
 mod tests {
-    use crate::{parse_mdx, AxisName};
     use super::SetExpression;
+    use crate::{parse_mdx, AxisName};
 
     /// Excel's PivotTable refresh statement, verbatim from
     /// `app.log.2026-11-07` (a failing pivot-cache refresh against
@@ -693,10 +693,9 @@ mod tests {
             other => panic!("expected DrilldownLevel, got {other:?}"),
         }
         // ... and so does the one-argument form Excel sends.
-        let one = parse_mdx(
-            "SELECT DrilldownLevel({[Product].[All Products]}) ON ROWS FROM [Sales]",
-        )
-        .expect("one-argument form");
+        let one =
+            parse_mdx("SELECT DrilldownLevel({[Product].[All Products]}) ON ROWS FROM [Sales]")
+                .expect("one-argument form");
         match &one.select.axes[0].set_expression {
             SetExpression::DrilldownLevel { level, .. } => {
                 assert!(level.is_none(), "one-argument form has no level")

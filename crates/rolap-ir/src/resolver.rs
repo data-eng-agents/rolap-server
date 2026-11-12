@@ -517,7 +517,10 @@ impl<'a> Resolver<'a> {
                 Ok(member_depth(dim, levels, unique_name))
             }
             MemberSetKind::Members => Ok(match set.level.as_deref() {
-                Some(name) => levels.iter().position(|l| l.name == name).map_or(-1, |i| i as i32),
+                Some(name) => levels
+                    .iter()
+                    .position(|l| l.name == name)
+                    .map_or(-1, |i| i as i32),
                 None => -1,
             }),
             MemberSetKind::Children => {

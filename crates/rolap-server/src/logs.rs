@@ -256,7 +256,10 @@ pub struct LogFilter {
 impl LogFilter {
     fn matches(&self, line: &LogLine) -> bool {
         if let Some(levels) = &self.levels {
-            if !levels.iter().any(|level| line.level.eq_ignore_ascii_case(level)) {
+            if !levels
+                .iter()
+                .any(|level| line.level.eq_ignore_ascii_case(level))
+            {
                 return false;
             }
         }
@@ -692,7 +695,10 @@ mod tests {
             SCAN_BUDGET_BYTES,
         )
         .expect("level set");
-        assert_eq!(problems.total, 2, "the ERROR and the WARN match; INFO does not");
+        assert_eq!(
+            problems.total, 2,
+            "the ERROR and the WARN match; INFO does not"
+        );
         assert!(problems
             .items
             .iter()

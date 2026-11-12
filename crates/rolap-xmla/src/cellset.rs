@@ -120,11 +120,7 @@ fn member_from_path(hierarchy: &str, path: &[String], level: Option<&str>) -> Me
     // (verified against the 2026-11-07 oracle capture). The `(All)` member
     // itself carries no parent and is emitted without the element.
     let parent_unique_name = if path.len() > 1 {
-        Some(format!(
-            "{}.[{}]",
-            hier,
-            path[..path.len() - 1].join("].[")
-        ))
+        Some(format!("{}.[{}]", hier, path[..path.len() - 1].join("].[")))
     } else {
         let dimension = hierarchy.trim_matches(|c| c == '[' || c == ']');
         Some(format!(
@@ -523,11 +519,7 @@ fn build_axes(plan: &RelPlan, rows: &[Row]) -> Result<Vec<BuiltAxis>, CellsetErr
                     name: format!("Axis{i}"),
                     hierarchies,
                     tuples,
-                    properties: plan
-                        .axis_properties
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_default(),
+                    properties: plan.axis_properties.get(i).cloned().unwrap_or_default(),
                 },
                 hierarchy_index: HashMap::from([(Vec::new(), 0)]),
                 // One hierarchy tuple (the empty one) whose tuple index varies
@@ -587,11 +579,7 @@ fn build_axes(plan: &RelPlan, rows: &[Row]) -> Result<Vec<BuiltAxis>, CellsetErr
                 name: format!("Axis{i}"),
                 hierarchies,
                 tuples,
-                properties: plan
-                    .axis_properties
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_default(),
+                properties: plan.axis_properties.get(i).cloned().unwrap_or_default(),
             },
             hierarchy_index,
             tuple_index,
@@ -753,7 +741,11 @@ fn build_cells(plan: &RelPlan, rows: &[Row], axes: &[BuiltAxis]) -> Vec<Cell> {
         let mut hierarchy = Vec::with_capacity(axes.len());
         let mut complete = true;
         for (i, b) in axes.iter().enumerate() {
-            match row.axis_values.get(i).and_then(|v| b.hierarchy_index.get(v)) {
+            match row
+                .axis_values
+                .get(i)
+                .and_then(|v| b.hierarchy_index.get(v))
+            {
                 Some(h) => hierarchy.push(*h),
                 None => {
                     complete = false;
@@ -924,7 +916,10 @@ mod tests {
         assert_eq!(all.caption, "All Products");
         assert_eq!(all.level_name, "[Product].[(All)]");
         assert_eq!(all.level_number, 0);
-        assert_eq!(all.parent_unique_name, None, "the (All) member has no parent");
+        assert_eq!(
+            all.parent_unique_name, None,
+            "the (All) member has no parent"
+        );
         let child = &cs.axes[0].tuples[1][0];
         assert_eq!(child.unique_name, "[Product].[Brand A]");
         assert_eq!(child.level_number, 1);
@@ -933,7 +928,10 @@ mod tests {
             Some("[Product].[All Products]")
         );
         // The request reached the axis, so the encoder can declare it.
-        assert_eq!(cs.axes[0].properties, vec!["PARENT_UNIQUE_NAME".to_string()]);
+        assert_eq!(
+            cs.axes[0].properties,
+            vec!["PARENT_UNIQUE_NAME".to_string()]
+        );
     }
 
     #[test]
@@ -1365,7 +1363,10 @@ mod tests {
             "Axis1 lists each brand once, not once per year"
         );
         // (1997,A)=0, (1998,A)=1, (1997,B)=2, (1998,B)=3.
-        assert_eq!(values(&cs), vec![Some(1.0), Some(3.0), Some(2.0), Some(4.0)]);
+        assert_eq!(
+            values(&cs),
+            vec![Some(1.0), Some(3.0), Some(2.0), Some(4.0)]
+        );
     }
 
     #[test]

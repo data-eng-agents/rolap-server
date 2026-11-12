@@ -209,8 +209,7 @@ alone and is what makes every later phase safe to land out of order.
 
 ### P4 — Connection profiles, trust and credentials (`[~]`)
 
-Sub-phases, in order. P4a/P4b are in progress in one branch and are what the
-`[~]` means; P4c/P4d are not started.
+Sub-phases, in order. P4a–P4c are done; P4d is what the `[~]` now means.
 
 - **P4a — Profiles and migration (`[x]`).** `server.profiles[]` in
   `OlapAssist.yaml`: `{ name, url, credentials, credential_ref,
@@ -232,12 +231,17 @@ Sub-phases, in order. P4a/P4b are in progress in one branch and are what the
   the Settings page turns that into a visible checkbox plus a badge, whose opt-in
   arrives as a separate `allow_config_password` command. `keychain_status`
   round-trips a probe entry so the page can warn *before* a save is attempted.
-- **P4c — Pin flow (`[ ]`).** Trust is the system store by default. Show the
-  server's SHA-256 leaf fingerprint (`sha2`, already a dependency — no DER parser
-  needed beyond what `rustls`/`webpki` gives us for the leaf bytes) for
-  out-of-band confirmation, then pin it per profile (trust-on-first-use with
-  consent). A changed fingerprint is a loud failure carrying both values, never
-  an automatic re-pin.
+- **P4c — Pin flow (`[x]`).** Trust is the system store by default. The
+  Settings page shows the server's SHA-256 leaf fingerprint (`tls.rs`,
+  `sha2` — no DER parser needed: `rustls` hands over the leaf bytes) for
+  out-of-band confirmation, and a second click pins it per profile
+  (trust-on-first-use with consent). The pin is re-read from the server between
+  display and storage, so a certificate that changes under the user's eyes is
+  refused rather than pinned. A changed fingerprint is a loud failure carrying
+  both values, never an automatic re-pin. A pin on an `http://` profile is a
+  fault, not a silent no-op. Enforced in every path that reaches the server
+  (control plane and `/xmla`), cached for the session so the Live log poll does
+  not open a handshake per request (ADR-0015).
 - **P4d — Connect sequence (`[ ]`).** TCP → TLS → `/server/info` →
   capability/version check → status bar shows
   `server <version> · api <n> · <profile>`. Cached for the session, refreshed on
@@ -247,7 +251,10 @@ Sub-phases, in order. P4a/P4b are in progress in one branch and are what the
 
 - Dependency justification: `keyring` is the new dependency, recorded in
   ADR-0014 with the alternatives that were rejected; it is desktop-only and off
-  the query path. `sha2` was already in the graph, so pinning adds none.
+  the query path. Pinning adds **no** crate: `sha2` was already in the graph and
+  `rustls` already backs `rolap-server`'s TLS. `rcgen` is a dev-dependency of
+  `rolap-desktop` only, so the pin flow can be tested against a real handshake
+  without a certificate checked into the tree.
 
 
 ### P5 — Deployment documentation and closeout (`[x]`)

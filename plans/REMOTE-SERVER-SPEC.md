@@ -220,9 +220,23 @@ fully readable.
    an explicit choice before writing a secret to the file; the profile then
    carries a badge. There is no silent fallback.
 4. Certificate trust: the system store by default. The pin flow displays the
-   server leaf certificate's SHA-256 fingerprint for out-of-band confirmation,
-   stores it per profile, and on a changed fingerprint blocks the connection with
-   both values shown. It never re-pins automatically.
+   server leaf certificate's SHA-256 fingerprint (uppercase, colon-separated —
+   the same string `openssl x509 -noout -fingerprint -sha256` prints) for
+   out-of-band confirmation, re-reads it when the user confirms, stores it per
+   profile, and on a changed fingerprint blocks the connection with both values
+   shown. It never re-pins automatically.
+   - A pin is an **additional** check, never a replacement for the system
+     trust store: an untrusted certificate stays untrusted even when it matches
+     the pin (ADR-0015).
+   - A pin on an `http://` profile is refused (`tls.pin_not_applicable`), not
+     ignored; the Settings page says pinning needs `https://` instead of
+     offering a button that can only fail.
+   - The verdict is cached per profile/URL/pin for the session, so the Live log
+     poll does not open a TLS handshake per request; changing or clearing the
+     pin re-checks.
+   - `presented_fingerprint_reads_the_leaf_of_a_real_handshake` covers the
+     rustls path against a generated certificate on loopback — the one property
+     a closure-based unit test cannot prove.
 5. On connect, the status bar shows `server <version> · api <n> · <profile>`; a
    below-minimum `api_version` shows one banner and leaves read-only pages usable.
 
@@ -249,7 +263,10 @@ can fail because of something the user can change returns a `Fault` whose
     resolution, control-plane 401/403 (`server.auth_rejected`), 503
     (`server.disabled`), other statuses (`server.error`), connection failure
     (`server.unreachable`), unparseable body (`server.malformed_response`), TLS
-    (`tls.invalid`), pin mismatch (`tls.pin_mismatch`), API too old
+    (`tls.invalid`), handshake failure (`tls.handshake_failed`), pin mismatch
+    (`tls.pin_mismatch`), pin on a plaintext URL (`tls.pin_not_applicable`), a
+    malformed fingerprint (`tls.pin_invalid`), a certificate that changes during
+    confirmation (`tls.pin_changed_while_confirming`), API too old
     (`server.api_too_old`).
 
 

@@ -48,11 +48,29 @@ A Tauri 2 + Vue 3 desktop application for managing OlapAssist servers:
 | **Schema Workspace** | Monaco YAML editor + outline tree + load-on-server |
 | **Query Console** | Monaco MDX editor + results grid + history + CSV export |
 | **XMLA Explorer** | Discover requests (table/raw/pretty XML), SOAP viewer |
-| **Settings** | OlapAssistServer URL (remote support), active DB, session |
+| **Settings** | OlapAssistServer URL + profiles, keychain-backed credentials, certificate pinning, active DB, logs |
 
 **Frontend stack:** Vue 3 + Vite + Pinia + Vue Router + TanStack Table + Monaco Editor + Vue Flow + Tailwind.
 
 **Backend:** Tauri commands forward to the server's `/xmla` endpoint over HTTP (reqwest, no-proxy). MDDataSet responses are parsed into `{columns, rows}` grids in `crates/rolap-desktop/src/xmla.rs`.
+
+#### Connecting to a server it does not share a machine with
+
+The manager is managed and the server is deployed, so the two are often on
+different hosts. Three things make that safe to set up from the UI, all in
+**Settings → OlapAssistServer**:
+
+| Concern | What the app does |
+|---|---|
+| Several servers | `server.profiles[]` in `OlapAssist.yaml`, one active. A pre-profile config is migrated to a profile named `default` with its URL and password intact, so an upgrade keeps working. |
+| The password | Stored in the OS keychain (Windows Credential Manager / macOS Keychain / Secret Service), keyed by profile; the YAML holds only a `credential_ref`. If the keychain is unusable the page says so and requires an explicit "store in `OlapAssist.yaml`" tick — the backend never falls back on its own, and the profile stays badged while a secret is in the file (ADR-0014). |
+| Which certificate | The system trust store by default. "Show certificate" displays the server's leaf SHA-256 fingerprint for comparison with the server (`openssl x509 -noout -fingerprint -sha256`); a second click pins it. A changed fingerprint blocks the connection with both values shown, never a silent re-pin. A pin is an additional check — it does not make an untrusted certificate trusted (ADR-0015). |
+
+Every failure on that path is a *fault*, not a sentence: the toast carries the
+message **and** "How to fix: …" for the specific cause (locked keyring, 401,
+503 = server disabled, TLS rejected, handshake failed, pin mismatch, changed
+certificate during confirmation, API version too old), and the same object is
+written to `app.log` with a stable code such as `tls.pin_mismatch`.
 
 #### Keyboard shortcuts (desktop app)
 
@@ -76,8 +94,23 @@ npm test            # unit + jest (jest-equivalent via node:test)
 npm run build       # builds dist/
 npx vite preview --outDir dist --port 1421 --strictPort --host 127.0.0.1
 # then, in another shell:
-npx playwright test --config playwright.no-webserver.config.ts   # 104 tests
+npx playwright test --config playwright.no-webserver.config.ts   # 133 tests
 ```
+
+The suite above runs the Vue app against a **fake** Tauri IPC bridge. A second,
+opt-in suite talks to a real deployment instead — no bundle, no mock, real
+HTTPS with verification on:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/test-e2e-wsl.ps1
+```
+
+It resolves the WSL distribution's address, regenerates the certificate when that
+address changed, waits for `/healthz` rather than sleeping, runs `e2e/live` with
+`OLAP_E2E_LIVE_*` set, and stops the unit again. It asserts 401 for anonymous
+callers, `/server/info` capabilities, the log listing's directory, one paged log
+read, 400/404 for a malformed and an absent file name, and that the fingerprint a
+pin would store is the certificate the verified connection actually presents.
 
 Regression matrices (M7):
 
@@ -139,6 +172,14 @@ Start-Process cmd -ArgumentList "/c", "cargo run -p rolap-server" -WorkingDirect
 
 # Point Excel/Power BI at:
 #   http://localhost:8081/xmla
+
+# Off loopback the server refuses cleartext: give it a certificate as well.
+#   $env:ROLAP_BIND = "0.0.0.0:8081"
+#   $env:ROLAP_TLS_CERT = "cert.pem"; $env:ROLAP_TLS_KEY = "key.pem"   # scripts/gen-dev-cert.ps1
+# Excel/Power BI then use https://host:8081/xmla, and ROLAP Manager can pin the
+# certificate it presents (Settings -> OlapAssistServer -> Show certificate).
+# See docs/DEPLOYMENT.md for a CA-signed deployment, a reverse proxy, and the
+# firewall rules.
 ```
 
 ### Run the Desktop App
@@ -302,6 +343,8 @@ Use [`scripts/test-excel-compat.ps1`](test-workspace/README.md#diagnostics-xmla-
 | `scripts/app-window-click.ps1` | root | Click the live app by pixel coordinate, optionally `-Pin -Width -Height` first so image coordinates equal screen coordinates. The Tauri window changes geometry between captures; a click computed from an older rect lands elsewhere. |
 | `scripts/lib/app-window.ps1` | shared | `Get-AppWindow` resolves the real window by PID, ranking visible/non-minimized/titled candidates and restoring only a minimized one. Both window scripts dot-source it: `.NET MainWindowHandle` picked a stale titleless sibling and produced black or 16x16 captures. |
 | `scripts/reinstall-office.ps1` | root | Restores the local Excel test client from the official ODT (`setup.exe /configure`, `O365ProPlusRetail`, 64-bit, `Current`) when Office is broken or removed — e.g. after an interrupted Click-to-Run repair. Verified 2026-10-27. |
+| `scripts/test-e2e-wsl.ps1` | root | Live e2e against a real `rolap-server` in WSL: resolves the address, keeps the certificate SAN in step with it, waits for `/healthz`, runs `e2e/live` with verification on, stops the unit. `-SkipSuite` to only prepare and probe, `-KeepRunning` to leave it up. |
+| `scripts/install-rolap-wsl.sh` | root | Installs `rolap-server` into a WSL distribution the way `docs/DEPLOYMENT.md §3` describes (service account, dirs, unit, TLS, env file), so the deployment guide is exercised rather than read. Build the Linux binary first; the header names the command. |
 | `scripts/gen-dev-cert.ps1` | root | Self-signed `cert.pem`/`key.pem` with the SANs a client verifies (`localhost`, `127.0.0.1`, `::1`, plus `-Dns`/`-Ip`). Needed to run `rolap-server` on a non-loopback bind, or to try the TLS path locally — ADR-0013 makes cleartext off loopback a startup refusal. For development and pinning only; a real deployment uses a CA. |
 | `packaging/install-windows-service.ps1` | packaging | Register `rolap-server` as a real Windows service (elevated): `sc.exe create` pointing at the `service` subcommand, recovery flags that restart on failure, and the two credentials written to the service's own `Environment` registry value instead of a file. Runs `check-config` first so a bad config never becomes a service that starts and then dies. `-Uninstall` reverses it. |
 | `packaging/rolap-server.service` | packaging | Hardened systemd unit (`User=rolap`, `NoNewPrivileges`, `ProtectSystem=strict`, `ReadWritePaths=` for data + logs, `ExecStartPre=... check-config`). Its directives are asserted by `rolap-server`'s test suite, because a wrong unit file is invisible until the server is down. |
@@ -401,6 +444,7 @@ OlapAssist/
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Project roadmap and milestones |
 | [`docs/TESTING.md`](docs/TESTING.md) | Compatibility testing strategy |
 | [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | Logging, metrics, tracing |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Deploying `rolap-server` remotely: service install (systemd / Windows), TLS with a CA or a reverse proxy, firewall, backup, upgrade, and the manager's connection profiles |
 | [`docs/CLI.md`](docs/CLI.md) | CLI command reference |
 | [`docs/LICENSING.md`](docs/LICENSING.md) | Licensing model |
 | [`docs/adr/`](docs/adr/) | Architecture Decision Records |

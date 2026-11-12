@@ -24,6 +24,15 @@ tracing = { workspace = true }
 reqwest = { workspace = true }
 quick-xml = { workspace = true }
 chrono = { workspace = true }
+# Certificate pinning (R5 P4c, ADR-0015): one handshake to read the leaf
+# certificate. rustls is already in the workspace graph (rolap-server TLS), so
+# this adds no crate; sha2 turns the DER into colon-separated uppercase hex.
 sha2 = { workspace = true }
+rustls = { workspace = true }
 keyring = { workspace = true }
 rolap-logging = { path = "../rolap-logging" }
+
+[dev-dependencies]
+# Test-only: generates the self-signed certificate the pinning test serves over
+# a real handshake. Already in Cargo.lock; it never reaches the shipped binary.
+rcgen = "0.13"

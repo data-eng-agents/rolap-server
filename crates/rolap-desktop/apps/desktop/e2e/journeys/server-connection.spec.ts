@@ -146,4 +146,57 @@ test.describe('J9 server endpoint and credentials', () => {
     await assertNoSecretLeaked(page, [PASSWORD])
     await assertJourneyInvariants(page)
   })
+
+  test('J9.6 pinning stores exactly the fingerprint the page displayed', async ({ page }) => {
+    // R5 P4c: the pin is only meaningful if the user saw the value first. This
+    // asserts the two-step flow - display, then pin - and that the command
+    // receives the displayed value rather than re-reading one of its own.
+    const fingerprint =
+      'AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89'
+    await startJourney(
+      page,
+      withFixture('populated', {
+        server_certificate: {
+          https: true,
+          fingerprint,
+          pinned_fingerprint: null,
+          matches_pin: null,
+        },
+        pin_server_certificate: { success: true, profile: 'default', pinned_fingerprint: fingerprint },
+      }),
+    )
+    await openPage(page, '/#/settings', 'read_logs')
+
+    // The default URL is plaintext, where pinning is refused - so point the page
+    // at an https endpoint first, exactly as a user would.
+    await page.getByLabel('Server URL').fill('https://server.example:8443')
+    await expect(page.getByText(fingerprint)).toHaveCount(0)
+
+    await page.getByRole('button', { name: 'Show certificate' }).click()
+    await expect(page.getByText(fingerprint)).toBeVisible()
+
+    await page.getByRole('button', { name: 'Pin this certificate' }).click()
+    await expect
+      .poll(async () => lastInvokeArgs(page, 'pin_server_certificate'))
+      .toMatchObject({ fingerprint })
+    await expect(page.getByText('Pinned', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Clear pin' })).toBeVisible()
+
+    await page.getByRole('button', { name: 'Clear pin' }).click()
+    await expect.poll(async () => lastInvokeArgs(page, 'clear_server_pin')).not.toBeNull()
+
+    await assertJourneyInvariants(page)
+  })
+
+  test('J9.7 a plaintext profile says pinning needs https instead of offering it', async ({ page }) => {
+    // The backend refuses a pin on an http URL rather than ignoring it, so the
+    // page must not present a button that can only fail.
+    await startJourney(page)
+    await openPage(page, '/#/settings', 'read_logs')
+
+    await expect(page.getByText(/Pinning needs an/)).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Show certificate' })).toHaveCount(0)
+
+    await assertJourneyInvariants(page)
+  })
 })

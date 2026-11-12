@@ -48,6 +48,74 @@ const keychainMessage = ref('')
 const keychainRemediation = ref('')
 const storeInConfig = ref(false)
 
+/**
+ * Certificate pinning (R5 P4c, ADR-0015).
+ *
+ * `pinnedFingerprint` is what this profile trusts on every connection;
+ * `presentedFingerprint` is what the server presented a moment ago and what
+ * "Pin this certificate" would store. Keeping them apart is the whole point: a
+ * pin that was never displayed is trust-on-first-use without the consent.
+ */
+const pinnedFingerprint = ref<string | null>(null)
+const presentedFingerprint = ref('')
+const pinBusy = ref(false)
+const pinNote = ref('')
+const isHttps = computed(() => serverUrl.value.trim().toLowerCase().startsWith('https://'))
+
+const showCertificate = async () => {
+  pinBusy.value = true
+  pinNote.value = ''
+  try {
+    const res = await invoke<{
+      https: boolean
+      fingerprint: string | null
+      pinned_fingerprint: string | null
+    }>('server_certificate', {})
+    if (!res.https) {
+      pinNote.value = 'Certificate pinning needs an https:// server URL.'
+      presentedFingerprint.value = ''
+      return
+    }
+    presentedFingerprint.value = res.fingerprint ?? ''
+    pinnedFingerprint.value = res.pinned_fingerprint ?? null
+  } catch (e) {
+    // The message is a fault: what happened plus "How to fix: ...". Show it as
+    // it comes, so the next step is on screen rather than in the log only.
+    toast.error(`Could not read the certificate: ${typeof e === 'string' ? e : String(e)}`)
+  } finally {
+    pinBusy.value = false
+  }
+}
+
+const pinCertificate = async () => {
+  pinBusy.value = true
+  try {
+    const res = await invoke<{ pinned_fingerprint: string }>('pin_server_certificate', {
+      fingerprint: presentedFingerprint.value,
+    })
+    pinnedFingerprint.value = res.pinned_fingerprint
+    toast.success('Certificate pinned')
+  } catch (e) {
+    toast.error(`Pin failed: ${typeof e === 'string' ? e : String(e)}`)
+  } finally {
+    pinBusy.value = false
+  }
+}
+
+const clearPin = async () => {
+  pinBusy.value = true
+  try {
+    await invoke('clear_server_pin', {})
+    pinnedFingerprint.value = null
+    presentedFingerprint.value = ''
+    toast.success('Pin cleared - the system trust store decides again')
+  } catch (e) {
+    toast.error(`Could not clear the pin: ${typeof e === 'string' ? e : String(e)}`)
+  } finally {
+    pinBusy.value = false
+  }
+}
+
 const loadKeychainStatus = async () => {
   try {
     const res = await invoke<{
@@ -149,11 +217,18 @@ const testConnection = async () => {
       databases?: string[]
       active_db?: string
       has_credentials?: boolean
+      active_profile?: string
+      profiles?: { name: string; fingerprint?: string | null }[]
     }>('get_server_settings', {})
 
     databases.value = res.databases ?? []
     activeDb.value = res.active_db || ''
     hasServerCredentials.value = res.has_credentials === true
+    // Which profile is active decides which certificate is pinned, so read the
+    // pin from the profile list rather than from a separate command: two reads
+    // could disagree about which profile they are describing.
+    const active = (res.profiles ?? []).find((p) => p.name === res.active_profile)
+    pinnedFingerprint.value = active?.fingerprint ?? null
     if (res.url) {
       // The Excel endpoint must reflect the backend’s saved configuration, not
       // this browser tab’s persisted default or an unsaved edit in the URL box.
@@ -363,6 +438,55 @@ watch([version, backend], syncBreadcrumbs)
           The password is stored in your operating system's keychain, not in
           <code>OlapAssist.yaml</code>.
         </p>
+        <!-- Certificate pinning (R5 P4c, ADR-0015). The fingerprint is shown
+             first and pinned only on a second click, because that display step is
+             where the user compares it with the server. -->
+        <div class="space-y-2 rounded-md border p-3">
+          <div class="flex items-center gap-2">
+            <p class="text-xs font-medium">Certificate pinning</p>
+            <Badge v-if="pinnedFingerprint" variant="secondary">Pinned</Badge>
+          </div>
+          <template v-if="isHttps">
+            <p v-if="pinnedFingerprint" class="font-mono text-[11px] break-all">
+              {{ pinnedFingerprint }}
+            </p>
+            <p v-else class="text-xs text-muted-foreground">
+              Not pinned. This app trusts whatever the operating system trusts.
+            </p>
+            <p v-if="presentedFingerprint" class="font-mono text-[11px] break-all">
+              {{ presentedFingerprint }}
+            </p>
+            <p v-if="pinNote" class="text-xs text-muted-foreground">{{ pinNote }}</p>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" :disabled="pinBusy" @click="showCertificate">
+                Show certificate
+              </Button>
+              <Button
+                v-if="presentedFingerprint"
+                size="sm"
+                :disabled="pinBusy"
+                @click="pinCertificate"
+              >
+                Pin this certificate
+              </Button>
+              <Button v-if="pinnedFingerprint" size="sm" variant="outline" :disabled="pinBusy" @click="clearPin">
+                Clear pin
+              </Button>
+            </div>
+            <p class="text-xs text-muted-foreground">
+              SHA-256 of the server's leaf certificate. Compare it with the server's
+              own output (<code>openssl x509 -noout -fingerprint -sha256 -in cert.pem</code>)
+              before pinning. A pin is checked in addition to the system trust
+              store, and a changed certificate blocks the connection instead of
+              being accepted.
+            </p>
+          </template>
+          <p v-else class="text-xs text-muted-foreground">
+            Pinning needs an <code>https://</code> server URL; this profile talks
+            plaintext. A pin on a plaintext URL is refused rather than ignored, so
+            use the server's TLS variant (docs/DEPLOYMENT.md) to pin.
+          </p>
+        </div>
         <div class="flex items-center gap-2">
           <Button @click="saveSettings" :disabled="testing">
             <Save class="mr-2 h-4 w-4" />

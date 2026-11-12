@@ -213,6 +213,72 @@ impl Fault {
         )
     }
 
+    /// A pin is configured, but the profile's URL is plaintext, so it cannot be
+    /// checked. Ignoring it would be the silent failure the whole feature exists
+    /// to prevent.
+    pub fn pin_not_applicable(url: &str) -> Self {
+        Self::new(
+            "tls.pin_not_applicable",
+            format!(
+                "Certificate pinning needs an https:// server URL, but this profile uses {url}."
+            ),
+            "Either change the server URL to https:// (docs/DEPLOYMENT.md, 'TLS') and \
+             pin the certificate it presents, or clear the pin in Settings -> Server. \
+             A pin that is not being checked is worse than no pin at all.",
+        )
+        .with_detail(format!("url {url}"))
+    }
+
+    /// The TLS handshake itself failed, before any certificate could be judged.
+    ///
+    /// Distinct from `tls.invalid`: that one is a certificate the system store
+    /// refused, this one is a connection that never became TLS (plaintext on the
+    /// TLS port, a proxy in the way, an incompatible protocol version).
+    pub fn tls_handshake_failed(url: &str, detail: impl fmt::Display) -> Self {
+        Self::new(
+            "tls.handshake_failed",
+            format!("The TLS handshake with {url} failed."),
+            format!(
+                "Check that the server is serving HTTPS on that port and that nothing \
+                 between here and it is intercepting the connection: `curl -vk {url}` \
+                 (or `openssl s_client -connect host:port`) shows the same handshake \
+                 without this app in the way."
+            ),
+        )
+        .with_detail(detail)
+    }
+
+    /// A fingerprint that is not 32 bytes of hex. Pinning a truncated value
+    /// would protect less than the user believes.
+    pub fn pin_invalid(value: &str) -> Self {
+        Self::new(
+            "tls.pin_invalid",
+            "That does not look like a SHA-256 certificate fingerprint.",
+            "Click 'Show certificate' and pin the value it shows. A SHA-256 \
+             fingerprint is 64 hex digits, usually written as 32 groups separated \
+             by colons.",
+        )
+        .with_detail(format!("got {value:?}"))
+    }
+
+    /// The certificate changed between being displayed and being pinned.
+    ///
+    /// Says so with both values and does not store the pin: a human confirmed
+    /// the first one, and this app must not silently accept the second.
+    pub fn pin_changed_while_confirming(profile: &str, confirmed: &str, presented: &str) -> Self {
+        Self::new(
+            "tls.pin_changed_while_confirming",
+            format!(
+                "The certificate at '{profile}' changed while it was being confirmed.\n  \
+                 confirmed: {confirmed}\n  now:       {presented}"
+            ),
+            "Do not pin a certificate that changes while you are looking at it. \
+             Show it again; if the value keeps changing, something between this \
+             machine and the server may be intercepting the connection - stop and \
+             check the certificate on the server itself.",
+        )
+    }
+
     /// The server answered, but with a status this build cannot interpret.
     ///
     /// Distinct from `auth_rejected` and `server_disabled` because the fix is
@@ -277,6 +343,10 @@ mod tests {
             Fault::unreachable("http://h:8081", "connection refused"),
             Fault::tls_rejected("https://h:8443", "unknown issuer"),
             Fault::pin_mismatch("prod", "AA:BB", "CC:DD"),
+            Fault::pin_not_applicable("http://h:8081"),
+            Fault::tls_handshake_failed("https://h:8443", "unexpected eof"),
+            Fault::pin_invalid("AB:CD"),
+            Fault::pin_changed_while_confirming("prod", "AA:BB", "CC:DD"),
             Fault::server_error(500),
             Fault::malformed_response("bad json"),
             Fault::api_too_old(1, 3),
@@ -314,6 +384,10 @@ mod tests {
             Fault::unreachable("u", "d"),
             Fault::tls_rejected("u", "d"),
             Fault::pin_mismatch("p", "a", "b"),
+            Fault::pin_not_applicable("u"),
+            Fault::tls_handshake_failed("u", "d"),
+            Fault::pin_invalid("a"),
+            Fault::pin_changed_while_confirming("p", "a", "b"),
             Fault::server_error(500),
             Fault::malformed_response("bad json"),
             Fault::api_too_old(1, 3),

@@ -695,14 +695,60 @@ Before any desktop code change, write `docs/DISCOVERY.md` answering D-01→D-15
 in `plans/DESKTOP-UI-SPEC.md` §3.2.
 
 
-## Local environment: WSL (not set up on this machine)
+## Local environment: WSL
 
 The project docs assume a dedicated WSL distribution named `rolap` with
 commands prefixed `wsl -d rolap --` (see `crates/rolap-test-harness`
-docs for examples). **That distro does not exist here yet** — until
-someone creates it, use the Windows-native environment (§0 above), which
-is verified working. If you do create the `rolap` distro, update this
-section and `Task-List.md` to say so.
+docs for examples). **That distro does not exist here**; the Windows-native
+environment (§0 above) remains the default for building and testing.
+
+There is, however, **`ubuntu26`** (Ubuntu 26.04.1 LTS, x86-64, systemd running),
+used as the *remote server* for R5 work — a genuinely different host from the
+manager, which is the point. Verified 2026-11-12:
+
+- Run WSL commands as root (`wsl -d ubuntu26 -u root -- ...`) to avoid a sudo
+  prompt on a machine whose password is not in the repo. The service still runs
+  as the `rolap` user, exactly as `docs/DEPLOYMENT.md §3` describes.
+- **Do not build with the rustup shims.** Inside the repo, `/root/.cargo/bin/cargo`
+  fails with *"the 'cargo' binary, normally provided by the 'cargo' component,
+  is not applicable to the 'stable-...' toolchain"* — it re-resolves
+  `rust-toolchain.toml` (which names `rustfmt`/`clippy`) and that resolution
+  fails here even after a clean toolchain reinstall. Name the toolchain's own
+  bin directory instead:
+  ```powershell
+  wsl -d ubuntu26 -u root -- env `
+      PATH=/root/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/usr/bin:/bin `
+      CARGO_TARGET_DIR=/root/rolap-target bash -c "cd /mnt/f/MyProjects/ROLAP && cargo build -p rolap-server -j 6"
+  ```
+- **Do not pass `$PATH` through the PowerShell -> `wsl.exe` boundary.** The
+  Windows PATH is injected into the argument and bash then word-splits it
+  (`export: 'Files/coreutils/bin:/mnt/c/Program': not a valid identifier`). Set
+  `PATH=` explicitly, as above, or run a script file.
+- **Keep build artifacts off `/mnt/f`.** `CARGO_TARGET_DIR=/root/rolap-target`
+  avoids 9p for hundreds of thousands of intermediate files; sources still read
+  fine over 9p.
+- **The first build is network-bound.** rustup's toolchain download and the
+  crate index took minutes at ~165 KB/s here; copying
+  `%USERPROFILE%\.cargo\registry\{cache,index}` into `/root/.cargo/registry/`
+  first saves ~300 MB of download.
+- `scripts/install-rolap-wsl.sh` performs the `DEPLOYMENT.md §3` install, and
+  `scripts/test-e2e-wsl.ps1` runs `e2e/live` against it over HTTPS with the
+  certificate verified (6 passed, 2026-11-12).
+- **A WSL distribution stops ~19 s after its last `wsl.exe` client exits**, and
+  boots again on the next call. Because the unit is `enabled`, that reads in the
+  journal as a clean `Stopping`/`Stopped` then `Starting` — it is the distro
+  going away, not something restarting your service. Two consequences: a wait
+  loop that spawns `wsl.exe` per attempt races the teardown and can log a healthy
+  unit as `000` for its whole budget, and anything that talks to the server from
+  Windows (Playwright, Excel) can find it gone mid-run. Hold the distro open with
+  one long-lived client (`wsl ... -- bash -c 'sleep 900'`) for the duration.
+- **Never pass a multi-line shell script through `wsl.exe` from PowerShell 5.1.**
+  `$(...)`, `%{...}` and parentheses get mangled into a bash syntax error that
+  reads like the server being down. Write the script to `%TEMP%` (LF endings) and
+  run it as `wsl ... -- bash /mnt/c/.../script.sh`.
+
+If you do create the `rolap` distro, update this section and `Task-List.md` to
+say so.
 
 ## Quick command reference
 
@@ -731,6 +777,8 @@ MSVC environment for crates that compile C, cargo `-j 2` to avoid an OOM on
 | Prove a server config before starting it | `target\debug\rolap-server.exe check-config --config <path>` - exit `2` means it would refuse to start, one line per problem; credentials missing is a warning, not a failure (SPEC §3.3) |
 | Prepare a machine for the server | `rolap-server init` - creates the data/log directories and writes a commented `rolap.toml` only when none exists (never overwrites, never writes a credential) |
 | Install `rolap-server` as a Windows service | Elevated: `packaging/install-windows-service.ps1 -Config <path> -EnvPath <path>` (`-CredentialsPath` is an alias); `-Uninstall` removes it. On Linux install `packaging/rolap-server.service` and `systemctl enable --now rolap-server` |
+| Install `rolap-server` in WSL (remote-server testing) | Build the Linux binary first, then `wsl -d ubuntu26 -u root -- bash scripts/install-rolap-wsl.sh`; add `-SkipSuite`/`-KeepRunning` via `scripts/test-e2e-wsl.ps1` to exercise it. `docs/DEPLOYMENT.md §3` is the guide being followed |
+| Live e2e against that WSL deployment | `powershell -ExecutionPolicy Bypass -File scripts/test-e2e-wsl.ps1` (starts the unit, exports `OLAP_E2E_LIVE_*`, runs `e2e/live` with TLS verification on, stops it) |
 | Run the CLI | `cargo run -p rolap-cli -- <subcommand>` |
 | Type-check frontend | `cd crates/rolap-desktop/apps/desktop; npx vue-tsc -b` |
 | Build frontend | `cd crates/rolap-desktop/apps/desktop; npx vite build` |

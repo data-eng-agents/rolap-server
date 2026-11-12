@@ -533,6 +533,28 @@ impl AssistConfig {
         Ok(())
     }
 
+    /// Set or clear a profile's certificate pin (R5 P4c).
+    ///
+    /// The value is stored as given; comparison normalises both sides
+    /// ([`crate::tls::fingerprints_match`]), so a pin pasted from `openssl` in
+    /// lowercase still matches one written here in uppercase. Only the command
+    /// layer validates the shape — this type is data, and a file edited by hand
+    /// should not be silently repaired.
+    pub fn set_pinned_fingerprint(
+        &mut self,
+        name: &str,
+        fingerprint: Option<String>,
+    ) -> Result<(), String> {
+        let profile = self
+            .server
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("server profile '{name}' not found"))?;
+        profile.pinned_fingerprint = fingerprint;
+        Ok(())
+    }
+
     /// Forget a profile.
     ///
     /// The caller deletes the keychain entry *before* this, and passes a name

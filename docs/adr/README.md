@@ -24,6 +24,7 @@ is, and you can see when and why that changed.
 | [0012](0012-authenticated-xmla-data-plane.md) | XMLA data plane uses the same authenticated HTTP gate | Accepted |
 | [0013](0013-remote-server-deployment.md) | Remote deployment keeps XMLA-over-HTTP; adds service install, TLS and capability discovery | Proposed |
 | [0014](0014-keychain-credential-storage.md) | Server credentials live in the OS keychain, referenced by the config | Proposed |
+| [0015](0015-certificate-pinning.md) | Pin the server certificate beside the system trust store, not instead of it | Proposed |
 
 ## When to write one
 

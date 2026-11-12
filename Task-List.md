@@ -135,7 +135,7 @@ of failing.
 | R2 | Service installation (`init`/`check-config`/`run` subcommands, hardened systemd unit, Windows service dispatcher, service-safe log dir) | `rolap-server`, `packaging/` | `[x]` |
 | R3 | Remote logs endpoint (`/logs/app/files`, `/logs/app` with paging + level + search; non-escapable file names) | `rolap-server/src/control.rs`, `rolap-server/src/logs.rs` | `[x]` |
 | R4 | Logs page shows the **server's** logs (source selector, profile tag, server-side paging/filtering, Live poll, inline errors + Retry) | `pages/Logs.vue`, `stores/logs.ts`, `lib/serverLogs.ts`, e2e journeys | `[x]` |
-| R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, `credentials.rs`, `fault.rs`, Settings page | `[~]` |
+| R5 | Connection profiles + trust + OS-keychain credentials (multi-server, fingerprint pinning, no silent secret fallback) | `config.rs`, `credentials.rs`, `tls.rs`, `fault.rs`, Settings page | `[~]` |
 | R6 | `docs/DEPLOYMENT.md`, packaging artifacts, live evidence in `docs/reports/REMOTE-SERVER.md` | docs | `[x]` |
 
 Log requirement, spelled out because it drives R3+R4: the manager must display
@@ -241,8 +241,8 @@ backup, and a troubleshooting table keyed by symptom. The live evidence is in
 "not implemented yet"), and the plan/spec pair stays in `plans/` until P4
 closes the task.
 
-**R5 is in progress (P4a + P4b done, P4c + P4d open).** Profiles and the
-keychain half:
+**R5 is in progress (P4a-P4c done, P4d open).** Profiles, the keychain and
+pinning:
 
 - `AssistConfig::ensure_profiles` migrates a pre-R5 config into one profile named
   `default` and keeps `server.url`/`server.credentials` as the derived view of the
@@ -265,8 +265,87 @@ keychain half:
   other statuses, unreachable, malformed response, TLS, pin mismatch and an API
   version too old; the control-plane helpers and config paths use it.
 
-Still open: the fingerprint pin flow (P4c) and the connect-sequence/status bar
-(P4d).
+**P4c shipped 2026-11-12** — certificate pinning (ADR-0015):
+
+- `crates/rolap-desktop/src/tls.rs`: `fingerprint` (SHA-256 of the leaf DER,
+  uppercase colon-separated, the same string `openssl` prints),
+  `presented_fingerprint` (one `rustls` handshake that records the leaf and
+  decides nothing), and `PinCache::verify`/`ensure_trusted`, which gates every
+  path that reaches the server — control plane, `execute_mdx` and
+  `xmla_discover`.
+- The pin is an **additional** check, never a replacement: `reqwest` on Windows
+  speaks schannel and cannot hand back a peer certificate, and replacing the
+  platform verifier would stop trusting every corporate CA. An untrusted
+  certificate still fails with `tls.invalid` when its fingerprint matches.
+- Two commands and one UI section: `server_certificate` shows what the server
+  presents, `pin_server_certificate` re-reads it before storing (a value that
+  moved between display and click is `tls.pin_changed_while_confirming`, not a
+  silent pin), `clear_server_pin` returns to "the system store decides". The
+  Settings page badges a pinned profile and shows the fingerprint; a pin on an
+  `http://` URL is refused (`tls.pin_not_applicable`) and the page says pinning
+  needs `https://` rather than offering a button that can only fail.
+- The verdict is cached per profile/URL/pin for the session, because the Live
+  log poll would otherwise pay a handshake every 1.5 s. Changing or clearing the
+  pin re-checks.
+- The real-handshake test (`presented_fingerprint_reads_the_leaf_of_a_real_handshake`)
+  generates a certificate with the `rcgen` dev-dependency and serves it on
+  loopback. It caught a real trap: on Windows a socket accepted from a
+  non-blocking listener inherits that mode, and rustls then aborts with
+  `WSAECONNABORTED` (10053).
+
+Still open: the connect-sequence/status bar (P4d).
+
+**Live remote e2e (2026-11-12).** The journey suite runs the Vue app against a
+fake Tauri IPC bridge, so it proves the UI handles a *shape* of answer, not that
+a deployed server produces one. Three additions close that gap:
+
+- `crates/rolap-desktop/apps/desktop/e2e/live/remote-server.spec.ts` +
+  `playwright.live.config.ts` (`npm run test:e2e:live`): real HTTP to a real
+  host, certificate verification **on** (`ca` from the PEM, never
+  `rejectUnauthorized: false`). Asserts 401 for anonymous callers on every
+  route, `/server/info` capabilities (including `logs.app`), that
+  `/logs/app/files` reports the directory the writer uses, one paged
+  `/logs/app` read with the fields the table renders, 400 for a malformed name
+  and 404 for an absent one, and that the fingerprint a pin would store is the
+  certificate the verified connection presents.
+- `scripts/install-rolap-wsl.sh`: installs the server into a WSL distribution
+  following `docs/DEPLOYMENT.md §3` (service account, unit, TLS, env file), so
+  the deployment guide is exercised rather than read.
+- `scripts/test-e2e-wsl.ps1`: resolves the distribution's address, keeps the
+  certificate SAN in step with it, waits on `/healthz` instead of sleeping,
+  exports `OLAP_E2E_LIVE_*`, runs the live suite, and stops the unit.
+
+Verified twice, both with verification on: the Windows binary over plaintext
+loopback (5 passed, the TLS case skipped by design), then the WSL deployment over
+HTTPS with the certificate copied to the client and checked — **6 passed**,
+including the pin test.
+
+Three traps found by running it, each now handled by the script instead of only
+being written down:
+
+1. **WSL stops an idle distribution (~19 s) and boots it again on the next
+   `wsl.exe` call.** A shutdown logs a clean `Stopping`/`Stopped` pair for the
+   unit and the next call logs `Starting` (the unit is `enabled`), which reads
+   like something restarting the service behind your back — it is the whole
+   distro going away. So a wait loop that spawns `wsl.exe` per attempt races the
+   teardown (a healthy unit answered `000` for an entire 90-attempt loop), and a
+   suite that stops calling into WSL can find the server gone mid-run. The wait
+   is one long-lived call now, and the suite runs under a keeper process.
+2. **PowerShell 5.1 does not pass a multi-line script containing `$(...)`,
+   `%{...}` or parentheses to `wsl.exe` intact**; bash reports a syntax error
+   that looks like the server being down. The healthz loop is written to
+   `%TEMP%` and run as `bash <file>`.
+3. **Regenerating a certificate under a running unit fails every handshake**:
+   the client verifies a file the server never serves (`000`, no TLS error in
+   the server log). Regeneration now restarts the unit, and the SAN check matches
+   the bare address because openssl spells the label `IP Address:` here and
+   `IP:` elsewhere.
+
+Guide gap fixed while following it: `DEPLOYMENT.md §3.5` ran `check-config` by
+hand, which always warns that the credentials are missing — `check-config` reads
+the process environment, not the unit's `EnvironmentFile`. The step now loads the
+file and passes the two variables with `--preserve-env`, so the check is
+meaningful and no password reaches `ps`.
 
 ---
 

@@ -29,6 +29,10 @@ Cargo.toml text eol=lf
 # PowerShell scripts (encoding-sensitive on Windows)
 scripts/**/*.ps1 text eol=lf
 
+# Shell scripts: bash rejects a CRLF shebang and body ("bad interpreter",
+# stray $'\r'). These run inside WSL/Linux containers, so LF is required.
+*.sh text eol=lf
+
 # Git metadata
 .gitattributes text eol=lf
 .gitignore text eol=lf

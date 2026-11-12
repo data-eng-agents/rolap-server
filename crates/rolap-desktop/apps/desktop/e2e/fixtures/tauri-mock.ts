@@ -169,6 +169,21 @@ export const RESPONSES: Record<string, unknown> = {
   // warning above.
   allow_config_password: { success: true },
 
+  // R5 P4c: what the server presents, for out-of-band confirmation. `https` is
+  // false here because every other journey points at a plaintext endpoint; the
+  // pin journey overrides it with a fingerprint.
+  server_certificate: {
+    https: false,
+    fingerprint: null,
+    pinned_fingerprint: null,
+    matches_pin: null,
+  },
+
+  // Storing and clearing a pin. Both echo the profile they touched and nothing
+  // else: a fingerprint is public, a credential is not.
+  pin_server_certificate: { success: true, profile: 'default', pinned_fingerprint: null },
+  clear_server_pin: { success: true, profile: 'default' },
+
   // Per-database liveness probe. It is addressed by configured database name, so
   // the production command can look the stored credential up in the shell instead
   // of receiving it from the WebView.
@@ -362,6 +377,20 @@ get_server_settings: {
     has_credentials: true,
     databases: ['foodmart', 'sales'],
     active_db: 'foodmart',
+    // R5: the profile list. `fingerprint` is the pin (null = system trust store),
+    // and it is per profile because two servers do not share a certificate.
+    active_profile: 'default',
+    profiles: [
+      {
+        name: 'default',
+        url: 'http://127.0.0.1:8081',
+        has_credentials: true,
+        password_in_config: false,
+        credential_ref: 'default',
+        pinned: false,
+        fingerprint: null,
+      },
+    ],
   },
 
   // --- dashboard -------------------------------------------------------------

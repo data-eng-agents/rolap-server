@@ -114,8 +114,15 @@ ROLAP_CLICKHOUSE_ENDPOINT=127.0.0.1:9000
 EOF
 chown rolap:rolap /etc/rolap/rolap.env && chmod 0600 /etc/rolap/rolap.env
 
-# 5. Prove it, then start it.
-sudo -u rolap /usr/local/bin/rolap-server check-config --config /etc/rolap/rolap.toml
+# 5. Prove it, then start it. `check-config` reads the *process* environment,
+#    not the unit's EnvironmentFile, so a by-hand run warns that the
+#    credentials are missing even when rolap.env is perfect. That warning is
+#    expected here (the unit supplies them at start). To see the check with them
+#    in place, load the file first - `--preserve-env` passes them as environment,
+#    so no password appears in `ps`:
+set -a; . /etc/rolap/rolap.env; set +a
+sudo -u rolap --preserve-env=ROLAP_USERNAME,ROLAP_PASSWORD \
+    /usr/local/bin/rolap-server check-config --config /etc/rolap/rolap.toml
 systemctl daemon-reload
 systemctl enable --now rolap-server
 systemctl status rolap-server --no-pager

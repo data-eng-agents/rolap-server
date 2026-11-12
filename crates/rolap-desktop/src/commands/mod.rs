@@ -65,7 +65,7 @@ pub fn log_frontend_event(
 ///
 /// `path` is appended to the configured server URL, e.g. `/schema/validate`.
 async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, String> {
-    let (base, creds) = {
+    let (base, creds, profile) = {
         let config = state
             .assist_config
             .lock()
@@ -73,8 +73,12 @@ async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, 
         (
             config.server_url().to_string(),
             config.resolved_server_credentials(),
+            config.server.active_profile().cloned(),
         )
     };
+    // R5 P4c: a pin is checked before the request, so a changed certificate is a
+    // refusal rather than a warning after the data has already been sent.
+    ensure_pin(profile).await?;
     let url = format!("{}{}", base.trim_end_matches('/'), path);
     let mut req = xmla::client()?.get(&url);
     if let Some(auth) = xmla::basic_auth_header(Some(&creds)) {
@@ -102,7 +106,7 @@ async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, 
 /// rather than being smuggled through POST: a proxy or log that records request
 /// methods then tells the truth about what happened.
 async fn control_delete(state: &AppState, path: &str) -> Result<serde_json::Value, String> {
-    let (base, creds) = {
+    let (base, creds, profile) = {
         let config = state
             .assist_config
             .lock()
@@ -110,8 +114,12 @@ async fn control_delete(state: &AppState, path: &str) -> Result<serde_json::Valu
         (
             config.server_url().to_string(),
             config.resolved_server_credentials(),
+            config.server.active_profile().cloned(),
         )
     };
+    // R5 P4c: a pin is checked before the request, so a changed certificate is a
+    // refusal rather than a warning after the data has already been sent.
+    ensure_pin(profile).await?;
     let url = format!("{}{}", base.trim_end_matches('/'), path);
     let mut req = xmla::client()?.delete(&url);
     if let Some(auth) = xmla::basic_auth_header(Some(&creds)) {
@@ -139,7 +147,7 @@ async fn control_post(
     path: &str,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (base, creds) = {
+    let (base, creds, profile) = {
         let config = state
             .assist_config
             .lock()
@@ -147,8 +155,12 @@ async fn control_post(
         (
             config.server_url().to_string(),
             config.resolved_server_credentials(),
+            config.server.active_profile().cloned(),
         )
     };
+    // R5 P4c: a pin is checked before the request, so a changed certificate is a
+    // refusal rather than a warning after the data has already been sent.
+    ensure_pin(profile).await?;
     let url = format!("{}{}", base.trim_end_matches('/'), path);
     let mut req = xmla::client()?.post(&url).json(&payload);
     if let Some(auth) = xmla::basic_auth_header(Some(&creds)) {
@@ -212,7 +224,52 @@ fn control_error(status: u16, body: &str) -> String {
     cmd_fault("control.request", fault)
 }
 
-/// List schemas currently loaded on the server.
+/// Refuse to talk to a server whose certificate contradicts the profile's pin.
+///
+/// Called by every path that reaches the server — the control plane and
+/// `/xmla` — so a pin is enforced for the data plane too, not just for the
+/// management endpoints. `spawn_blocking` because the probe is a blocking TLS
+/// handshake and the alternative is stalling a runtime worker for up to the
+/// probe timeout. The verdict is cached per profile/URL/pin for the session
+/// (`tls::PinCache`), so this costs one handshake, not one per request.
+async fn ensure_pin(profile: Option<crate::config::ServerProfile>) -> Result<(), String> {
+    let Some(profile) = profile else {
+        return Ok(());
+    };
+    tauri::async_runtime::spawn_blocking(move || crate::tls::ensure_trusted(&profile))
+        .await
+        .map_err(|e| cmd_err("tls.pin", format!("pin check task failed: {e}")))?
+        .map_err(|fault| cmd_fault("tls.pin", fault))
+}
+
+/// The profile a pin command addresses: the named one, or the active one.
+///
+/// Returns `(name, url, pinned)` so the caller can probe without holding the
+/// config lock across an await — a lock held across a network round trip would
+/// block every other command behind a slow or unreachable server.
+fn server_target(
+    config: &AssistConfig,
+    profile: Option<&str>,
+) -> Result<(String, String, Option<String>), String> {
+    let profile = match profile {
+        Some(name) => config
+            .server_profiles()
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| cmd_err("tls.certificate", format!("no server profile '{name}'")))?,
+        None => config
+            .server
+            .active_profile()
+            .ok_or_else(|| cmd_err("tls.certificate", "no server profile is configured"))?,
+    };
+    Ok((
+        profile.name.clone(),
+        profile.url.clone(),
+        profile.pinned_fingerprint.clone(),
+    ))
+}
+
+/// Lists schemas currently loaded on the server.
 #[tauri::command]
 pub async fn list_schemas(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     control_get(&state, "/schema/list").await
@@ -746,6 +803,10 @@ pub fn get_server_settings(state: State<'_, AppState>) -> Result<serde_json::Val
                 "password_in_config": p.keeps_password_in_config(),
                 "credential_ref": p.credential_ref,
                 "pinned": p.pinned_fingerprint.is_some(),
+                // The pin itself, so the page can show what it is trusting and
+                // offer "clear". A fingerprint is public information; the
+                // password next to it is not, and never crosses this boundary.
+                "fingerprint": p.pinned_fingerprint,
             })
         })
         .collect();
@@ -914,6 +975,134 @@ pub fn allow_config_password(
     Ok(serde_json::json!({ "success": true }))
 }
 
+/// The certificate the server presents, so the user can confirm it out of band
+/// before pinning it (R5 P4c).
+///
+/// Deliberately does not validate the chain: a self-signed certificate is
+/// exactly the case pinning exists for, and refusing to display it would make
+/// the flow unusable. The page shows this value; the user compares it with what
+/// the server's operator sees (`openssl x509 -noout -fingerprint -sha256`), and
+/// only then calls `pin_server_certificate`.
+#[tauri::command]
+pub async fn server_certificate(
+    state: State<'_, AppState>,
+    profile: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let (name, url, pinned) = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+        server_target(&config, profile.as_deref())?
+    };
+    // Plaintext is not an error here: the page needs to explain that pinning
+    // requires TLS, and a toast for a state the user can see is noise.
+    if !url.trim().to_ascii_lowercase().starts_with("https://") {
+        return Ok(serde_json::json!({
+            "profile": name,
+            "url": url,
+            "https": false,
+            "fingerprint": serde_json::Value::Null,
+            "pinned_fingerprint": pinned,
+            "matches_pin": serde_json::Value::Null,
+        }));
+    }
+    let probe_url = url.clone();
+    let fingerprint =
+        tauri::async_runtime::spawn_blocking(move || crate::tls::presented_fingerprint(&probe_url))
+            .await
+            .map_err(|e| cmd_err("tls.certificate", format!("probe task failed: {e}")))?
+            .map_err(|f| cmd_fault("server_certificate", f))?;
+    let matches_pin = pinned
+        .as_deref()
+        .map(|pin| crate::tls::fingerprints_match(pin, &fingerprint));
+    Ok(serde_json::json!({
+        "profile": name,
+        "url": url,
+        "https": true,
+        "fingerprint": fingerprint,
+        "pinned_fingerprint": pinned,
+        "matches_pin": matches_pin,
+    }))
+}
+
+/// Pin the certificate the user confirmed, after re-reading it.
+///
+/// The second probe is the point: between the page displaying a fingerprint and
+/// the user clicking "Pin", the connection could have been redirected. Storing
+/// the *confirmed* value without looking again would pin whatever the page
+/// happened to see; refusing to store a value that no longer matches the server
+/// is what turns "trust on first use" into "trust on first use, once".
+#[tauri::command]
+pub async fn pin_server_certificate(
+    state: State<'_, AppState>,
+    profile: Option<String>,
+    fingerprint: String,
+) -> Result<serde_json::Value, String> {
+    let confirmed = crate::tls::normalize_fingerprint(&fingerprint).ok_or_else(|| {
+        cmd_fault(
+            "pin_server_certificate",
+            crate::fault::Fault::pin_invalid(&fingerprint),
+        )
+    })?;
+    let (name, url, _) = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+        server_target(&config, profile.as_deref())?
+    };
+    let probe_url = url.clone();
+    let presented =
+        tauri::async_runtime::spawn_blocking(move || crate::tls::presented_fingerprint(&probe_url))
+            .await
+            .map_err(|e| cmd_err("tls.certificate", format!("probe task failed: {e}")))?
+            .map_err(|f| cmd_fault("pin_server_certificate", f))?;
+    if !crate::tls::fingerprints_match(&confirmed, &presented) {
+        return Err(cmd_fault(
+            "pin_server_certificate",
+            crate::fault::Fault::pin_changed_while_confirming(&name, &confirmed, &presented),
+        ));
+    }
+    {
+        let mut config = state
+            .assist_config
+            .lock()
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+        config
+            .set_pinned_fingerprint(&name, Some(confirmed.clone()))
+            .map_err(|e| cmd_err("tls.pin.save", e))?;
+        config.save().map_err(|e| cmd_err("config.save", e))?;
+    }
+    // The pin changed, so any verdict cached against the old one is irrelevant.
+    crate::tls::forget_pin(&name);
+    Ok(serde_json::json!({
+        "success": true,
+        "profile": name,
+        "pinned_fingerprint": confirmed,
+    }))
+}
+
+/// Clear a profile's pin, returning it to "the system trust store decides".
+#[tauri::command]
+pub fn clear_server_pin(
+    state: State<'_, AppState>,
+    profile: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut config = state
+        .assist_config
+        .lock()
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+    let name = profile.unwrap_or_else(|| config.active_profile_name());
+    config
+        .set_pinned_fingerprint(&name, None)
+        .map_err(|e| cmd_err("tls.pin.clear", e))?;
+    config.save().map_err(|e| cmd_err("config.save", e))?;
+    drop(config);
+    crate::tls::forget_pin(&name);
+    Ok(serde_json::json!({ "success": true, "profile": name }))
+}
+
 /// Probe one configured ClickHouse connection and report whether it answers.
 ///
 /// This exists because the sidebar used to `fetch("http://{host}:8123/")`
@@ -1046,7 +1235,7 @@ pub async fn execute_mdx(
     // Both the URL and the credentials. `/xmla` is gated like the control plane,
     // so a request without the Authorization header is answered 401 - which is
     // what it should be, and what this call previously relied on not happening.
-    let (base, creds) = {
+    let (base, creds, profile) = {
         let config = state
             .assist_config
             .lock()
@@ -1054,8 +1243,10 @@ pub async fn execute_mdx(
         (
             config.server_url().to_string(),
             config.resolved_server_credentials(),
+            config.server.active_profile().cloned(),
         )
     };
+    ensure_pin(profile).await?;
     // `?` here would hand the failure straight to the UI with no log entry at
     // all: Tauri serialises Err into a rejected promise that the page catches
     // and renders, so a bad MDX statement was visible on screen and absent
@@ -1079,7 +1270,7 @@ pub async fn xmla_discover(
     restrictions: Option<Vec<(String, String)>>,
     properties: Option<Vec<(String, String)>>,
 ) -> Result<String, String> {
-    let (base, creds) = {
+    let (base, creds, profile) = {
         let config = state
             .assist_config
             .lock()
@@ -1087,8 +1278,10 @@ pub async fn xmla_discover(
         (
             config.server_url().to_string(),
             config.resolved_server_credentials(),
+            config.server.active_profile().cloned(),
         )
     };
+    ensure_pin(profile).await?;
     let restrictions = restrictions.unwrap_or_default();
     let properties = properties.unwrap_or_default();
     crate::xmla::discover(

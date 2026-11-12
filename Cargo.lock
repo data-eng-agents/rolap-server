@@ -5528,6 +5528,7 @@ checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
 dependencies = [
  "aws-lc-rs",
  "pem",
+ "ring",
  "rustls-pki-types",
  "time",
  "yasna",
@@ -5790,8 +5791,10 @@ dependencies = [
  "chrono",
  "keyring",
  "quick-xml",
+ "rcgen",
  "reqwest 0.12.28",
  "rolap-logging",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",

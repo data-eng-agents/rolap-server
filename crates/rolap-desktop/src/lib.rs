@@ -9,6 +9,7 @@ mod commands;
 pub mod config;
 mod credentials;
 pub mod fault;
+mod tls;
 mod xmla;
 
 use std::sync::Mutex;
@@ -85,6 +86,9 @@ pub fn run() {
             commands::select_server_profile,
             commands::remove_server_profile,
             commands::allow_config_password,
+            commands::server_certificate,
+            commands::pin_server_certificate,
+            commands::clear_server_pin,
             commands::execute_mdx,
             commands::xmla_discover,
             commands::probe_connection,

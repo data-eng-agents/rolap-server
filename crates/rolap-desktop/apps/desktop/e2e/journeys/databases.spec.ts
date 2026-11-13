@@ -275,7 +275,7 @@ test.describe('J13 databases come from OlapAssist.yaml', () => {
     await expect(page.getByText('Loaded on server')).toBeVisible()
     await expect(page.getByText('schemas/examples/foodmart_cube.yaml')).toBeVisible()
     // Singular, because there is exactly one cube - a naive plural reads "1 cubes".
-    await expect(page.getByText('1 cube · FoodMartSales')).toBeVisible()
+    await expect(page.getByText('1 cube · Sales')).toBeVisible()
     await expect(page.getByText('[object Object]')).toHaveCount(0)
 
     await assertJourneyInvariants(page)

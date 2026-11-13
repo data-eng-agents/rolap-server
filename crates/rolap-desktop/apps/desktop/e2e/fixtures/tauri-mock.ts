@@ -356,7 +356,7 @@ export const RESPONSES: Record<string, unknown> = {
 
   // --- query ----------------------------------------------------------------
   /**
-   * The Query page's examples target the default cube, FoodMartSales, grouped
+   * The Query page's examples target the default cube, Sales, grouped
    * by `[Product].[Brand]`, so the mock answers with that shape.
    *
    * `execute_mdx` resolves here so a journey can assert the success path
@@ -491,7 +491,7 @@ get_server_settings: {
     schemas: [
       {
         path: 'schemas/examples/foodmart_cube.yaml',
-        cubes: ['FoodMartSales'],
+        cubes: ['Sales'],
         cube_count: 1,
       },
     ],

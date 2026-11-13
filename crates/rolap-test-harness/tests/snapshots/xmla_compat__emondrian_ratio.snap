@@ -1,0 +1,19 @@
+---
+source: crates/rolap-test-harness/tests/xmla_compat.rs
+expression: normalize_xmla_response(& response)
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" >
+<SOAP-ENV:Header>
+</SOAP-ENV:Header>
+<SOAP-ENV:Body>
+<SOAP-ENV:Fault>
+  <faultcode>SOAP-ENV:Server.00HSBB01</faultcode>
+  <faultstring>XMLA SOAP Body processing error Mondrian Error:MDX object &#39;[Measures].[Profit]&#39; not found in cube &#39;Sales&#39;</faultstring>
+  <faultactor>Mondrian</faultactor>
+  <detail>
+    <Error ErrorCode="3238658121" Description="The Mondrian XML: Mondrian Error:MDX object &#39;[Measures].[Profit]&#39; not found in cube &#39;Sales&#39;"/>
+  </detail>
+</SOAP-ENV:Fault>
+</SOAP-ENV:Body>
+</SOAP-ENV:Envelope>

@@ -224,7 +224,7 @@ test.describe('J7 query console', () => {
       history: [
         {
           id: 'h1',
-          mdx: 'SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [FoodMartSales]',
+          mdx: 'SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]',
           executedAt: 1_700_000_000_000,
           rowCount: 7,
           executionTimeMs: 5,
@@ -232,7 +232,7 @@ test.describe('J7 query console', () => {
         },
         {
           id: 'h2',
-          mdx: 'SELECT {[Measures].[Store Sales]} ON COLUMNS FROM [FoodMartSales]',
+          mdx: 'SELECT {[Measures].[Store Sales]} ON COLUMNS FROM [Sales]',
           executedAt: 1_700_000_001_000,
           rowCount: 3,
           executionTimeMs: 4,

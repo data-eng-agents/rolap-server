@@ -97,6 +97,75 @@ lower_snapshot!(calc_ratio, "05-calculated-members/ratio.mdx");
 lower_snapshot!(subtotal_union, "06-subtotals/subtotal-by-year.mdx");
 lower_snapshot!(drilldown_quarter, "07-drilldown/drilldown-year-quarter.mdx");
 
+/// `DrilldownLevel(set, level)` drills only the members **at** the named
+/// level. Mondrian answers `DrilldownLevel({[Product].[Product Family].Members},
+/// [Product].[Product Department])` with the Product Family members
+/// themselves — `[Product].[Drink]`, not `[Product].[Drink].[Grocery]` — so
+/// widening the branch to the child level here silently turns every parent
+/// into its children, and the corpus parity case compares member counts.
+#[test]
+fn drilldown_level_leaves_members_above_the_named_level_alone() {
+    let plan = lower_seed("07-drilldown/drilldown-product-family.mdx");
+    let rows = plan
+        .axis_columns
+        .get(1)
+        .expect("drilldown-product-family groups on axis 1");
+    assert!(
+        rows.iter().any(|c| c.ends_with("product_family")),
+        "the Family members stay the axis: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|c| c.ends_with("product_department")),
+        "no Department column: members above the named level do not drill: {rows:?}"
+    );
+}
+
+/// The same rule one level down: `DrilldownLevel({[Time].[1997]},
+/// [Time].[Quarter])` returns the year member, not its quarters.
+#[test]
+fn drilldown_level_does_not_drill_a_member_that_is_above_it() {
+    let plan = lower_seed("07-drilldown/drilldown-year-quarter.mdx");
+    let rows = plan
+        .axis_columns
+        .get(1)
+        .expect("drilldown-year-quarter groups on axis 1");
+    assert!(
+        rows.iter().any(|c| c.ends_with("the_year")),
+        "the year member stays the axis: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|c| c.ends_with("quarter")),
+        "no Quarter column: {rows:?}"
+    );
+}
+
+/// `{[Time].[1997].Children, [Time].[1997]}` is two branches, in MDX order —
+/// quarters first, the year last. The row order in the answer follows that
+/// list; sorting by column value instead puts the year first (its Quarter is
+/// NULL and NULL sorts first) and reorders the axis against eMondrian.
+#[test]
+fn a_mixed_level_union_keeps_its_branch_order() {
+    let plan = lower_seed("06-subtotals/subtotal-by-year.mdx");
+    let branches = plan
+        .axis_branch_columns
+        .get(1)
+        .expect("subtotal-by-year unions on axis 1");
+    assert_eq!(
+        branches.len(),
+        2,
+        "the quarters and the year are two branches: {branches:?}"
+    );
+    let ends = |c: &Vec<String>| c.last().cloned().unwrap_or_default();
+    assert!(
+        ends(&branches[0]).ends_with("quarter"),
+        "the children's branch comes first, as written: {branches:?}"
+    );
+    assert!(
+        ends(&branches[1]).ends_with("the_year"),
+        "the year's branch comes last: {branches:?}"
+    );
+}
+
 /// Excel's second-measure statement — the corpus case
 /// `02-dimensions/crossjoin-measures.mdx`, captured verbatim from
 /// `app.log.2026-11-07` — puts the measures set on an axis:

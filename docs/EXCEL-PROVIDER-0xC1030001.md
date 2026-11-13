@@ -127,6 +127,38 @@ Note in the report that the Analysis Services component is not separately
 selectable in the Office UI, so a reporter may be told "reinstall Office"
 without knowing which payload to ask for.
 
+## Resolution (2026-11-13)
+
+**The provider works now, and the failure is the last thing rolap needs to
+worry about.** The cause was the Office *installation*, never the server — the
+original isolation already proved that (no URL in the failing call, the class
+factory failing before any consumer code, identical against a closed port and
+against eMondrian).
+
+What actually happened on this machine, in order:
+
+1. **2026-10-27** — an interrupted Office repair gutted
+   `C:\Program Files\Microsoft Office`; the `ProPlus2024Volume` build above
+   stopped launching. It was replaced with a fresh ODT install of **Microsoft
+   365 Apps for enterprise** (64-bit, `Current` channel).
+   `scripts/reinstall-office.ps1` documents and reproduces that recovery.
+2. **2026-11-07** — Excel connected to rolap-server, listed the cube and showed
+   Product and Time members (`rowset-diff.ps1` reports MATCH for 16/17 rowsets;
+   `scripts/test-excel-compat.ps1` ran a real MDX query through MSOLAP).
+3. **2026-11-09** — the multi-measure PivotTable retest passed (Rows = Brand then
+   Year, Values = Store Sales + Unit Sales + Avg Store Sales, all populated).
+
+So this document is kept as the *diagnostic record* of that COM-activation
+failure, not as a live blocker. Two carry-overs for anyone who touches Office on
+this machine again:
+
+- **Never kill `OfficeClickToRun.exe` / `setup.exe` mid-run** (not even
+  `Stop-Process -Force`): the interrupted repair is what produced the broken
+  install in the first place, and the fix was a full ODT reinstall.
+- Clear `localhost:8081` from Windows Credential Manager (and Power Query's
+  data-source permissions) before re-entering credentials: bad cached
+  credentials make MSOLAP retry in a ~600/sec storm until Excel hangs.
+
 ## Impact
 
 Excel cannot connect to **any** XMLA server on such a machine — Analysis Services,

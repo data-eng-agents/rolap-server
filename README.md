@@ -388,7 +388,11 @@ Note that registering the provider is necessary but not sufficient: a
 registered MSOLAP that still fails with `0xC1030001` against *every* endpoint,
 including a known-good one such as eMondrian and even a closed port, is a
 broken provider install on that machine — compare against a second endpoint
-before suspecting this server.
+before suspecting this server. This machine hit exactly that failure (full
+diagnosis in [`docs/EXCEL-PROVIDER-0xC1030001.md`](docs/EXCEL-PROVIDER-0xC1030001.md));
+the 2026-10-27 Office reinstall fixed it, and a real PivotTable has since
+connected to this server (2026-11-07) and survived a multi-measure retest
+(2026-11-09).
 
 ### Test Environment
 

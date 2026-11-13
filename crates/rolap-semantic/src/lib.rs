@@ -228,6 +228,15 @@ pub struct Cube {
     pub grain: String,
     #[serde(default)]
     pub measures: Vec<Measure>,
+    /// The measure a query that names none evaluates against — Mondrian's
+    /// `defaultMeasure` cube attribute. Without it the resolver falls back to
+    /// the first non-calculated measure, which is *not* what the oracle does:
+    /// eMondrian's FoodMart declares Store Sales first and still defaults to
+    /// Unit Sales, and every no-measure query (`04-functions/
+    /// hierarchize-addcalculatedmembers.mdx`) compares against the wrong
+    /// measure without this.
+    #[serde(default)]
+    pub default_measure: Option<String>,
     #[serde(default)]
     pub dimensions: Vec<Dimension>,
     #[serde(default)]
@@ -315,6 +324,11 @@ impl Cube {
     /// first measure the cube declares; a calculated one is skipped because it
     /// is derived and would make the default self-referential.
     pub fn default_measure(&self) -> Option<&Measure> {
+        if let Some(name) = &self.default_measure {
+            if let Some(found) = self.measures.iter().find(|m| &m.name == name) {
+                return Some(found);
+            }
+        }
         self.measures
             .iter()
             .find(|m| !m.calculated)
@@ -574,6 +588,7 @@ mod tests {
             datasource: "clickhouse_prod".to_string(),
             fact_table: "sales.fact_order_lines".to_string(),
             grain: "one row per order line".to_string(),
+            default_measure: None,
             measures: vec![
                 Measure {
                     name: "Sales Amount".to_string(),

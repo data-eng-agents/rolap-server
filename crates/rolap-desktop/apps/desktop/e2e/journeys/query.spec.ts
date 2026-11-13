@@ -34,12 +34,12 @@ import {
  */
 
 const EXAMPLES = [
-  { name: 'Unit Sales by Brand', expect: ['[Measures].[Unit Sales]', 'FROM [FoodMartSales]'] },
+  { name: 'Unit Sales by Brand', expect: ['[Measures].[Unit Sales]', 'FROM [Sales]'] },
   {
     name: 'Unit and Store Sales by Brand and Quarter',
-    expect: ['[Measures].[Unit Sales]', '[Measures].[Store Sales]', 'CROSSJOIN', 'FROM [FoodMartSales]'],
+    expect: ['[Measures].[Unit Sales]', '[Measures].[Store Sales]', 'CROSSJOIN', 'FROM [Sales]'],
   },
-  { name: 'Store Sales by Year', expect: ['[Measures].[Store Sales]', 'FROM [FoodMartSales]'] },
+  { name: 'Store Sales by Year', expect: ['[Measures].[Store Sales]', 'FROM [Sales]'] },
 ]
 
 async function openQuery(page: Page) {

@@ -37,7 +37,7 @@ const examples = [
     mdx: `SELECT
   {[Measures].[Unit Sales]} ON COLUMNS,
   {[Product].[Brand].Members} ON ROWS
-FROM [FoodMartSales]`
+FROM [Sales]`
   },
   {
     name: 'Unit and Store Sales by Brand and Quarter',
@@ -47,14 +47,14 @@ FROM [FoodMartSales]`
     {[Product].[Brand].Members},
     {[Time].[Quarter].Members}
   ) ON ROWS
-FROM [FoodMartSales]`
+FROM [Sales]`
   },
   {
     name: 'Store Sales by Year',
     mdx: `SELECT
   {[Measures].[Store Sales]} ON COLUMNS,
   {[Time].[Year].Members} ON ROWS
-FROM [FoodMartSales]`
+FROM [Sales]`
   }
 ]
 

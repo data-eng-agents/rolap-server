@@ -58,11 +58,21 @@ The same MDX corpus additionally compiles and executes correctly against
 DuckDB, proving backend-agnosticism before Doris's heavier infrastructure is
 built.
 
-Compatibility corpus status (live on `main`, commit `f6f3b2c`): **14 passed,
-0 failed, 1 ignored** (`compat_topcount_products` parked — eMondrian's own
-answer is corrupt). Every `compat_*` case that can pass does pass, including
-`compat_crossjoin_year_product` and `compat_basic_measure_on_columns`, which
-were the last two open T4 items.
+**Status: complete (2026-11-13).** The acceptance suite, the SQL compiler, the
+governor, row-level security, the DuckDB target and the live Excel PivotTable
+have all landed. Live evidence: `cargo test -p rolap-test-harness --test
+xmla_compat` reports **43 passed, 0 failed, 4 ignored** (each parked case
+carries its reason in `docs/TESTING.md` § Phase 3 acceptance test → Baseline);
+a real Excel PivotTable connected on 2026-11-07 and survived the
+multi-measure retest on 2026-11-09 (`docs/USER-JOURNEYS.md` #62/#63); and the
+full verification gate is `scripts/verify.ps1`.
+
+Compatibility corpus status (live on `main`, verified 2026-11-13): **43
+passed, 0 failed, 4 ignored**, every ignored case carrying the reason it is
+parked (see `docs/TESTING.md` § Phase 3 acceptance test). The last two open T4
+items — `compat_crossjoin_year_product` (a model gap, closed by the Product
+Family level extension) and `compat_basic_measure_on_columns` (`FmtValue`
+2-decimal difference, closed by harness normalization) — have been green since.
 
 ## Phase 4 — Doris (3–4 weeks)
 - Arrow Flight SQL / ADBC connector, with MySQL-protocol fallback mandatory

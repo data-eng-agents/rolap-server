@@ -471,4 +471,43 @@ three-measure statement answers 36 cells with all 36 valued
 (`0=1658.69`, `1=31`, `2=829.34` — Store Sales, Unit Sales, Avg). `AxesInfo` and
 `CellInfo` remain byte-identical to the oracle.
 
+## T4h — the full-corpus pass (2026-11-13)
+
+Every seed in `test-workspace/tests/mdx/` was promoted to a `compat_*` case and
+run against eMondrian and `rolap-server` together. Live baseline: **43 passed,
+0 failed, 4 ignored**. Six real defects came out of it, all fixed:
+
+| # | What was wrong | Fix |
+|---|---|---|
+| H1 | every cell carried one measure's `FormatString` — the axis's measure, not its own | per-measure `format_string` in the schema (Unit Sales `#,###`, Store Sales / Store Cost `#,###.00`), captured from eMondrian's `MDSCHEMA_MEASURES` |
+| H2 | a query naming no measure answered with the first one (Store Sales) instead of the cube's default (Unit Sales) | `Cube::default_measure` — Mondrian's `defaultMeasure` attribute, honoured by `default_measure()` |
+| H3 | `DrilldownLevel(set, level)` turned parents into their children | only members **at** the named level drill; the oracle returns the rest unchanged |
+| H4 | a mixed-level union sorted its parent row first (NULLs sort first) | axis tuples follow the per-hierarchy **branch** order (`row_sort_key`), values only inside a branch |
+| H5 | a crossjoin of two drilled hierarchies grouped the axis by branch instead of nesting | the same key: for each member of the first hierarchy, every member of the second |
+| H6 | `WHERE [Store].[Store Country].[USA]` could not resolve at all | the `Store` dimension in the example cube (Country → State → City → Name); `foodmart.store` and `sales_fact_1997.store_id` already existed |
+
+H3 deserves emphasis because the *previous* behaviour looked right: it is the
+shape Mondrian documents, and it is what a reader of the MDX spec expects. The
+oracle's answer for
+`DrilldownLevel({[Product].[Product Family].Members}, [Product].[Product Department])`
+is the three Product Family members themselves — so the corpus case compares
+member counts, and matching the spec instead of the oracle would have "fixed" a
+passing query into a failing one.
+
+Two cases are parked with the reasons the runs produced, never silenced:
+
+- `compat_where_country_usa` — the slicer's fact-side filter is an INNER JOIN,
+  so a member whose data the slicer excludes loses its **tuple** (Q3 has no USA
+  sales: eMondrian enumerates it with an empty cell). Fixing it means
+  generating the axis members from the model and joining the facts left of
+  them, which is a design change rather than a patch.
+- `compat_order` — the oracle does not order by the measure it was given
+  (`Order(..., [Store Sales], DESC)`'s tail runs 34.95, 49.9, 34.9, 38.97), so
+  matching it would mean matching a Mondrian anomaly.
+
+The examples were also wrong: `scripts/test-examples.ps1` and `Query.vue`
+named `[FoodMartSales]` while the loaded cube is `[Sales]`, so all three
+shipped examples faulted with "unknown cube". That is the failure mode this
+corpus exists to catch — the app and the model drifting apart silently.
+
 

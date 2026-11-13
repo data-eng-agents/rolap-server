@@ -213,22 +213,16 @@ pub struct Cellset {
 /// (see `rolap-sql`), so this is exact, not fuzzy.
 pub fn materialize(plan: &RelPlan, batches: &[RecordBatch]) -> Result<Cellset, CellsetError> {
     let mut rows = flatten_rows(plan, batches)?;
-    // Sort by axis values (axis0 first) so each axis's tuples come out in
-    // member order. NULLs sort first (matching SQL ASC behavior). Cell
-    // ordinals do NOT depend on this order — they are computed from the
+    // Sort so each axis's tuples come out in the order the MDX names them.
+    // Cell ordinals do NOT depend on this order — they are computed from the
     // tuple indexes below — but tuple order does, and it is what the client
-    // renders.
-    //
-    // Unless the plan orders its own rows: a top-level `Sort` becomes the
-    // query's `ORDER BY`, and that order *is* the axis order (`TopCount`,
-    // `Order(...)`). Re-sorting by axis values would silently undo it — a
-    // TopCount would come back in member order with the right members.
+    // renders. `row_sort_key` explains why this is a *structural* key
+    // (branches first, then members, per hierarchy) rather than a sort over
+    // the column values: a union of sets at two levels has the year's row
+    // last, and a crossjoin of drilled hierarchies nests the last hierarchy
+    // fastest.
     if !plan_orders_rows(plan) {
-        rows.sort_by(|a, b| {
-            let a_key: Vec<&Option<String>> = a.axis_values.iter().flatten().collect();
-            let b_key: Vec<&Option<String>> = b.axis_values.iter().flatten().collect();
-            a_key.cmp(&b_key)
-        });
+        rows.sort_by_cached_key(|row| row_sort_key(plan, row));
     }
     let axes = build_axes(plan, &rows)?;
     let cells = build_cells(plan, &rows, &axes);
@@ -241,6 +235,99 @@ pub fn materialize(plan: &RelPlan, batches: &[RecordBatch]) -> Result<Cellset, C
         measure_formats: plan.measure_formats.clone(),
         cell_properties: plan.cell_properties.clone(),
     })
+}
+
+/// A row's sort key: how each hierarchy on each axis is ordered, in tuple
+/// order.
+///
+/// Per hierarchy the key is (branch index, that hierarchy's column values):
+/// the branches in MDX order, then the members inside a branch. Concatenating
+/// the hierarchies' keys with the **last hierarchy varying fastest** gives
+/// eMondrian's tuple order:
+///
+/// - `{[Time].[1997].Children, [Time].[1997]}` — one hierarchy, two branches
+///   (quarters, then the year): the year's row is the axis's **last** tuple.
+/// - `CrossJoin(DrilldownLevel(Product), DrilldownLevel(Time))` — the product
+///   hierarchy's members (`(All)`, then the families) each carrying every time
+///   member (`(All)`, then the years): for each product, every time.
+///
+/// Sorting on the raw column values instead cannot express either: NULLs sort
+/// first, which puts a branch's parent before its own children, and sorting on
+/// the axis's whole branch list groups the axis by branch instead of nesting.
+fn row_sort_key(plan: &RelPlan, row: &Row) -> Vec<(usize, Vec<String>)> {
+    let mut key = Vec::new();
+    for (axis, columns) in plan.axis_columns.iter().enumerate() {
+        let values = row.axis_values.get(axis).cloned().unwrap_or_default();
+        let branches = plan
+            .axis_branch_columns
+            .get(axis)
+            .cloned()
+            .unwrap_or_default();
+        // The axis's columns, grouped into hierarchies in column order. A
+        // hierarchy's columns are contiguous (lower.rs emits them that way),
+        // and a tuple carries one member per hierarchy.
+        let mut segments: Vec<Vec<usize>> = Vec::new();
+        for idx in 0..columns.len() {
+            let hierarchy = plan
+                .axis_column_meta
+                .get(axis)
+                .and_then(|m| m.get(idx))
+                .map(|m| m.hierarchy.clone())
+                .unwrap_or_default();
+            let split = match segments.last_mut() {
+                Some(last) => {
+                    let prev = plan
+                        .axis_column_meta
+                        .get(axis)
+                        .and_then(|m| m.get(last[0]))
+                        .map(|m| m.hierarchy.clone())
+                        .unwrap_or_default();
+                    prev != hierarchy
+                }
+                None => true,
+            };
+            if split {
+                segments.push(vec![idx]);
+            } else {
+                segments.last_mut().expect("just pushed").push(idx);
+            }
+        }
+        for segment in &segments {
+            let names: Vec<&String> = segment.iter().map(|i| &columns[*i]).collect();
+            // This hierarchy's branches, in the order the axis lists them.
+            let mut signatures: Vec<Vec<String>> = Vec::new();
+            for b in &branches {
+                let restricted: Vec<String> = names
+                    .iter()
+                    .filter(|c| b.contains(*c))
+                    .map(|c| (*c).clone())
+                    .collect();
+                if !signatures.contains(&restricted) {
+                    signatures.push(restricted);
+                }
+            }
+            if signatures.is_empty() {
+                signatures.push(Vec::new());
+            }
+            let owned: Vec<String> = names.iter().map(|c| (*c).clone()).collect();
+            let present: Vec<String> = segment
+                .iter()
+                .map(|i| values.get(*i).cloned().flatten().unwrap_or_default())
+                .collect();
+            let index = signatures
+                .iter()
+                .position(|signature| {
+                    owned.iter().zip(present.iter()).all(|(name, value)| {
+                        let groups = signature.iter().any(|s| s == name);
+                        // A grouped column is present; anything else is NULL.
+                        (groups && !value.is_empty()) || (!groups && value.is_empty())
+                    })
+                })
+                .unwrap_or(0);
+            key.push((index, present));
+        }
+    }
+    key
 }
 
 /// Does the plan order its own rows? `rolap-sql::compile_top` folds a
@@ -698,7 +785,16 @@ fn build_slicer(plan: &RelPlan) -> Option<Axis> {
         }
         members.push(Member {
             hierarchy: m.hierarchy.clone(),
-            unique_name: m.unique_name.clone(),
+            // eMondrian's SlicerAxis names a member by hierarchy **plus the
+            // member**, without the level segments an axis tuple carries:
+            // `WHERE [Store].[Store Country].[USA]` is reported as
+            // `[Store].[USA]`, and a `WHERE` measure as `[Measures].[Store
+            // Sales]`. Both are the same shape — the level is already in
+            // `LName`. Writing the axis-tuple form here gives the client a
+            // slicer member whose `LEVEL_UNIQUE_NAME` and `MEMBER_UNIQUE_NAME`
+            // cannot both be right, which is a null in a store column for
+            // MSOLAP (see `where-country-usa` in the corpus).
+            unique_name: format!("{}.[{}]", bracketed(&m.hierarchy), m.caption),
             caption: m.caption.clone(),
             level_name: m.level_name.clone(),
             level_number: m.level_number,
@@ -802,6 +898,7 @@ mod tests {
             },
             cube_name: "Sales".to_string(),
             axis_columns: axis.clone(),
+            axis_branch_columns: axis.iter().map(|cols| vec![cols.clone()]).collect(),
             axis_column_meta: axis
                 .iter()
                 .map(|cols| {
@@ -931,6 +1028,172 @@ mod tests {
         assert_eq!(
             cs.axes[0].properties,
             vec!["PARENT_UNIQUE_NAME".to_string()]
+        );
+    }
+
+    /// `{[Time].[1997].Children, [Time].[1997]}` — a union of sets at two
+    /// levels. The branches are [quarter], [the_year] in MDX order, and the
+    /// **row order must follow that**: quarters first, the year last.
+    ///
+    /// The row order used to come from a global sort over the padded values,
+    /// which put the year first: its Quarter is NULL and NULL sorts first. The
+    /// eMondrian oracle (`06-subtotals/subtotal-by-year.mdx`) reports the year
+    /// as the last tuple, so the branch list is the sort key and the values
+    /// only order rows *within* a branch.
+    #[test]
+    fn a_mixed_level_union_orders_by_branch_then_value() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("db.t.quarter", DataType::Utf8, true),
+            Field::new("db.t.the_year", DataType::Utf8, true),
+            Field::new("db.f.unit_sales", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                // The quarters' branch groups both columns (a Quarter member's
+                // path runs Year → Quarter); the year's branch groups only the
+                // year, which is the second branch in MDX order.
+                Arc::new(StringArray::from(vec![Some("Q1"), Some("Q2"), None])),
+                Arc::new(StringArray::from(vec![
+                    Some("1997"),
+                    Some("1997"),
+                    Some("1997"),
+                ])),
+                Arc::new(Float64Array::from(vec![16.0, 15.0, 31.0])),
+            ],
+        )
+        .unwrap();
+        let mut p = plan(
+            vec![vec!["db.t.the_year".into(), "db.t.quarter".into()]],
+            vec!["db.f.unit_sales".into()],
+        );
+        p.axis_branch_columns = vec![vec![
+            vec!["db.t.the_year".into(), "db.t.quarter".into()],
+            vec!["db.t.the_year".into()],
+        ]];
+        p.axis_column_meta = vec![vec![
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Year".to_string(),
+            },
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Quarter".to_string(),
+            },
+        ]];
+        p.axis_hierarchies = vec!["[Time]".to_string()];
+        let cs = materialize(&p, &[batch]).unwrap();
+        let names: Vec<&str> = cs.axes[0]
+            .tuples
+            .iter()
+            .map(|t| t[0].unique_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["[Time].[1997].[Q1]", "[Time].[1997].[Q2]", "[Time].[1997]"],
+            "branch order first, value order inside a branch"
+        );
+        // The cell ordinals follow the tuple order.
+        assert_eq!(values(&cs), vec![Some(16.0), Some(15.0), Some(31.0)]);
+    }
+
+    /// The Excel pivot-cache crossjoin: `CrossJoin(DrilldownLevel(
+    /// {[Product].[All Products]}), DrilldownLevel({[Time].[All Times]}))`.
+    /// Each drilled hierarchy is a union of `(All)` and its children, so the
+    /// axis has two branches and the answer must nest the way eMondrian lists
+    /// it — for each Product member, every Time member — not branch-by-branch:
+    ///
+    /// ```text
+    /// (All Products, All Times)   (All Products, 1997)
+    /// (Drink, All Times)          (Drink, 1997)
+    /// (Food, All Times)           (Food, 1997)
+    /// ```
+    ///
+    /// `02-dimensions/crossjoin-two-drilldowns.mdx` compares exactly this, and
+    /// the branch-first sort ordered it `(Drink, All Times), (Food, All Times),
+    /// (Non-Consumable, All Times), (Drink, 1997), …` instead.
+    #[test]
+    fn two_drilled_hierarchies_nest_the_last_axis_fastest() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("db.p.product_family", DataType::Utf8, true),
+            Field::new("db.t.the_year", DataType::Utf8, true),
+            Field::new("db.f.unit_sales", DataType::Float64, true),
+        ]));
+        // Row order as `Union` emits it: axis 0's `(All)` branch first (its
+        // Time rows), then the family branch (each family crossed with Time).
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    None,
+                    None,
+                    Some("Drink"),
+                    Some("Drink"),
+                    Some("Food"),
+                    Some("Food"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some("1997"),
+                    None,
+                    Some("1997"),
+                    None,
+                    Some("1997"),
+                ])),
+                Arc::new(Float64Array::from(vec![31.0, 31.0, 3.0, 3.0, 20.0, 20.0])),
+            ],
+        )
+        .unwrap();
+        let mut p = plan(
+            vec![vec!["db.p.product_family".into(), "db.t.the_year".into()]],
+            vec!["db.f.unit_sales".into()],
+        );
+        p.axis_branch_columns = vec![vec![
+            vec![],
+            vec!["db.p.product_family".into()],
+            vec!["db.t.the_year".into()],
+            vec!["db.p.product_family".into(), "db.t.the_year".into()],
+        ]];
+        p.axis_column_meta = vec![vec![
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Product]".to_string(),
+                level_name: "Product Family".to_string(),
+            },
+            rolap_ir::AxisColumnMeta {
+                hierarchy: "[Time]".to_string(),
+                level_name: "Year".to_string(),
+            },
+        ]];
+        p.axis_hierarchies = vec!["[Product]".to_string()];
+        let cs = materialize(&p, &[batch]).unwrap();
+        let tuples: Vec<(String, String)> = cs.axes[0]
+            .tuples
+            .iter()
+            .map(|t| (t[0].unique_name.clone(), t[1].unique_name.clone()))
+            .collect();
+        assert_eq!(
+            tuples,
+            vec![
+                (
+                    "[Product].[All Products]".to_string(),
+                    "[Time].[All Times]".to_string()
+                ),
+                (
+                    "[Product].[All Products]".to_string(),
+                    "[Time].[1997]".to_string()
+                ),
+                (
+                    "[Product].[Drink]".to_string(),
+                    "[Time].[All Times]".to_string()
+                ),
+                ("[Product].[Drink]".to_string(), "[Time].[1997]".to_string()),
+                (
+                    "[Product].[Food]".to_string(),
+                    "[Time].[All Times]".to_string()
+                ),
+                ("[Product].[Food]".to_string(), "[Time].[1997]".to_string()),
+            ],
+            "the last hierarchy varies fastest inside each branch of the earlier one"
         );
     }
 

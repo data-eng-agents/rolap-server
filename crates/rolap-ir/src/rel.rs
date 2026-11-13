@@ -169,6 +169,15 @@ pub struct RelPlan {
     pub cube_name: String,
     /// Output columns per axis (axis 0 = columns), in tuple order.
     pub axis_columns: Vec<Vec<String>>,
+    /// Per axis, the **branches** the axis is a union of, in MDX order, with
+    /// each branch's own group columns (a subset of `axis_columns`).
+    ///
+    /// `{[Time].[1997].Children, [Time].[1997]}` is two branches — the quarters
+    /// and the year — and the row order must follow that list: the year's row
+    /// is the *last* tuple. Without it the cellset can only sort by column
+    /// value, which puts a branch's NULLs first (the year row precedes its own
+    /// quarters) and reorders every mixed-level union against the oracle.
+    pub axis_branch_columns: Vec<Vec<Vec<String>>>,
     /// Parallel to `axis_columns`: each column's hierarchy + level name.
     /// Empty for measures axes (which carry no group columns).
     pub axis_column_meta: Vec<Vec<AxisColumnMeta>>,

@@ -179,6 +179,24 @@ pub fn lower(
     let axis_columns: Vec<Vec<String>> =
         axes_branches.iter().map(|b| union_group_cols(b)).collect();
 
+    // Per axis, the branches in **MDX order** with each branch's own group
+    // columns. `{[Time].[1997].Children, [Time].[1997]}` is two branches and
+    // its year row must be the axis's *last* tuple; `merge_union` already
+    // deduped each axis's branches by signature, so first-seen order here is
+    // the order the rows come back in.
+    let axis_branch_columns: Vec<Vec<Vec<String>>> = axes_branches
+        .iter()
+        .map(|branches| {
+            let mut seen: Vec<Vec<String>> = Vec::new();
+            for b in branches {
+                if !seen.contains(&b.group_cols) {
+                    seen.push(b.group_cols.clone());
+                }
+            }
+            seen
+        })
+        .collect();
+
     // Each axis column's MDX identity (hierarchy + level name), so the
     // cellset can emit one eMondrian-shaped member per hierarchy.
     let axis_column_meta: Vec<Vec<AxisColumnMeta>> = axis_columns
@@ -283,6 +301,7 @@ pub fn lower(
         root: top,
         cube_name: cube.name.clone(),
         axis_columns,
+        axis_branch_columns,
         axis_column_meta,
         axis_hierarchies,
         axis_measure_position,
@@ -675,10 +694,40 @@ fn expand_set(set: &MemberSet, ctx: &mut LowerCtx) -> Result<Vec<Branch>, LowerE
                         "DrilldownLevel inner set does not contain dimension '{dimension}'"
                     )));
                 }
-                for l in &levels[..=target_idx] {
-                    let c = qual(dim, &l.column);
-                    if !b.group_cols.contains(&c) {
-                        b.group_cols.push(c);
+                // `DrilldownLevel(set, level)` drills only the members that sit
+                // **at** the named level. Mondrian leaves the rest untouched:
+                // the oracle answers `DrilldownLevel({[Product].[Product
+                // Family].Members}, [Product].[Product Department])` with the
+                // Product Family members themselves (`[Product].[Drink]`, …),
+                // not their departments, and the same holds for
+                // `DrilldownLevel({[Time].[1997]}, [Time].[Quarter])`. Adding
+                // the deeper column unconditionally — which is what this code
+                // did — quietly replaces every parent with its children, and
+                // the corpus cases compare member counts and cell values.
+                //
+                // A member **at** the named level drills exactly one level
+                // (to its children). A member above it is returned as it is.
+                let deepest_own = b
+                    .group_cols
+                    .iter()
+                    .filter_map(|c| levels.iter().position(|l| qual(dim, &l.column) == *c))
+                    .max();
+                let drill_from: Vec<usize> = match deepest_own {
+                    // The `(All)` branch groups nothing on this dimension, so
+                    // it drills *to* the named level: that is the one-argument
+                    // form (`DrilldownLevel({[Product].[All Products]})`), the
+                    // union of `(All)` and the first real level that Excel's
+                    // pivot-cache refresh depends on.
+                    None => (0..=target_idx).collect(),
+                    Some(idx) if idx == target_idx => vec![target_idx + 1],
+                    Some(_) => Vec::new(),
+                };
+                for idx in drill_from {
+                    if let Some(level) = levels.get(idx) {
+                        let c = qual(dim, &level.column);
+                        if !b.group_cols.contains(&c) {
+                            b.group_cols.push(c);
+                        }
                     }
                 }
             }
@@ -1680,6 +1729,7 @@ mod tests {
             fact_table: "foodmart.sales_fact_1997".to_string(),
             grain: "one sale".to_string(),
             measures: vec![],
+            default_measure: None,
             dimensions: vec![
                 dim("Time", "foodmart.time_by_day", "time_id"),
                 dim("Product", "foodmart.product", "product_id"),

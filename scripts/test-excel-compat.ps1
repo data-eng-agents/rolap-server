@@ -318,7 +318,7 @@ function Test-AnonymousIsRejected {
 function Test-RolapQuery {
     Write-Step 'Running an MDX query against rolap-server through MSOLAP'
 
-    $mdx = 'SELECT {[Measures].[Unit Sales]} ON COLUMNS, {[Product].[Brand].Members} ON ROWS FROM [FoodMartSales]'
+    $mdx = 'SELECT {[Measures].[Unit Sales]} ON COLUMNS, {[Product].[Brand].Members} ON ROWS FROM [Sales]'
     $result = Invoke-MsolapQuery -DataSource $xmlaUrl -Catalog 'FoodMart' `
         -User $env:ROLAP_USERNAME -Password $env:ROLAP_PASSWORD -Mdx $mdx
 

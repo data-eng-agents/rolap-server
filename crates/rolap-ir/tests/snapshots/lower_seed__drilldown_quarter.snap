@@ -6,12 +6,12 @@ expression: plan.render()
 cube: Sales
 fact: foodmart.sales_fact_1997
 axis[0]: (none)
-axis[1]: foodmart.time_by_day.the_year as [Time].[Year], foodmart.time_by_day.quarter as [Time].[Quarter]
+axis[1]: foodmart.time_by_day.the_year as [Time].[Year]
 hierarchy[0]: [Measures]
 hierarchy[1]: Time
 axis[0]: measures at member 0
 measures: Unit Sales
-Aggregate by [foodmart.time_by_day.the_year, foodmart.time_by_day.quarter] measures [Sum(foodmart.sales_fact_1997.unit_sales) AS Unit Sales]
+Aggregate by [foodmart.time_by_day.the_year] measures [Sum(foodmart.sales_fact_1997.unit_sales) AS Unit Sales]
   Filter (foodmart.store.store_country Eq 'USA')
     Filter (foodmart.time_by_day.the_year Eq 1997)
       Inner Join on foodmart.sales_fact_1997.store_id=foodmart.store.store_id

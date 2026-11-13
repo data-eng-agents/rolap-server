@@ -8,14 +8,24 @@ cube:
   datasource: foodmart
   fact_table: foodmart.sales_fact_1997
   grain: "one row per store, product and day"
+  # Mondrian's FoodMart `defaultMeasure="Unit Sales"` (not the first measure it
+  # declares). A query naming no measure on any axis — Excel's pivot-cache
+  # refresh — evaluates this one; see `Cube::default_measure`.
+  default_measure: Unit Sales
 
   measures:
     - name: Store Sales
       column: store_sales
       aggregation: sum
+      # Mondrian's FoodMart formats, captured from eMondrian's
+      # MDSCHEMA_MEASURES: Unit Sales is `#,###`, Store Sales/Store Cost are
+      # `#,###.00`. Without these every cell takes the compiler's default and
+      # the corpus comparison fails on `<FormatString>` alone.
+      format_string: "#,###.00"
     - name: Unit Sales
       column: unit_sales
       aggregation: sum
+      format_string: "#,###"
     # eMondrian's FoodMart exposes `Store Cost`, and the corpus case
     # `05-calculated-members/simple-arithmetic.mdx` defines
     # `Profit = [Measures].[Store Sales] - [Measures].[Store Cost]`.
@@ -25,6 +35,7 @@ cube:
     - name: Store Cost
       column: store_cost
       aggregation: sum
+      format_string: "#,###.00"
     - name: Avg Store Sales
       calculated: true
       expression: "[Measures].[Store Sales] / 2"
@@ -70,6 +81,29 @@ cube:
               column: quarter
             - name: Month
               column: month_name
+
+    # eMondrian's Store hierarchy (Store Country → State → City → Name). The
+    # corpus case `03-filters/where-country-usa.mdx` slices on
+    # `[Store].[Store Country].[USA]`, and without this dimension it cannot
+    # resolve at all — that is a model gap, not a data gap: `foodmart.store`
+    # carries every column below and `sales_fact_1997` has `store_id`.
+    - name: Store
+      table: store
+      join:
+        fact_column: store_id
+        dim_column: store_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Store
+          levels:
+            - name: Store Country
+              column: store_country
+            - name: Store State
+              column: store_state
+            - name: Store City
+              column: store_city
+            - name: Store Name
+              column: store_name
 
   roles:
     - name: RegionalManager

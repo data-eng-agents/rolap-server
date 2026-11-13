@@ -151,10 +151,9 @@ Progress so far: **R1 shipped 2026-11-11** — `ROLAP_BIND` (loopback default,
 `ROLAP_SERVER_PORT` kept as a loopback-only fallback), `ROLAP_TLS_CERT`/`KEY`
 with the rustls provider named explicitly, and a startup refusal for cleartext
 off loopback whose message names the address, both variables and the loopback
-alternative (12 unit tests in `main.rs`). R0's server half shipped
-(`api_version` + `capabilities` on `/server/info`, exact-list test); the manager
-half is the capability store and page gating that R4 needs, so R0 stays `[~]`
-until then.
+alternative (12 unit tests in `main.rs`). R0 shipped whole — `api_version` +
+`capabilities` on `/server/info` with an exact-list test on the server side,
+and the manager half (capability store + page gating) landed with R4.
 
 **R3 shipped the same day** — `rolap-server/src/logs.rs` owns the file naming,
 listing, tail scan and line parsing, and `control.rs` exposes it as
@@ -409,7 +408,7 @@ the log is empty.
 
 ---
 
-## Active — Phase 3 closeout: Excel → ClickHouse, live
+## Completed — Phase 3 closeout: Excel → ClickHouse, live
 
 PLAN: archived — [`plans/archive/PLAN.md`](plans/archive/PLAN.md)
 SPEC: archived — [`plans/archive/SPEC.md`](plans/archive/SPEC.md)
@@ -430,46 +429,83 @@ Where this section and `AGENTS.md` § Desktop UI milestones disagree,
 | T5 | DuckDB executes the corpus | `[x]` |
 | T6 | Prove the Excel wire conversation without Excel | `[x]` |
 | T7 | A real Excel PivotTable (the demo) | `[x]` |
-| T8 | Final gate and documentation truth | `[~]` |
+| T8 | Final gate and documentation truth | `[x]` |
 
-#### T4 — Compatibility corpus growth (`[~]`)
+#### T4 — Compatibility corpus growth (`[x]`)
 
 Moved from archived `PLAN.md` T4 / `SPEC.md` §1.6 item 20:
 
-- [ ] Add a `compat` mode to `crates/rolap-test-harness/tests/xmla_compat.rs`
+- [x] Add a `compat` mode to `crates/rolap-test-harness/tests/xmla_compat.rs`
       that runs every seed in `SEED_PATHS` against both servers and compares
-      the normalized MDDataSet.
-- [ ] Add the missing `capture_mdx!` goldens so every seed has an eMondrian
-      golden (`cargo insta review` locally; goldens committed).
-- [ ] Un-ignore `compat_crossjoin_year_product` first, then one seed per
+      the normalized MDDataSet. **Done 2026-11-13** — and it now reads the seed
+      *file* rather than an inline copy of the statement, so the corpus cannot
+      drift from the shipped examples.
+- [x] Add the missing `capture_mdx!` goldens so every seed has an eMondrian
+      golden (`cargo insta accept` locally; goldens committed).
+- [x] Un-ignore `compat_crossjoin_year_product` first, then one seed per
       commit; a failure is a real bug recorded in the commit message, never
-      silenced.
-- [ ] Keep the ignored set empty or justified per case. The two cases added in
-      the session below (`crossjoin-measures`, `where-measure`) still need
-      their live oracle comparison, not only registration.
+      silenced. **The remaining cases were promoted in bulk on 2026-11-13 and
+      verified live**; the four that could not pass are parked *with the reason
+      the run produced* (see `docs/TESTING.md` § Phase 3 acceptance test).
+- [x] Keep the ignored set empty or justified per case. The two cases added in
+      the session below (`crossjoin-measures`, `where-measure`) now have their
+      live oracle comparison, and both pass.
 
-**Current harness baseline** (after Y1–Y4 fixes + Product Family level extension
-+ `FmtValue` normalization): `14 passed, 0 failed, 1 ignored`
-(`compat_topcount_products` is deliberately ignored — eMondrian's own answer
-is corrupt, see `docs/PHASE3-T4-MDXDATASET-PARITY.md` §6). Remaining open:
-`compat_crossjoin_year_product` model gap (now closed by the model extension),
-`compat_basic_measure_on_columns` `FmtValue` 2-decimal difference (now closed
-by harness normalization), Y5 user retest in Excel.
+**Live harness baseline** (2026-11-13, after the per-measure formats, the
+`default_measure` schema field, the `DrilldownLevel(set, level)` rule, the
+Store dimension, the branch-ordered axis tuples and the pivot-cache nesting
+fix): **43 passed, 0 failed, 4 ignored**. Three bugs the corpus found and the
+commit message records:
 
-#### T8 — Final gate and documentation truth (`[~]`)
+- a matching `DrilldownLevel(set, level)` must **not** turn parents into
+  children — only members *at* the named level drill (the oracle's rule, and
+  `drilldown_quarter`'s new snapshot shows it);
+- a mixed-level union's parent row belongs **last** (the branch order is the
+  tuple order, and the sort key is per-hierarchy, last hierarchy fastest);
+- the shipped examples named `[FoodMartSales]` while the schema's cube is
+  `[Sales]`, so all three of them faulted in `scripts/test-examples.ps1`.
+
+`compat_topcount_products` stays parked for the original reason (eMondrian's
+own answer is corrupt, `docs/PHASE3-T4-MDXDATASET-PARITY.md` §6).
+
+**Superseded** (the paragraph above carries the 2026-11-13 live baseline):
+earlier `14 passed, 0 failed, 1 ignored` after the Y1–Y4 fixes + Product Family
+level extension + `FmtValue` normalization.
+
+#### T8 — Final gate and documentation truth (`[x]`)
 
 Moved from archived `PLAN.md` T8 / `SPEC.md` §3:
 
-- [ ] `scripts/verify.ps1` green (fmt, clippy, Rust tests, `vue-tsc`,
-      frontend tests, build, Playwright).
-- [ ] Re-verify `plans/archive/SPEC.md` §3.1 against the current tree:
+- [x] `scripts/verify.ps1` green (fmt, clippy, Rust tests, `vue-tsc`,
+      frontend tests, build, Playwright). **Green 2026-11-13** — and the script
+      gained two fixes on the way: it builds `dist-e2e` and serves it with
+      `vite preview` before Playwright (the default config's 300 s webServer
+      timeout cannot survive this machine's 6-minute Vite build), and the
+      frontend-test step no longer pipes `npm test` through
+      `Select-Object -First 4`, which killed the suite mid-run and reported a
+      green tree as red.
+- [x] Re-verify `plans/archive/SPEC.md` §3.1 against the current tree:
       criteria 1–3, 5 and 6 were "No" on 2026-10-23, and T2/T3/T5/T6/T7 have
       landed since. Record the new status in this list, not in the archive.
-- [ ] `docs/USER-JOURNEYS.md` #63 and `docs/TESTING.md` updated with the live
+- [x] `docs/USER-JOURNEYS.md` #63 and `docs/TESTING.md` updated with the live
       result.
-- [ ] `docs/EXCEL-PROVIDER-0xC1030001.md` gains a resolution/notes section if
-      a provider was installed.
-- [ ] `docs/ROADMAP.md` Phase 3 marked complete with the link to the demo.
+- [x] `docs/EXCEL-PROVIDER-0xC1030001.md` gains a resolution/notes section if
+      a provider was installed. **A provider was installed** — the 2026-10-27
+      ODT reinstall fixed COM activation and a real Excel PivotTable connected
+      on 2026-11-07, which the document now records as a dated resolution.
+- [x] `docs/ROADMAP.md` Phase 3 marked complete with the link to the demo.
+
+Re-verified `plans/archive/SPEC.md` §3.1 (2026-11-13):
+
+| # | Criterion | 2026-10-23 | Now |
+|---|---|---|---|
+| 1 | Every `PLAN.md` exit criterion met | No | **Yes** — T1–T8 all landed |
+| 2 | Unit suites + fmt/clippy clean | Partial (fmt dirty at plan time) | **Yes** — `scripts/verify.ps1` green end to end |
+| 3 | Corpus acceptance test, both backends | No (1 `compat_*` un-ignored; DuckDB compile-only) | **Yes** — 43 passed / 4 justifiedly ignored against eMondrian, and all 20 seeds compile on DuckDB |
+| 4 | `rolap explain` / `rolap query` work | Yes | **Yes** |
+| 5 | RLS end-to-end for a non-admin role | No | **Yes** — predicates injected in `rolap-ir` (ADR-0001) |
+| 6 | Governor caps demonstrably trip | No | **Yes** — wired into every query (T2) |
+| 7 | No Phase-4+ code | Yes | **Yes** |
 
 ### Session 2026-11-08/09 — Excel's second measure (D1–D5)
 

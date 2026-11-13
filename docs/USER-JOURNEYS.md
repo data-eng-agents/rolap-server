@@ -131,8 +131,8 @@ is not the delivery mechanism for these clients; the XMLA endpoint is.
 
 | # | Journey | State |
 |---|---|---|
-| 62 | Connect Excel to the endpoint and browse the cube tree via Discover | ✅ server side verified (`MDSCHEMA_CUBES` returns catalog `FoodMart`, cube `FoodMartSales`; rowset shapes match eMondrian 16/17 via `rowset-diff.ps1`); Excel-side connection unverifiable on a machine whose MSOLAP provider is broken |
-| 63 | Get the connection string / endpoint details to paste into Excel's Data-from-Analysis-Services wizard | ⚠️ J14 implements the Excel-only Settings panel and credential-free copies. `scripts/test-excel-compat.ps1` drives a real MDX query through MSOLAP, but **no live Excel PivotTable has been produced on this machine** — the provider fails against eMondrian and a closed port alike (see README "MSOLAP provider requirement") |
+| 62 | Connect Excel to the endpoint and browse the cube tree via Discover | ✅ **seen working in Excel** (2026-11-07: the PivotTable connected, listed the cube and showed Product and Time members). Server-side proof remains: `MDSCHEMA_CUBES` returns catalog `FoodMart`, cube `Sales`, rowsets match eMondrian 16/17 via `rowset-diff.ps1`; `scripts/test-excel-compat.ps1` drives a real MDX query through MSOLAP |
+| 63 | Get the connection string / endpoint details to paste into Excel's Data-from-Analysis-Services wizard | ✅ **a live Excel PivotTable has been produced** — 2026-11-07 (connects, lists the cube, Product and Time members visible) and again on 2026-11-09 (Rows = Brand then Year, Values = Store Sales + Unit Sales + Avg Store Sales, all three columns populated). J14 implements the Excel-only Settings panel and credential-free copies. The MSOLAP provider that used to fail COM activation (`0xC1030001`) works since the 2026-10-27 Office reinstall — see `docs/EXCEL-PROVIDER-0xC1030001.md` |
 | 64 | Have Power BI import a model and see measures/dimensions with correct data types | ❌ **untested** |
 | 65 | Run a Power BI DAX query that is rewritten to the backend | ❌ |
 | 66 | Diagnose a Power BI/Excel failure — the client usually reports only a generic XMLA error, so the server log is the only evidence | ❌ no path from "Excel said no" to the relevant log entry |
@@ -354,10 +354,10 @@ Ordered by what blocks the most work, not by effort.
 1. **Schema Studio journeys (J6)** — #19–#29. This is the core job and it is the
    largest untested surface, including the click-an-error-to-jump feature.
 2. **Excel / Power BI surface (#66, and #63's live-client gap)** — the panel and
-   "copy connection string" now exist (J14), and
-   `scripts/test-excel-compat.ps1` runs a real MDX query through MSOLAP. What is
-   missing is a **live Excel PivotTable**: #63 is not closed until one is
-   produced, which needs a machine whose MSOLAP provider actually works.
+   "copy connection string" exist (J14), `scripts/test-excel-compat.ps1` runs a
+   real MDX query through MSOLAP, and the live PivotTable is **produced**
+   (2026-11-07 and again 2026-11-09) — #63 is closed. What remains of this
+   surface is the Power BI side (#64, #65) and #66's failure-to-log path.
 3. **Generated-SQL visibility (#46)** — surface the ClickHouse SQL for an MDX
    query. Without it, journeys #35–#45 are half-blind.
 4. **Fix bugs 1–9** — several are one-liners and they undermine trust in every

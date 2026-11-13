@@ -44,9 +44,15 @@ $cargoArgs > "$out" 2>&1
     $lines = Get-Content $out
     if ($pattern) {
         $lines = $lines | Select-String -Pattern $pattern
+        # Select-String yields MatchInfo objects; their text is in `.Line`.
+        $show = { param($m) Write-Host ("  " + $m.Line.Trim()) }
+    } else {
+        # A patternless step (`cargo fmt --check` prints its own diff, and a
+        # *dirty* tree is exactly what has to be shown): keep the raw lines.
+        $show = { param($m) Write-Host ("  " + $m.Trim()) }
     }
     if ($lines) {
-        $lines | Select-Object -First 25 | ForEach-Object { Write-Host ("  " + $_.Line.Trim()) }
+        $lines | Select-Object -First 25 | ForEach-Object $show
     } elseif ($code -ne 0) {
         # No matching output is itself the clue; show the tail.
         Get-Content $out -Tail 20 | ForEach-Object { Write-Host ("  " + $_) }
@@ -107,9 +113,15 @@ if (-not $SkipFrontend) {
     else { Write-Host '  0 errors' }
 
     Write-Host '=== frontend unit tests ==='
-    npm test 2>&1 | Select-String -Pattern 'tests|pass|fail' | Select-Object -First 4 |
-        ForEach-Object { Write-Host ("  " + $_.Line.Trim()) }
+    # Not `npm test | Select-String ... | Select-Object -First 4`: `-First`
+    # stops the pipeline, which kills npm before it finishes, so $LASTEXITCODE
+    # is non-zero however green the suite actually is. Let npm run to completion
+    # into a file, then display from it.
+    $npmOut = Join-Path $env:TEMP 'rolap-verify-npm.txt'
+    npm test 2>&1 | Out-File -FilePath $npmOut -Encoding utf8
     if ($LASTEXITCODE -ne 0) { $failed += 'frontend unit tests' }
+    Get-Content $npmOut | Select-String -Pattern 'tests|pass|fail' | Select-Object -First 4 |
+        ForEach-Object { Write-Host ("  " + $_.Line.Trim()) }
 
     Write-Host '=== vite build ==='
     npx vite build 2>&1 | Select-String -Pattern 'built in|error' | Select-Object -Last 2 |
@@ -117,9 +129,27 @@ if (-not $SkipFrontend) {
     if ($LASTEXITCODE -ne 0) { $failed += 'vite build' }
 
     Write-Host '=== playwright e2e ==='
-    npx playwright test 2>&1 | Select-String -Pattern 'passed|failed' | Select-Object -Last 3 |
+    # The default config starts `vite build` inside its own webServer, and this
+    # machine's build alone takes 4m30s+, so Playwright's 300 s webServer
+    # timeout aborts before the first test runs. The gate therefore does what a
+    # developer did by hand (AGENTS.md § Desktop E2E): build the bundle once,
+    # serve it with `vite preview`, and run Playwright against that with the
+    # no-webserver config. Same suite, same port, no timeout to lose.
+    npx vite build --outDir dist-e2e 2>&1 | Select-String -Pattern 'built in|error' | Select-Object -Last 1 |
+        ForEach-Object { Write-Host ("  " + $_.Line.Trim()) }
+    $preview = Start-Process -FilePath 'node' -ArgumentList @(
+        'node_modules\vite\bin\vite.js', 'preview', '--outDir', 'dist-e2e',
+        '--port', '1421', '--strictPort', '--host', '127.0.0.1'
+    ) -PassThru -WindowStyle Hidden
+    for ($i = 0; $i -lt 90; $i++) {
+        if ((& curl.exe -s -m 2 -o NUL -w '%{http_code}' 'http://127.0.0.1:1421') -match '^[45]\d\d$') { break }
+        Start-Sleep -Seconds 2
+    }
+    npx playwright test --config playwright.no-webserver.config.ts 2>&1 |
+        Select-String -Pattern 'passed|failed' | Select-Object -Last 2 |
         ForEach-Object { Write-Host ("  " + $_.Line.Trim()) }
     if ($LASTEXITCODE -ne 0) { $failed += 'playwright e2e' }
+    if ($preview -and -not $preview.HasExited) { Stop-Process -Id $preview.Id -Force }
 }
 
 Write-Host ''

@@ -35,15 +35,15 @@ Set-Location $repoRoot
 $examples = @(
     @{
         Name = 'Unit Sales by Brand'
-        Mdx  = "SELECT {[Measures].[Unit Sales]} ON COLUMNS,`n  {[Product].[Brand].Members} ON ROWS`nFROM [FoodMartSales]"
+        Mdx  = "SELECT {[Measures].[Unit Sales]} ON COLUMNS,`n  {[Product].[Brand].Members} ON ROWS`nFROM [Sales]"
     }
     @{
         Name = 'Unit and Store Sales by Brand and Quarter'
-        Mdx  = "SELECT {[Measures].[Unit Sales], [Measures].[Store Sales]} ON COLUMNS,`n  CROSSJOIN(`n    {[Product].[Brand].Members},`n    {[Time].[Quarter].Members}`n  ) ON ROWS`nFROM [FoodMartSales]"
+        Mdx  = "SELECT {[Measures].[Unit Sales], [Measures].[Store Sales]} ON COLUMNS,`n  CROSSJOIN(`n    {[Product].[Brand].Members},`n    {[Time].[Quarter].Members}`n  ) ON ROWS`nFROM [Sales]"
     }
     @{
         Name = 'Store Sales by Year'
-        Mdx  = "SELECT {[Measures].[Store Sales]} ON COLUMNS,`n  {[Time].[Year].Members} ON ROWS`nFROM [FoodMartSales]"
+        Mdx  = "SELECT {[Measures].[Store Sales]} ON COLUMNS,`n  {[Time].[Year].Members} ON ROWS`nFROM [Sales]"
     }
 )
 

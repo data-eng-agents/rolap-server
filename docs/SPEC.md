@@ -76,13 +76,16 @@ grammar completeness or XMLA schema validation.** Tests are golden-file diffs
 against real Excel↔eMondrian traffic (see `docs/TESTING.md`), not just
 schema-conformance checks.
 
-Compatibility corpus status: **14 passed, 0 failed, 1 ignored**
-(`compat_topcount_products` deliberately ignored — eMondrian's own answer is
-corrupt). All other `compat_*` cases pass, including
-`compat_crossjoin_year_product` and `compat_basic_measure_on_columns`, the two
-last-open T4 items. The Product hierarchy was extended to FoodMart's real
-six-level structure (`Product Family → Department → Category → Subcategory →
-Brand → Product Name`) to close the `Product Family` unknown-member gap.
+Compatibility corpus status (live, 2026-11-13): **43 passed, 0 failed,
+4 ignored** across every seed in `test-workspace/tests/mdx/`. The four ignored
+cases each carry the reason they are parked (see
+`docs/PHASE3-T4-MDXDATASET-PARITY.md` § T4h and `docs/TESTING.md` § Phase 3
+acceptance test → Baseline): eMondrian's corrupt topcount answer, a
+calculated member built from another calculated member, the slicer's
+INNER-JOIN-drops-a-tuple gap, and the oracle's non-descending `Order` answer.
+The Product hierarchy is FoodMart's real six-level structure (`Product Family →
+Department → Category → Subcategory → Brand → Product Name`), and a `Store`
+dimension was added so `[Store].[Store Country].[USA]` resolves.
 
 ## 6. Non-goals for v1
 

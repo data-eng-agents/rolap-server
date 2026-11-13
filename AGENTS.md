@@ -463,7 +463,7 @@ closes only when its P0 gate is green:
 - M4 Explorer — column kind glyphs, pointer reorder — DONE (`b5b3b3c`)
 - M5 Filter builder — draft vs applied, Apply-once — DONE (`d65bbe0`)
 - M6 Profile, SQL panel, landing page — DONE (`5512cc1`)
-- M7 Integration, polish, packaged build — IN PROGRESS
+- M7 Integration, polish, packaged build — DONE (`b03b46c`+; installers build here, see the Tauri CLI section below — only the manual install→launch→uninstall click-through, `T-MAN-01…25`, is still a human checkbox)
 
   Findings so far (this session):
   - A separate UI refresh pass (R1–R9, now archived as
@@ -1024,9 +1024,13 @@ again:
 
 Verified: `tauri info` reports the corrected `frontendDist`, and
 `tauri build --debug --no-bundle` gets past the hook (Vite built) into the Rust
-compile. A full `tauri build` was not observed to finish on this machine — cargo
-stalled with no compiler children, an environment issue unrelated to the config,
-so treat that one as unverified rather than assume it.
+compile. A **full `tauri build` now finishes here** (2026-11-13): MSI
+`ROLAP Manager_0.1.0_x64_en-US.msi` (9.46 MiB) and NSIS
+`ROLAP Manager_0.1.0_x64-setup.exe` (7.56 MiB) landed in
+`target/release/bundle/`. Earlier runs stalled with no compiler children and
+were mis-recorded as an environment defect; the same command with the same
+config completes, so a stalled `cargo` under `tauri build` means *wait longer*
+(6m08s for the debug bundle), not *impossible*. See `docs/reports/M7.md §7`.
 
 `scripts/rolap-start.ps1` remains the better entry point for day-to-day work —
 it also brings up ClickHouse, rolap-server and Vite in the right order. Use the

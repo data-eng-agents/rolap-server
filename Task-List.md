@@ -8,7 +8,7 @@ still worth reading.
 
 Legend: `[ ]` not started · `[~]` in progress · `[x]` done · `[!]` blocked
 
-Last updated: 2026-11-10.
+Last updated: 2026-11-13.
 
 ---
 
@@ -53,10 +53,14 @@ M7 progress:
       playwright.dpi.config.ts (deviceScaleFactor 1 / 1.25 / 1.5 at 1440×900).
       378 passed, 0 failed. Physical Windows scaling run deferred to manual
       checklist. Committed.
-- [~] Full manual packaged-app checklist (T-MAN-01…25): Tauri installers not
-      observed to finish on this machine (cargo stalls — environment issue,
-      not config). frontendDist and hooks verified via `tauri info` +
-      `tauri build --debug --no-bundle`. Deferred to a packaging machine.
+- [x] Packaged installers build here (2026-11-13): full `tauri build` produced
+      `target/release/bundle/msi/ROLAP Manager_0.1.0_x64_en-US.msi` (9.46 MiB)
+      and `.../nsis/ROLAP Manager_0.1.0_x64-setup.exe` (7.56 MiB). The old
+      "installers never finish on this machine" note was wrong — a stalled
+      cargo under `tauri build` means wait longer, not impossible.
+- [~] Manual packaged-app checklist (T-MAN-01…25): install → launch → connect →
+      run a query → uninstall, with screenshots. The installers exist and are
+      runnable; the click-through itself needs a human at the keyboard.
 - [x] Performance report on results grid: e2e/regressions/performance.spec.ts
       (T-PERF-01…04). Run→paint 305 ms, sort commit 20.8 ms, scroll 672 ms
       total / 17 rows in DOM (virtualized), JS heap 25.6 MB. All within

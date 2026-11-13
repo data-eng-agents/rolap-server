@@ -184,4 +184,4 @@ Defect IDs from DataVu's screenshot-audit method, applied to ROLAP:
 - Rust engine changes (XMLA, MDX, IR, SQL compiler, connectors) - governed by `AGENTS.md` hard rules and the archived `plans/archive/PLAN.md` Phase 3 closeout.
 - Doris backend (Phase 4), Power BI/DAX (Phase 6).
 - Licensing/entitlement (`docs/LICENSING.md`).
-- Packaged-app installers (`tauri build`) — manual checklist item, not spec scope.
+- Packaged-app installers (`tauri build`) — not spec scope. They build here (MSI + NSIS, 2026-11-13); only the post-install click-through is a manual checklist item, and no spec asserts it.

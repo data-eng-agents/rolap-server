@@ -1,0 +1,5 @@
+{
+  "name": "ROLAP Manager",
+  "description": "OlapAssist Studio semantic layer, MDX query console, XMLA explorer, and ClickHouse OLAP management workspace.",
+  "requestFramePermissions": []
+}

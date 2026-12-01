@@ -2,279 +2,166 @@
 
 This document is the synthesized, current architecture for `rolap`. It
 supersedes earlier drafts (preserved in `docs/history/` if you need the
-reasoning trail) — in particular it corrects two early mistakes: treating
-XMLA-compliance as equivalent to Power BI-compatibility, and treating MDX→SQL
-translation as the product instead of the semantic/OLAP IR underneath it.
+reasoning trail) and incorporates the V2 hybrid Lakehouse, Multi-Catalog,
+Power BI Dual-Track, Centralized Audit Manager, and Visual Designer decisions
+(ADRs 0016–0020).
 
 ## 1. Product thesis
 
-> **Excel / Power BI → semantic ROLAP layer → ClickHouse / Apache Doris**,
-> live, with no cube processing and no data duplication.
+> **Excel & Power BI (plus BI SQL tools) → semantic ROLAP layer → ClickHouse / Apache Doris / StarRocks / DuckDB Lakehouse (Iceberg, Delta, Parquet)**,
+> live, with zero cube processing and optional cross-source federation.
 
-Technology direction: **Rust + Arrow + ADBC/Flight SQL + native analytical
-engines.** Not "a Rust port of eMondrian."
+Technology direction: **Rust + Apache Arrow + ADBC / Arrow Flight SQL + Hybrid Native Pushdown + Embedded DuckDB Lakehouse/Federation Engine.** Not "a Rust port of eMondrian."
 
-The architectural center of the system is the **OLAP IR**, not the MDX parser
-and not the SQL generator. XMLA is the compatibility boundary (it's what lets
-Excel/Power BI talk to us at all); Arrow is the data-plane boundary (it's how
-result sets move internally); the semantic/OLAP IR is what makes this an
-extensible ROLAP platform instead of a bespoke MDX-to-SQL translator.
+The architectural center of the system is the **OLAP IR**, not the MDX/DAX
+parser and not any single SQL generator. XMLA and Arrow Flight SQL are the
+compatibility boundaries; Arrow `RecordBatch` is the data-plane boundary; the
+semantic/OLAP IR (where role/row-level security is always injected first) is
+what allows one governed semantic model to serve Excel, Power BI, and visual
+Studio exploration across ClickHouse, Doris, StarRocks, and Iceberg/Delta
+Lakehouses.
 
-## 2. System topology
+## 2. System topology (V2 Hybrid Architecture)
 
 ```
-┌────────────────────────────────────────────────────────────────────┐
-│ CLIENT LAYER                                                        │
-│  Excel (PivotTable / Analysis Services connector)  │  Power BI      │
-│  ADOMD.NET / OLE DB for OLAP                        │  (XMLA)       │
-└──────────────────────────────┬───────────────────────────────────────┘
-                                │ HTTP/SOAP + XMLA
-                                ▼
-┌────────────────────────────────────────────────────────────────────┐
-│ COMPATIBILITY LAYER — rolap-xmla                                    │
-│  axum + tokio · quick-xml SOAP 1.1/1.2 · Discover/Execute           │
-│  XMLA fault-code mapping (e.g. Unauthorized → credential prompt)    │
-└──────────────────────────────┬───────────────────────────────────────┘
-                                ▼
-┌────────────────────────────────────────────────────────────────────┐
-│ SEMANTIC QUERY ENGINE — rolap-mdx + rolap-ir                        │
-│  MDX lexer (logos) → parser (chumsky) → AST                         │
-│  AST → OLAP IR (CubeScan, MemberSet, CalculatedMember, TopK, …)     │
-│  Security predicate injection happens HERE, before SQL generation   │
-│  OLAP IR → optimized Relational IR (Join, Aggregate, Filter)        │
-└──────────────────────────────┬───────────────────────────────────────┘
-                                ▼
-┌────────────────────────────────────────────────────────────────────┐
-│ SQL COMPILER + CONNECTORS — rolap-sql + rolap-connector              │
-│  Capability-aware dialect compiler (exact distinct count, MV        │
-│  rewrites, etc. differ by backend)                                  │
-│  DatabaseConnector trait, ADBC-first, native/MySQL fallback          │
-└──────────────────────────────┬───────────────────────────────────────┘
-                                ▼
-┌────────────────────────────────────────────────────────────────────┐
-│ RESULT FORMATTER — rolap-xmla                                       │
-│  Cellset materializer (Arrow RecordBatch → axis coordinates)         │
-│  MDDataSet XML encoder                                              │
-└────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│ CLIENT LAYER                                                               │
+│  Excel (XMLA Level 2 MDX)  │  Power BI Track 1: Flight SQL / DirectQuery   │
+│  OlapAssist Studio (Tauri) │  Power BI Track 2: XMLA Level 3 Tabular/DAX   │
+└──────────────┬─────────────────────────────────────────┬───────────────────┘
+               │ HTTP/SOAP + XMLA                        │ gRPC Arrow Flight SQL
+               ▼                                         ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│ COMPATIBILITY LAYER — rolap-xmla · (planned) rolap-dax · rolap-flight      │
+│  axum + tokio · quick-xml SOAP 1.1/1.2 · Discover / Execute / Sessions     │
+│  Flight SQL SQL/Tabular bridge · XMLA fault mapping                        │
+└────────────────────────────────────┬───────────────────────────────────────┘
+                                     ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│ SEMANTIC QUERY ENGINE — rolap-semantic · rolap-mdx · rolap-ir              │
+│  Multi-catalog registry (CatalogRegistry + DatasourceRegistry, ADR-0017)   │
+│  MDX (logos+chumsky) / (planned DAX) → OLAP IR (CubeScan, MemberSet, …)    │
+│  [!] Security predicate injection happens HERE (ADR-0001)                  │
+│  Hybrid Path Router (ADR-0016) + Cost/Cardinality Optimizer                │
+└───────────────┬─────────────────────────────────────────┬──────────────────┘
+                │ Path A: Native Engine Pushdown          │ Path B: Lakehouse & Federation
+                ▼                                         ▼
+┌──────────────────────────────────────┐   ┌─────────────────────────────────┐
+│ SQL COMPILER & NATIVE CONNECTORS     │   │ DUCKDB V2 LAKEHOUSE ENGINE      │
+│  rolap-sql (ClickHouse/Doris/        │   │  Iceberg / Delta / Parquet / S3 │
+│  StarRocks dialects + Capabilities)  │   │  Polaris / Unity / Glue         │
+│  Pooled DatabaseConnector            │   │  Cross-source heterogeneous joins│
+└───────────────┬──────────────────────┘   └──────────────┬──────────────────┘
+                └────────────────────┬────────────────────┘
+                                     ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│ RESULT FORMATTER & CACHE — rolap-xmla · rolap-cache (L0–L3 moka)           │
+│  Cellset materializer (Arrow RecordBatch → axis coordinates & ordinals)    │
+│  L0 schema · L1 members · L2 compiled plans · L3 weighted query results    │
+└────────────────────────────────────────────────────────────────────────────┘
 
         alongside, non-blocking:
-┌────────────────────────────────────────────────────────────────────┐
-│ CONTROL PLANE                                                       │
-│  Metadata store (YAML for GitOps + embedded control-plane DB)      │
-│  rolap-cache: L0 schema · L1 members · L2 compiled plans · L3 results│
-│  rolap-governor: resource pools, timeouts, cardinality caps, cancel  │
-│  rolap-license: Ed25519 entitlement verification                    │
-│  Management UI (React/TS): schema editor, EXPLAIN MDX, live queries  │
-└────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│ CONTROL PLANE & CENTRALIZED AUDIT/OBSERVABILITY (ADR-0019, ADR-0020)       │
+│  Metadata store (GitOps YAML + Turso embedded default / Postgres HA)       │
+│  CentralAuditManager (rolap-audit): query_log + system_events + OTel bridge│
+│  InFlightRegistry + rolap-governor: pools, timeouts, cardinality, cancel   │
+│  rolap-logging: structured daily/size-rotated JSON logs + secret redaction │
+│  OlapAssist Studio (Tauri + Vue 3): Visual Cube Designer, Logs, Console    │
+└────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## 3. Components
 
-### 3.1 `rolap-xmla` — Compatibility layer
-- Exposes `/xmla`, matching eMondrian's URL convention.
-- `axum` + `tokio`; SOAP 1.1/1.2 envelopes parsed with `quick-xml`.
-- Handles `Discover` (cubes, dimensions, hierarchies, levels, members) and
-  `Execute` (MDX queries) methods, plus session headers (BeginSession /
-  EndSession).
-- Maps internal errors to XMLA-compliant SOAP faults, matched to what the
-  Analysis Services client stack expects (e.g. an `Unauthorized` fault should
-  trigger Excel's credential prompt, not a generic error dialog).
-- Text XML first. Binary XML (`ms-binxml`) is a possible later optimization
-  for Power BI, not a v1 requirement.
+### 3.1 `rolap-xmla` (and planned `rolap-dax` / `rolap-flight`) — Compatibility layer
+- Exposes `/xmla` over HTTP/HTTPS (`axum` + `tokio`; SOAP 1.1/1.2 envelopes parsed with `quick-xml`), plus dynamic multi-catalog `Discover` (`DBSCHEMA_CATALOGS`, `MDSCHEMA_*`) and `Execute` routing.
+- Tracks active queries in `InFlightRegistry` keyed by `request_id` (returned in `x-rolap-request-id`) so operators can list and cancel running queries via the control plane.
+- Maps internal errors to XMLA-compliant SOAP faults so Excel/ADOMD.NET triggers credential prompts or clean error dialogs rather than generic failures.
+- **V2 Expansion (ADR-0018):**
+  - *Track 1*: Arrow Flight SQL semantic endpoint for Power BI DirectQuery (`.pbids`/`.mez`) and BI SQL clients, bypassing MDX/XML overhead while honoring the same OLAP IR security predicates.
+  - *Track 2*: XMLA Level 3 Tabular discovery (`TMSCHEMA_*`, CSDL `$metadata`, `ms-binxml` framing) and `rolap-dax` frontend lowering DAX `EVALUATE`/`SUMMARIZECOLUMNS` to `rolap-ir`.
 
 ### 3.2 `rolap-mdx` — MDX lexer/parser
-- No mature MDX crate exists in the Rust ecosystem; this is built in-house.
-- `logos` for lexing, `chumsky` for parser combinators, optionally `rowan`
-  for a lossless tree if we want IDE-grade error recovery in the future.
-- Deliberately does **not** target full MDX. v1 grammar: `SELECT` / `FROM` /
-  `WHERE`, `Members`, `Children`, `CrossJoin`, `Filter`, `Order`, `TopCount`,
-  `NonEmpty`, basic `WITH MEMBER` calculated measures.
-- Grammar coverage is driven by the **compatibility corpus** (real MDX
-  captured from Excel), not by an abstract reading of the MDX spec — see
-  `docs/TESTING.md`.
+- Built in-house with `logos` + `chumsky`.
+- Grammar coverage is corpus-driven (`test-workspace/tests/mdx/`), prioritizing real Excel/BI MDX patterns: `SELECT`/`FROM`/`WHERE`, `Members`, `Children`, `CrossJoin`, `DrilldownLevel`, `Hierarchize`, `AddCalculatedMembers`, `Filter`, `Order`, `TopCount`, `NonEmpty`, `WITH MEMBER`.
+- V2 extends corpus-driven coverage to `HAVING`, `VisualTotals`, `ParallelPeriod`/`YTD`/`PeriodsToDate` time-intelligence, and `WITH SET`.
 
 ### 3.3 `rolap-ir` — OLAP IR / Relational IR (the core)
-This is the piece most early drafts of this design underweighted. Two IR
-layers:
+Two IR layers keep multidimensional semantics separate from SQL generation:
 
-- **OLAP IR**: the multidimensional query as the client meant it —
-  `CubeScan`, `MemberSet`, `CalculatedMember`, `TopK`, slicers, axes.
-- **Relational IR**: the optimized physical plan derived from the OLAP IR —
-  `Join`, `Aggregate`, `Filter` — ready for dialect-specific SQL generation.
+- **OLAP IR**: `CubeScan`, `MemberSet`, `CalculatedMember`, `TopK`, `SecurityFilter`, slicers, axes, and grain metadata.
+- **Relational IR**: logical/physical relational DAG (`Scan`, `Join`, `Aggregate`, `Window`, `Filter`, `Cte`) ready for dialect-specific SQL compilation.
+- **Security & identity invariant (ADR-0001, ADR-0018):** Role-based row-level predicates from `rolap-semantic` are injected into OLAP IR *before* lowering to Relational IR across every protocol (Excel MDX/XMLA, Power BI Flight SQL, DAX/Tabular XMLA, Studio), preventing calculated members or post-aggregation expressions from leaking restricted rows; verified role/tenant identity also keys L1–L3 caches.
+- **Hybrid Path Router (ADR-0016):**
+  - **Path A (Direct Pushdown):** Single-engine OLAP queries on ClickHouse, Doris, or StarRocks compile straight to target dialect SQL (plus optional MV rewrite hints) to preserve MPP execution.
+  - **Path B (DuckDB Lakehouse & Federation):** Queries targeting Iceberg/Delta/Parquet/DuckLake objects, or joining dimensions and facts across separate datasources, route to the embedded DuckDB v2 vectorized execution engine—enforcing source filter/pre-aggregation pushdown, broadcast-only dimension transfers, and `rolap-governor` memory/spill bounds.
 
-Security predicates (row-level access rules from `rolap-semantic`'s role
-definitions) are injected into the **OLAP IR**, before it's lowered to
-Relational IR. This ordering matters: injecting security after lowering, or
-only at the SQL layer, creates a hole where calculated members can
-reconstruct restricted values.
+### 3.4 `rolap-semantic` — Multi-catalog & datasource semantic model
+- Cubes, dimensions, hierarchies, levels, measures (additive & semi-additive), calculated members, explicit grain semantics (handling ClickHouse `ReplacingMergeTree` / Doris `Unique`/`Aggregate` models), explicit relationship cardinality (star, multi-hop snowflake, and M2M bridges), and RBAC/RLS roles.
+- **Multi-Catalog Registry (ADR-0017):** Replaces single-cube / hardcoded `FoodMart` defaults with hot-reloadable `CatalogRegistry` + `DatasourceRegistry`, supporting multiple catalogs and per-cube datasource bindings over YAML GitOps files and control-plane mutations.
 
-We evaluated using `datafusion` as the core planner and rejected it as the
-*primary* planner — multidimensional semantics (grain, hierarchy navigation,
-member security) don't map cleanly onto a relational optimizer. DataFusion
-may still be used *optionally* as an execution engine for DuckDB-backed
-deployments or for federated queries.
+### 3.5 `rolap-sql` — Capability-aware SQL compiler
+- Lowers Relational IR → dialect-specific SQL checked against `rolap-connector::Capabilities` (`count_distinct_exact`, `supports_cte`, `supports_window_functions`, `supports_rollup_grouping_sets`, `supports_query_comment_tags`, `supports_kill_query`, `supports_materialized_views`).
+- ClickHouse, Doris, StarRocks, and DuckDB are never treated as identical SQL targets.
+- Exposed via `EXPLAIN MDX` in CLI, control plane, and OlapAssist Studio.
 
-### 3.4 `rolap-semantic` — Schema / semantic metadata
-- Cubes, dimensions, hierarchies, levels, measures, calculated members,
-  relationships, roles/RBAC.
-- Explicit **grain semantics** per fact table/measure (what a row represents)
-  rather than inferring it, since ClickHouse/Doris table engines
-  (MergeTree/ReplacingMergeTree, Unique/Duplicate/Aggregate models) affect
-  what aggregation is even valid.
-- Explicit **relationship metadata** (fan-out risk, cardinality) between
-  dimensions and facts — needed because columnar engines don't have the
-  foreign-key/join guardrails a traditional RDBMS gives you for free.
-- Source of truth: YAML files, designed for GitOps (schema-as-code, PR
-  review, versioned). A runtime API layer sits on top for the Management
-  UI and for dynamic role/user management and query logging — YAML is not
-  asked to double as a live database. That runtime store is **embedded
-  Turso by default** (single-node, no server process — see
-  `docs/OBSERVABILITY.md §2`) with **Postgres as the documented upgrade
-  path for multi-node HA** (Business/Enterprise), via the same
-  `rolap-audit::QueryLogSink` trait either way.
+### 3.6 `rolap-connector` — Pooled database & lakehouse connectors
+- `DatabaseConnector` trait with async execution, arrow `RecordBatch` streaming, health/schema introspection, and cooperative/server-side query cancellation (`cancel(request_id)`).
 
-### 3.5 `rolap-sql` — SQL compiler
-- Relational IR → dialect-specific SQL.
-- Capability-aware: checks what the target backend can actually do (exact
-  `COUNT(DISTINCT ...)`, materialized-view query rewriting, approximate
-  aggregation functions, etc.) before emitting SQL — ClickHouse and Doris are
-  **not** treated as interchangeable SQL targets.
-- Exposed via `rolap explain` / `EXPLAIN MDX` in the CLI and UI, so users can
-  see the generated SQL for any MDX query without executing it.
+| Engine | Primary Protocol | Fallback / Notes | V2 Role |
+|---|---|---|---|
+| **ClickHouse** | ADBC (`adbc_clickhouse`) / Pooled `clickhouse-arrow` | HTTP JSON/RowBinary | Production OLAP target (pooled client reuse; `KILL QUERY` on `rolap_request_id` comment/query_id) |
+| **Apache Doris** | Arrow Flight SQL (`arrow-flight`) | MySQL protocol (`mysql_async`/`sqlx`) | Production OLAP & lakehouse-catalog target |
+| **StarRocks** | Arrow Flight SQL (`arrow-flight`) | MySQL protocol | Production OLAP & Iceberg/Hive catalog target |
+| **DuckDB v2 (Hybrid)** | Embedded Arrow/C++ connection pool + Lakehouse extensions (`iceberg`, `delta`, `httpfs`, `ducklake`) | — | **Promoted (ADR-0016):** Lakehouse direct-query, cross-source federation, local analytical cubes, plus CI test oracle |
 
-### 3.6 `rolap-connector` — Database connectors
-- `DatabaseConnector` trait, implemented per backend.
-- **ADBC-first**: prefer Arrow Database Connectivity / Arrow Flight SQL where
-  available, since it gives a consistent columnar `RecordBatch` interface
-  across backends and avoids a zoo of bespoke drivers.
-- Fallback to native/protocol-specific drivers where ADBC support is
-  immature:
-
-  | Database | Primary | Fallback | Role |
-  |---|---|---|---|
-  | ClickHouse | ADBC (`adbc_clickhouse`) | native `clickhouse-arrow` | v1 production target |
-  | Apache Doris | Arrow Flight SQL / ADBC | MySQL protocol (`sqlx`/`mysql_async`) | Phase 4 production target |
-  | StarRocks | Arrow Flight SQL / ADBC | MySQL protocol | Post-v1 production target |
-  | DuckDB | Embedded / ADBC | — | **CI/test-only** second backend (see `docs/TESTING.md`) — validates the connector/SQL-compiler abstraction cheaply, since it needs no server process. Not a supported deployment target unless a later decision promotes it. |
-
-  Doris's Flight SQL support is documented upstream as experimental, so the
-  MySQL-protocol fallback is not optional — it's the safety net until that
-  matures.
-- We explicitly do **not** promise "zero-copy end-to-end." Arrow buys
-  zero-copy *within* the connector/formatter boundary, not across the whole
-  request lifecycle (SOAP/XML parsing and MDDataSet encoding are not
-  zero-copy today).
+- Lakehouse catalog integration (Apache Polaris / Iceberg REST, Databricks Unity Catalog, AWS Glue) binds external tables cleanly into `DatasourceConfig` and `SchemaIntrospector`.
 
 ### 3.7 Result formatter (`rolap-xmla`)
-- Cellset materializer: reconstructs multidimensional axis coordinates and
-  cell intersections from the (relational, tabular) Arrow result.
-- MDDataSet encoder: the strict XML shape Excel/Power BI expect. This is
-  harder than it looks — axis tuples, cell ordinals, and `NON EMPTY`
-  semantics all have to match what SSAS/eMondrian actually emit, which is
-  why this is corpus-tested against captured eMondrian responses, not just
-  schema-validated against the XMLA spec.
+- Cellset materializer reconstructs multidimensional axis tuples (with distinct-tuple deduplication and mixed-radix cell ordinals where axis 0 varies fastest) from Arrow `RecordBatch` streams.
+- `MDDataSet` encoder matches captured eMondrian wire contracts.
 
-### 3.8 Control plane
-- **Caching (`rolap-cache`, `moka`)**, four levels:
-  - L0 — process-local schema/metadata cache
-  - L1 — dimension member cache
-  - L2 — compiled query plan cache
-  - L3 — optional full query result cache
-- **Query governance (`rolap-governor`)**: per-tenant/per-cube resource
-  pools, max execution time, max crossjoin cardinality, cancellation tokens.
-  This exists because ROLAP means every query can hit the warehouse directly
-  — there's no cube to fall back on if someone writes a pathological
-  crossjoin.
-- **Licensing (`rolap-license`)**: see `docs/LICENSING.md`. Community tier
-  ships the full query engine unrestricted; paid tiers gate operational
-  features (HA, SSO, advanced RLS, audit logging), verified via a locally
-  checked Ed25519-signed entitlement token — works fully offline/air-gapped.
-- **Management UI (`rolap-ui`)**: React/TypeScript. Schema editor, MDX
-  tester with `EXPLAIN MDX`, live query monitor. Deliberately **not** a
-  Phase-4 afterthought — schema authoring is a core adoption blocker if it's
-  YAML-only for non-engineers, so a minimal version ships earlier than the
-  original draft planned.
+### 3.8 Control plane, caching, & Centralized Log/Audit Manager
+- **Caching (`rolap-cache`, `moka`):** Active four-tier cache with byte-budget weigher, TTL, hit/miss/eviction metrics, and surgical catalog/cube invalidation on schema reload:
+  - **L0**: parsed schema & catalog registry cache
+  - **L1**: dimension member / hierarchy browse cache
+  - **L2**: compiled Relational IR & SQL plan cache
+  - **L3**: bounded query result (`CachedQueryResult`) cache
+- **Query governance (`rolap-governor`):** Per-tenant/per-cube concurrency pools, execution timeouts, crossjoin cardinality caps, and cooperative cancellation integrated with `InFlightRegistry`.
+- **Centralized Log & Audit Manager (ADR-0019):**
+  - **`rolap-logging`**: Structured JSON logs with daily + opt-in size rotation (`app.log` desktop, `rolap-server.log` server) and in-place secret redaction (`redact_secret`, `redact_connection_string`).
+  - **`rolap-audit` (`CentralAuditManager`)**: Unified facade over `QueryLogSink` (`query_log`) and `EventLogSink` (`system_events` covering schema reloads, validation failures, catalog updates, query cancellations, cache invalidations, and purges), defaulting to embedded **Turso** and upgradeable to **Postgres** for HA.
+  - **SQL `request_id` Tagging:** Configurable policy attaches `/* rolap_request_id=<uuid> */` before backend execution while keeping UI-displayed compiled SQL clean or normalized.
+  - **Control Plane Endpoints (`/server/*`, `/schema/*`, `/logs/*`, `/queries/*`, `/cache/*`):** Capability-advertised HTTP API behind auth/TLS (ADR-0011, ADR-0013).
+- **Licensing (`rolap-license`):** Community tier ships the core engine, multi-catalog XMLA/Flight SQL, and DuckDB Lakehouse unrestricted; paid Enterprise tiers gate HA Postgres clustering, SSO/OIDC federation, compliance retention exports, and multi-tenant SLA pools via offline Ed25519 tokens.
 
 ### 3.9 `rolap-cli`
-Treated as a first-class product surface (in the spirit of `rpk` for
-Redpanda), not a thin wrapper over REST. See `docs/CLI.md` for the full
-command tree (`init`, `install`, `migrate`, `schema`, `cube`, `datasource`,
-`user`/`role`, `query`, `explain`, `license`, `cluster`, `backup`, `doctor`).
+First-class CLI (`init`, `check-config`, `run`, `migrate`, `schema`, `cube`, `datasource`, `user`/`role`, `query`, `explain`, `logs`, `license`, `backup`, `doctor`) sharing core crates with `rolap-server`.
 
 ### 3.10 `rolap-desktop` — OlapAssist Studio
+Tauri 2 desktop workbench (ADR-0006, ADR-0008): Vue 3 + Vite + Pinia + Tailwind 4 + TanStack Table + Monaco Editor + `VueFlow` (Visual Designer, ADR-0020).
 
-Tauri 2 desktop app (ADR-0006). Vue 3 + Vite + Pinia frontend, Rust/Tauri
-backend.
+- **Backend (`crates/rolap-desktop/src/`):** `config.rs` (multi-profile `OlapAssist.yaml`), `credentials.rs` (OS keychain, ADR-0014), `tls.rs` (SHA-256 pinning, ADR-0015), `connect.rs`, `fault.rs`, `xmla.rs`, `commands/` (XMLA, control plane, audit/event manager, cache stats, query cancel, BI `.odc`/`.pbids` generator).
+- **Frontend (`crates/rolap-desktop/apps/desktop/src/`):**
+  - **Dashboard (`Index.vue`)**: Live server version, active databases/catalogs, cache health, recent query telemetry, and quick links to Query / Designer / Logs.
+  - **Schema & Visual Cube Designer (ADR-0020)**: Bidirectional `VueFlow` star/snowflake canvas + table introspector ↔ YAML Monaco editor with instant validate/publish + Excel `.odc` / Power BI `.pbids` export.
+  - **Data Explorer & Query Console**: Drag/drop cube browser + pivot/filter builder generating live MDX, `EXPLAIN MDX` IR/SQL inspector, and virtualized Pivot Matrix / Table results grid.
+  - **Centralized Audit & Logs (`Logs.vue` + `auditManager.ts`)**: Correlated `App Log`, `Server Log`, `Query Log`, and `System Events` views with `request_id` cross-filtering, in-flight query cancel, and retention cleanup.
 
-**Frontend** (`crates/rolap-desktop/apps/desktop/`):
+## 4. Compatibility & Evolution Roadmap
 
-| Layer | Technology | Purpose |
-|-------|-----------|---------|
-| Routing | Vue Router 4 (hash) | Six views: Dashboard, Connections, Schema, Query, XMLA, Settings |
-| State | Pinia | `server`, `query`, `schema` stores |
-| Data grid | TanStack Vue Table | Sortable/paginated results grid |
-| Code editor | Monaco Editor (`@monaco-editor/loader`) | MDX + YAML with syntax highlighting |
-| Schema tree | Recursive Vue component | YAML outline (cube/dim/hierarchy/level/measure) |
-| Forms | vee-validate + Zod | Connection form validation |
-| Notifications | vue-sonner | Toast notifications |
-| Clipboard | `useClipboard` composable | Copy query results, schema content |
+1. **Level 1 — XMLA Protocol:** Standard SOAP `Discover`/`Execute`/Sessions (`[x]`).
+2. **Level 2 — Multidimensional (Excel PivotTables):** Corpus-tested MDDataSet cellset parity (`[x]`).
+3. **V2 Platform Core (P0–P2):** Centralized Log & Audit Manager, real L0–L3 cache, pooled connectors, Multi-Catalog Registry, Doris/StarRocks dialects, DuckDB v2 Lakehouse/Federation, Visual Cube Designer (`[ ] / [~]`).
+4. **Level 3 & Flight SQL (Power BI Dual-Track, P3):** Arrow Flight SQL DirectQuery + `.pbids`/`.mez`, plus XMLA Tabular (`TMSCHEMA_*`/`ms-binxml`) + `rolap-dax` (`[ ]`).
 
-**Backend** (`crates/rolap-desktop/src/`):
-
-| Module | Purpose |
-|--------|---------|
-| `config.rs` | `OlapAssist.yaml` loader (databases + `server.url`) |
-| `xmla.rs` | SOAP client: `execute_mdx`, `xmla_discover`, MDDataSet parser |
-| `commands/mod.rs` | Tauri commands (health, schema, DB CRUD, execute, discover) |
-| `ipc.rs` | Management IPC client (Unix socket / TCP loopback) |
-| `mgmt.rs` | Management IPC server (local stub) |
-
-**Key design decisions:**
-- Desktop talks to the server's public `/xmla` HTTP endpoint (not a private IPC) — enables remote OlapAssistServer support via `server.url` in OlapAssist.yaml.
-- `reqwest::Client::builder().no_proxy()` — required on this host (proxy intercepts localhost).
-- MDDataSet parsing: Axis0 = columns, Axis1 = rows, cell ordinals row-major with Axis0 fastest.
-
-## 4. Compatibility strategy
-
-XMLA-compliance is **not** the same thing as Power BI-compatibility, and Excel
-and Power BI are treated as two separate compatibility milestones, not one:
-
-- **Level 1 — XMLA protocol.** `Discover`/`Execute` over SOAP, generically
-  correct per the XMLA spec.
-- **Level 2 — Multidimensional (SSAS Multidimensional) compatibility.** What
-  eMondrian targets; this is what Excel PivotTables actually exercise.
-- **Level 3 — Tabular Analysis Services compatibility.** What Power BI's XMLA
-  endpoint and DAX-based tooling expect. Out of scope for v1.
-
-**Excel is the v1 target.** Power BI is a separate, later milestone — its
-compatibility surface (including DAX expectations) is broad enough that
-bundling it into v1 risks the same trap as promising full MDX: months of work
-against a moving, partially-documented target.
-
-The correct build order is:
-
-```
-① Compatibility research (capture real Excel↔eMondrian traffic)
-② Semantic model
-③ OLAP IR
-④ ClickHouse MVP (Excel PivotTable, end-to-end, live)
-⑤ Doris
-⑥ Power BI (separate milestone, not part of v1)
-```
-
-## 5. Explicit non-goals for v1
-
-Full MDX surface, DAX, Power BI authoring mode, XMLA write/processing, TMSL,
-partitions, arbitrary MDX scripting, complex named sets. See
-`docs/SPEC.md#non-goals-for-v1` for the authoritative list.
-
-## 6. Key risks
+## 5. Key risks
 
 | Risk | Mitigation |
 |---|---|
-| MDX grammar scope creep | Corpus-driven grammar, not spec-driven; ship v1 grammar subset only |
-| Excel behavior ≠ XMLA spec | Golden-file test against real captured Excel↔eMondrian traffic |
-| Doris Flight SQL immaturity | MySQL-protocol connector as mandatory fallback, not an afterthought |
-| Security bypass via calculated members | Predicate injection at OLAP IR level, before SQL lowering |
-| Unbounded ROLAP query cost | Query governor (cardinality caps, timeouts, cancellation) ships in v1, not deferred to "production hardening" |
-| ClickHouse/Doris treated as interchangeable | Capability-aware SQL compiler per backend, tested per backend |
+| MDX/DAX grammar scope creep | Corpus-driven grammar tested against golden XMLA/Flight responses |
+| Cross-engine SQL semantic drift | Capability-gated SQL compiler + parity test suite across ClickHouse, Doris, StarRocks, and DuckDB |
+| DuckDB cross-source federation OOM on huge tables | Push down filters/aggregations to Path A engine whenever possible; enforce governor spill/memory limits and streaming batches |
+| Security bypass via calculated members or DirectQuery | Mandatory predicate injection in `rolap-ir` (ADR-0001) for every frontend (MDX, DAX, Flight SQL) |
+| Stale cache after schema edit or lakehouse snapshot update | Explicit L0–L3 invalidation hooks on `/schema/reload` & catalog changes, plus short configurable TTLs |
+| Multi-server / enterprise auth leakage | Credential redaction (`rolap-logging`), OS keychain storage, TLS pinning, and audit logging on every mutation |

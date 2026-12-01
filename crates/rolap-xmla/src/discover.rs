@@ -114,96 +114,91 @@ fn schema_only(request_type: &str) -> Option<&'static str> {
 }
 
 /// Build the rowset XML (inner `<root>` content) for `request_type`,
-/// restricted by `restrictions` (name/value pairs).
+/// restricted by `restrictions` (name/value pairs), serving the single
+/// default `"FoodMart"` catalog.
 pub async fn rowset(
     model: &SemanticModel,
     connector: &dyn DatabaseConnector,
     request_type: &str,
     restrictions: &[(&str, &str)],
 ) -> Result<String, DiscoverError> {
+    rowset_with_catalogs(model, &[CATALOG_NAME], connector, request_type, restrictions).await
+}
+
+/// Build the rowset XML for `request_type` against a caller-supplied list of
+/// active catalogs (ADR-0017 multi-catalog support).
+pub async fn rowset_with_catalogs(
+    model: &SemanticModel,
+    catalogs: &[&str],
+    connector: &dyn DatabaseConnector,
+    request_type: &str,
+    restrictions: &[(&str, &str)],
+) -> Result<String, DiscoverError> {
+    let mut effective_catalogs: Vec<&str> = catalogs
+        .iter()
+        .copied()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if effective_catalogs.is_empty() {
+        effective_catalogs.push(CATALOG_NAME);
+    }
+    let primary_catalog = effective_catalogs[0];
+
     // These two describe the server, not a cube, so they are answered before any
     // cube is resolved. Excel sends DISCOVER_PROPERTIES first on every
     // connection; rejecting it there aborted the whole connection.
     if request_type == "DISCOVER_PROPERTIES" {
-        // MSOLAP uses this rowset to confirm a connection string's `Catalog`
-        // exists: right after `BeginSession` it asks for `Catalog` by name and
-        // tears the session down unless a row comes back. Answering with an
-        // empty rowset -- the previous behaviour -- made every Excel connection
-        // fail with "Either the user does not have access to the 'FoodMart'
-        // catalog, or the catalog does not exist", even though nothing was
-        // wrong with the catalog or the credentials.
-        //
-        // The shape follows the eMondrian oracle exactly (captured from
-        // `test-workspace/scripts/discover-probe.ps1`): a flat row of
-        // `PropertyName` / `PropertyDescription` / `PropertyType` /
-        // `PropertyAccessType` / `IsRequired` / `Value`. The earlier nested
-        // `PropertyList`/`Property` shape was invented, and MSOLAP rejected it
-        // as "Unrecognized XSD type".
-        // MSOLAP asks for several properties in one call -- a captured Excel
-        // handshake requests `DbpropMsmdSubqueries`, `DbpropMsmdOptimizeResponse`,
-        // `DbpropMsmdActivityID`, `DbpropMsmdCurrentActivityID` and
-        // `ApplicationContext` together. Every one of those restrictions is now
-        // read (see `extract_restrictions`), so the answer must cover all of
-        // them: answering with only the first leaves the client without the
-        // `Catalog` row it uses to decide the catalog exists, and the connection
-        // dies before the schema walk starts.
         let wanted: Vec<&str> = restrictions
             .iter()
             .filter(|(k, _)| *k == "PropertyName")
             .map(|(_, v)| *v)
             .filter(|v| !v.is_empty())
             .collect();
-        return Ok(root(PROPERTIES_XSD, properties_rows(&wanted)));
+        return Ok(root(
+            PROPERTIES_XSD,
+            properties_rows(&wanted, primary_catalog),
+        ));
     }
     if request_type == "DISCOVER_DATASOURCES" {
-        // The catalog name is a fixed part of this deployment, matching what
-        // the MDSCHEMA_* rowsets already report.
-        return Ok(root(DATASOURCES_XSD, datastores_rows(CATALOG_NAME)));
+        let rows: String = effective_catalogs
+            .iter()
+            .map(|cat| datastores_rows(cat))
+            .collect();
+        return Ok(root(DATASOURCES_XSD, rows));
     }
     if request_type == "MDSCHEMA_CATALOGS" {
-        // The XMLA-spec rowset behind Excel's database dropdown. One catalog
-        // per deployment, same name the MDSCHEMA_* rowsets report; a
-        // CATALOG_NAME restriction that names a different catalog correctly
-        // yields an empty rowset rather than the name being ignored.
-        if restrictions
+        let filter_cat = restrictions
             .iter()
-            .any(|(k, v)| *k == "CATALOG_NAME" && *v != CATALOG_NAME)
-        {
-            return Ok(root(CATALOGS_XSD, String::new()));
-        }
-        return Ok(root(CATALOGS_XSD, catalogs_rows(CATALOG_NAME)));
+            .find(|(k, _)| *k == "CATALOG_NAME")
+            .map(|(_, v)| *v);
+        let rows: String = effective_catalogs
+            .iter()
+            .copied()
+            .filter(|cat| filter_cat.is_none_or(|f| f == *cat))
+            .map(catalogs_rows)
+            .collect();
+        return Ok(root(CATALOGS_XSD, rows));
     }
     if request_type == "DBSCHEMA_CATALOGS" {
-        // The OLE DB name for the same list, and the one `DISCOVER_SCHEMA_ROWSETS`
-        // actually advertises. The oracle answers it with the catalog row, so an
-        // empty answer here is a difference a client can see: it is what leaves a
-        // database dropdown blank even after `MDSCHEMA_CATALOGS` is right.
-        if restrictions
+        let filter_cat = restrictions
             .iter()
-            .any(|(k, v)| *k == "CATALOG_NAME" && *v != CATALOG_NAME)
-        {
-            return Ok(root(&db_schema_catalogs_xsd(), String::new()));
-        }
-        return Ok(root(&db_schema_catalogs_xsd(), db_schema_catalogs_rows()));
+            .find(|(k, _)| *k == "CATALOG_NAME")
+            .map(|(_, v)| *v);
+        let rows: String = effective_catalogs
+            .iter()
+            .copied()
+            .filter(|cat| filter_cat.is_none_or(|f| f == *cat))
+            .map(db_schema_catalogs_rows_for)
+            .collect();
+        return Ok(root(&db_schema_catalogs_xsd(), rows));
     }
     if request_type == "DISCOVER_SCHEMA_ROWSETS" {
-        // The spec's "what rowsets do you support" rowset. Excel sends it
-        // during the wizard to work out which schema calls are worth making;
-        // a fault here reads as "this server supports nothing" and the
-        // wizard stops right after the database list.
         return Ok(root(SCHEMA_ROWSETS_XSD, schema_rowsets_rows()));
     }
     if request_type == "DISCOVER_LITERALS" {
-        // Identifier quoting rules. Not cube-scoped: they describe how this
-        // server reads MDX, which does not change per cube.
         return Ok(root(LITERALS_XSD, literals_rows()));
     }
-    // The rowsets this server serves without cube data. Answered *before* the
-    // restriction gate below, because a client sends them with the restriction
-    // names it read off `DISCOVER_SCHEMA_ROWSETS` (TABLE_NAME, Keyword,
-    // COORDINATE, ...), and an empty rowset is empty whatever narrows it --
-    // refusing the restriction would answer a rowset we just advertised with a
-    // fault, which is what ends the connection.
     if let Some(xsd) = empty_rowset_schema(request_type) {
         return Ok(root(&xsd, String::new()));
     }
@@ -211,14 +206,8 @@ pub async fn rowset(
         .iter()
         .find(|(k, _)| *k == "CUBE_NAME")
         .map(|(_, v)| v.to_string());
-    // `CATALOG_NAME` is the restriction Excel uses on every cube-scoped
-    // rowset once the user picks a database in the connection wizard
-    // (database list -> cube list), and it is the spec's primary
-    // restriction alongside `CUBE_NAME`. This server serves exactly one
-    // catalog, so a different name matches nothing - an empty rowset, not
-    // an error, is what the spec prescribes.
     if let Some((_, catalog)) = restrictions.iter().find(|(k, _)| *k == "CATALOG_NAME") {
-        if *catalog != CATALOG_NAME {
+        if !effective_catalogs.contains(catalog) {
             let schema = schema_only(request_type)
                 .ok_or_else(|| DiscoverError::UnknownRequestType(request_type.to_string()))?;
             return Ok(root(schema, String::new()));
@@ -305,19 +294,29 @@ pub async fn rowset(
             .first()
             .ok_or_else(|| DiscoverError::UnknownRequestType("no cubes in model".to_string()))?,
     };
+    let active_catalog = restrictions
+        .iter()
+        .find(|(k, _)| *k == "CATALOG_NAME")
+        .map(|(_, v)| *v)
+        .or_else(|| cube.catalog.as_deref())
+        .unwrap_or(primary_catalog);
     let mut out = String::new();
     out.push_str("<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:rowset\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:EX=\"urn:schemas-microsoft-com:xml-analysis:exception\">\n");
     match request_type {
-        "MDSCHEMA_CUBES" => cubes(&mut out, cube),
-        "MDSCHEMA_MEASURES" => measures(&mut out, cube),
-        "MDSCHEMA_DIMENSIONS" => dimensions(&mut out, cube),
-        "MDSCHEMA_HIERARCHIES" => hierarchies(&mut out, cube),
-        "MDSCHEMA_LEVELS" => levels(&mut out, cube),
-        "MDSCHEMA_MEMBERS" => members(&mut out, cube, restrictions, connector).await?,
+        "MDSCHEMA_CUBES" => cubes(&mut out, cube, active_catalog),
+        "MDSCHEMA_MEASURES" => measures(&mut out, cube, active_catalog),
+        "MDSCHEMA_DIMENSIONS" => dimensions(&mut out, cube, active_catalog),
+        "MDSCHEMA_HIERARCHIES" => hierarchies(&mut out, cube, active_catalog),
+        "MDSCHEMA_LEVELS" => levels(&mut out, cube, active_catalog),
+        "MDSCHEMA_MEMBERS" => {
+            members(&mut out, cube, active_catalog, restrictions, connector).await?
+        }
         "MDSCHEMA_PROPERTIES" => member_properties(&mut out, restrictions),
         "MDSCHEMA_SETS" => sets(&mut out, cube),
-        "MDSCHEMA_MEASUREGROUPS" => measure_groups(&mut out, cube),
-        "MDSCHEMA_MEASUREGROUP_DIMENSIONS" => measure_group_dimensions(&mut out, cube),
+        "MDSCHEMA_MEASUREGROUPS" => measure_groups(&mut out, cube, active_catalog),
+        "MDSCHEMA_MEASUREGROUP_DIMENSIONS" => {
+            measure_group_dimensions(&mut out, cube, active_catalog)
+        }
         other => return Err(DiscoverError::UnknownRequestType(other.to_string())),
     }
     out.push_str("</root>");
@@ -362,28 +361,16 @@ const PROPERTIES_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XM
 "#;
 
 /// One `DISCOVER_PROPERTIES` row: name, type, access, required, value.
-type PropertyRow = (&'static str, &'static str, &'static str, bool, &'static str);
+type PropertyRow<'a> = (&'static str, &'static str, &'static str, bool, &'a str);
 
-/// The session properties this server reports, in the oracle's order.
-///
-/// Deliberately *not* eMondrian's full list: it advertises
-/// `ProviderName="Mondrian XML for Analysis Provider"`, its own version, and
-/// a `Password` property. Reporting those would be a lie about this server,
-/// and a client that trusts them would be relying on a Mondrian internal. What
-/// a client actually needs to proceed is here: the catalog name, the formats
-/// the server emits, and its MDX/subquery capability.
-///
-/// `DbpropMsmdSubqueries = 1` is the one value that is *not* ours to choose:
-/// MSOLAP asks for it by name and the oracle answers `1`, so anything else
-/// makes the provider think subqueries are unsupported.
-fn properties_rows(wanted: &[&str]) -> String {
-    let rows: &[PropertyRow] = &[
+fn properties_rows(wanted: &[&str], primary_catalog: &str) -> String {
+    let rows: &[PropertyRow<'_>] = &[
         (
             "Catalog",
             "The catalog (Analysis Services database) this session queries.",
             "string",
             false,
-            CATALOG_NAME,
+            primary_catalog,
         ),
         (
             "DataSourceInfo",
@@ -582,10 +569,10 @@ fn db_schema_catalogs_xsd() -> String {
 /// `ROLES` is required by the oracle's schema and is emitted empty rather than
 /// omitted -- an empty string is a legal `xsd:string`, where an absent required
 /// column would make the rowset unparseable.
-fn db_schema_catalogs_rows() -> String {
+fn db_schema_catalogs_rows_for(catalog: &str) -> String {
     let mut out = String::new();
     row_open(&mut out);
-    field(&mut out, "CATALOG_NAME", CATALOG_NAME);
+    field(&mut out, "CATALOG_NAME", catalog);
     field(&mut out, "DESCRIPTION", "rolap-server catalog");
     field_opt(&mut out, "ROLES", Some(""));
     out.push_str("</row>\n");
@@ -1152,11 +1139,11 @@ const MEASUREGROUPS_XSD: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001
 </xsd:schema>
 "#;
 
-fn measure_groups(out: &mut String, cube: &Cube) {
+fn measure_groups(out: &mut String, cube: &Cube, catalog: &str) {
     out.push_str(MEASUREGROUPS_XSD);
     row_open(out);
-    field(out, "CATALOG_NAME", CATALOG_NAME);
-    field(out, "SCHEMA_NAME", CATALOG_NAME);
+    field(out, "CATALOG_NAME", catalog);
+    field(out, "SCHEMA_NAME", catalog);
     field(out, "CUBE_NAME", &cube.name);
     field(out, "MEASUREGROUP_NAME", &cube.name);
     field_opt(out, "DESCRIPTION", None);
@@ -1167,14 +1154,7 @@ fn measure_groups(out: &mut String, cube: &Cube) {
 
 /// `MDSCHEMA_MEASUREGROUP_DIMENSIONS`: which dimensions this cube's measure
 /// group relates to.
-///
-/// This is the one rowset on the Excel pivot path that we can answer with real
-/// content without a live query: a dimension's membership of the measure group
-/// is schema, not data. The `*_CARDINALITY` values are the OLE DB vocabulary
-/// (not counts): `ONE` is the measure group's relationship to the dimension
-/// (many fact rows per dimension member), `MANY` is the dimension's own
-/// cardinality class, which for these shared user dimensions is "many".
-fn measure_group_dimensions(out: &mut String, cube: &Cube) {
+fn measure_group_dimensions(out: &mut String, cube: &Cube, catalog: &str) {
     out.push_str(&build_xsd(&[
         ("CATALOG_NAME", "string"),
         ("SCHEMA_NAME", "string"),
@@ -1190,8 +1170,8 @@ fn measure_group_dimensions(out: &mut String, cube: &Cube) {
     ]));
     let dimension = |out: &mut String, unique_name: &str, fact: bool| {
         row_open(out);
-        field(out, "CATALOG_NAME", CATALOG_NAME);
-        field(out, "SCHEMA_NAME", CATALOG_NAME);
+        field(out, "CATALOG_NAME", catalog);
+        field(out, "SCHEMA_NAME", catalog);
         field(out, "CUBE_NAME", &cube.name);
         field(out, "MEASUREGROUP_NAME", &cube.name);
         field(out, "MEASUREGROUP_CARDINALITY", "ONE");
@@ -1553,11 +1533,11 @@ fn field_opt(out: &mut String, name: &str, value: Option<&str>) {
     }
 }
 
-fn cubes(out: &mut String, cube: &Cube) {
+fn cubes(out: &mut String, cube: &Cube, catalog: &str) {
     out.push_str(CUBES_XSD);
     row_open(out);
-    field(out, "CATALOG_NAME", "FoodMart");
-    field(out, "SCHEMA_NAME", "FoodMart");
+    field(out, "CATALOG_NAME", catalog);
+    field(out, "SCHEMA_NAME", catalog);
     field(out, "CUBE_NAME", &cube.name);
     field(out, "CUBE_TYPE", "CUBE");
     field_opt(out, "DESCRIPTION", cube.description.as_deref());
@@ -1570,12 +1550,12 @@ fn cubes(out: &mut String, cube: &Cube) {
     out.push_str("</row>\n");
 }
 
-fn measures(out: &mut String, cube: &Cube) {
+fn measures(out: &mut String, cube: &Cube, catalog: &str) {
     out.push_str(MEASURES_XSD);
     for m in &cube.measures {
         row_open(out);
-        field(out, "CATALOG_NAME", "FoodMart");
-        field(out, "SCHEMA_NAME", "FoodMart");
+        field(out, "CATALOG_NAME", catalog);
+        field(out, "SCHEMA_NAME", catalog);
         field(out, "CUBE_NAME", &cube.name);
         field(out, "MEASURE_NAME", &m.name);
         field(
@@ -1602,13 +1582,13 @@ fn measures(out: &mut String, cube: &Cube) {
     }
 }
 
-fn dimensions(out: &mut String, cube: &Cube) {
+fn dimensions(out: &mut String, cube: &Cube, catalog: &str) {
     out.push_str(DIMENSIONS_XSD);
     let mut ordinal = 0u32;
     // Measures dimension first (eMondrian convention: ordinal 0).
     row_open(out);
-    field(out, "CATALOG_NAME", "FoodMart");
-    field(out, "SCHEMA_NAME", "FoodMart");
+    field(out, "CATALOG_NAME", catalog);
+    field(out, "SCHEMA_NAME", catalog);
     field(out, "CUBE_NAME", &cube.name);
     field(out, "DIMENSION_NAME", "Measures");
     field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
@@ -1627,17 +1607,13 @@ fn dimensions(out: &mut String, cube: &Cube) {
     field(out, "IS_VIRTUAL", "false");
     field(out, "IS_READWRITE", "false");
     field(out, "DIMENSION_UNIQUE_SETTINGS", "0");
-    // `DIMENSION_IS_VISIBLE` is `xsd:boolean`: `<DIMENSION_IS_VISIBLE/>` is
-    // schema-invalid, and MSOLAP aborts the metadata read there. The two
-    // remaining optional elements are omitted rather than emitted empty, which
-    // is what the eMondrian oracle does.
     field(out, "DIMENSION_IS_VISIBLE", "true");
     out.push_str("</row>\n");
     for d in &cube.dimensions {
         ordinal += 1;
         row_open(out);
-        field(out, "CATALOG_NAME", "FoodMart");
-        field(out, "SCHEMA_NAME", "FoodMart");
+        field(out, "CATALOG_NAME", catalog);
+        field(out, "SCHEMA_NAME", catalog);
         field(out, "CUBE_NAME", &cube.name);
         field(out, "DIMENSION_NAME", &d.name);
         field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", d.name));
@@ -1683,16 +1659,12 @@ fn hierarchy_unique_name(dimension: &str, hierarchy: &str, index: usize) -> Stri
 /// cellset cannot drift apart: MSOLAP joins a member to its hierarchy by unique
 /// name, so `[Product].[All Products]` in one answer and `[Product].[All
 /// Product]` in another reads as "the dimension has no members".
-fn hierarchies(out: &mut String, cube: &Cube) {
+fn hierarchies(out: &mut String, cube: &Cube, catalog: &str) {
     out.push_str(HIERARCHIES_XSD);
 
-    // Measures hierarchy first (eMondrian ordinal 0, HIERARCHY_ORIGIN 6). MSOLAP
-    // builds the Measures folder from this row plus its MDSCHEMA_LEVELS row; the
-    // oracle serves both, and without them the measures dimension has no
-    // hierarchy to hang off.
     row_open(out);
-    field(out, "CATALOG_NAME", "FoodMart");
-    field(out, "SCHEMA_NAME", "FoodMart");
+    field(out, "CATALOG_NAME", catalog);
+    field(out, "SCHEMA_NAME", catalog);
     field(out, "CUBE_NAME", &cube.name);
     field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
     field(out, "HIERARCHY_NAME", "Measures");
@@ -1732,18 +1704,14 @@ fn hierarchies(out: &mut String, cube: &Cube) {
             let unique = hierarchy_unique_name(&d.name, &h.name, index);
             let all_member = format!("[{}].[{}]", d.name, d.all_member_name());
             row_open(out);
-            field(out, "CATALOG_NAME", "FoodMart");
-            field(out, "SCHEMA_NAME", "FoodMart");
+            field(out, "CATALOG_NAME", catalog);
+            field(out, "SCHEMA_NAME", catalog);
             field(out, "CUBE_NAME", &cube.name);
             field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", d.name));
             field(out, "HIERARCHY_NAME", &h.name);
             field(out, "HIERARCHY_UNIQUE_NAME", &unique);
             field(out, "HIERARCHY_CAPTION", &h.name);
             field(out, "DIMENSION_TYPE", "3");
-            // MSOLAP only uses the cardinalities for sizing; the oracle serves a
-            // non-zero member count. We do not run a COUNT per level on every
-            // metadata request (that would make metadata depend on the database),
-            // so this is the hierarchy's level count including `(All)`.
             field(
                 out,
                 "HIERARCHY_CARDINALITY",
@@ -1770,13 +1738,13 @@ fn hierarchies(out: &mut String, cube: &Cube) {
     }
 }
 
-fn levels(out: &mut String, cube: &Cube) {
+fn levels(out: &mut String, cube: &Cube, catalog: &str) {
     out.push_str(LEVELS_XSD);
 
     // The Measures level the oracle serves as `[Measures].[MeasuresLevel]`.
     row_open(out);
-    field(out, "CATALOG_NAME", "FoodMart");
-    field(out, "SCHEMA_NAME", "FoodMart");
+    field(out, "CATALOG_NAME", catalog);
+    field(out, "SCHEMA_NAME", catalog);
     field(out, "CUBE_NAME", &cube.name);
     field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
     field(out, "HIERARCHY_UNIQUE_NAME", "[Measures]");
@@ -1798,13 +1766,9 @@ fn levels(out: &mut String, cube: &Cube) {
     for d in &cube.dimensions {
         for (index, h) in d.hierarchies.iter().enumerate() {
             let unique = hierarchy_unique_name(&d.name, &h.name, index);
-            // Emit the "(All)" level per hierarchy, matching the eMondrian
-            // oracle. The matching root member is served by members(); the
-            // levels rowset must advertise it too or that member cannot be
-            // joined back to a level (the "no members" failure).
             row_open(out);
-            field(out, "CATALOG_NAME", "FoodMart");
-            field(out, "SCHEMA_NAME", "FoodMart");
+            field(out, "CATALOG_NAME", catalog);
+            field(out, "SCHEMA_NAME", catalog);
             field(out, "CUBE_NAME", &cube.name);
             field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", d.name));
             field(out, "HIERARCHY_UNIQUE_NAME", &unique);
@@ -1824,8 +1788,8 @@ fn levels(out: &mut String, cube: &Cube) {
             out.push_str("</row>\n");
             for (i, l) in h.levels.iter().enumerate() {
                 row_open(out);
-                field(out, "CATALOG_NAME", "FoodMart");
-                field(out, "SCHEMA_NAME", "FoodMart");
+                field(out, "CATALOG_NAME", catalog);
+                field(out, "SCHEMA_NAME", catalog);
                 field(out, "CUBE_NAME", &cube.name);
                 field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", d.name));
                 field(out, "HIERARCHY_UNIQUE_NAME", &unique);
@@ -1851,15 +1815,12 @@ fn levels(out: &mut String, cube: &Cube) {
 async fn members(
     out: &mut String,
     cube: &Cube,
+    catalog: &str,
     restrictions: &[(&str, &str)],
     connector: &dyn DatabaseConnector,
 ) -> Result<(), DiscoverError> {
     out.push_str(MEMBERS_XSD);
 
-    // Check for a DIMENSION_NAME restriction — Excel sends this when the
-    // user expands a dimension in the PivotTable field list and needs its
-    // members. v1 previously served only measure members, which left
-    // dimension fields (Time, Product, Store) empty in Excel.
     let dimension_name = restrictions
         .iter()
         .find(|(k, _)| *k == "DIMENSION_NAME")
@@ -1867,8 +1828,6 @@ async fn members(
 
     match dimension_name {
         Some(dim_name) => {
-            // Serve members of the requested dimension by querying the
-            // dimension table for distinct values at its first level.
             let dimension = cube.dimensions.iter().find(|d| d.name == dim_name);
             if let Some(dim) = dimension {
                 if let Some(hierarchy) = dim.hierarchies.first() {
@@ -1878,16 +1837,12 @@ async fn members(
                             .execute(&sql)
                             .await
                             .map_err(|e| DiscoverError::Connector(e.to_string()))?;
-                        // (All) root member, as the eMondrian oracle serves
-                        // (MEMBER_TYPE 2). It must join to the "(All)" level
-                        // that levels() emits; CHILDREN_CARDINALITY is the
-                        // number of members beneath it at the first level.
                         let children: usize = batches.iter().map(|b| b.column(0).len()).sum();
                         let unique = hierarchy_unique_name(&dim.name, &hierarchy.name, 0);
                         let all_name = dim.all_member_name();
                         row_open(out);
-                        field(out, "CATALOG_NAME", "FoodMart");
-                        field(out, "SCHEMA_NAME", "FoodMart");
+                        field(out, "CATALOG_NAME", catalog);
+                        field(out, "SCHEMA_NAME", catalog);
                         field(out, "CUBE_NAME", &cube.name);
                         field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
                         field(out, "HIERARCHY_UNIQUE_NAME", &unique);
@@ -1918,8 +1873,8 @@ async fn members(
                                 }
                                 ordinal += 1;
                                 row_open(out);
-                                field(out, "CATALOG_NAME", "FoodMart");
-                                field(out, "SCHEMA_NAME", "FoodMart");
+                                field(out, "CATALOG_NAME", catalog);
+                                field(out, "SCHEMA_NAME", catalog);
                                 field(out, "CUBE_NAME", &cube.name);
                                 field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
                                 field(out, "HIERARCHY_UNIQUE_NAME", &unique);
@@ -1956,13 +1911,10 @@ async fn members(
             Ok(())
         }
         None => {
-            // No dimension restriction: serve measure members (existing behavior).
-            // This is the set Excel needs to populate the Measures area
-            // without a query.
             for (ordinal, m) in cube.measures.iter().enumerate() {
                 row_open(out);
-                field(out, "CATALOG_NAME", "FoodMart");
-                field(out, "SCHEMA_NAME", "FoodMart");
+                field(out, "CATALOG_NAME", catalog);
+                field(out, "SCHEMA_NAME", catalog);
                 field(out, "CUBE_NAME", &cube.name);
                 field(out, "DIMENSION_UNIQUE_NAME", "[Measures]");
                 field(out, "HIERARCHY_UNIQUE_NAME", "[Measures]");
@@ -3709,5 +3661,27 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn multi_catalog_discover_lists_and_filters_registered_catalogs() {
+        let catalogs = ["FoodMart", "Finance"];
+        let all_cats = rowset_with_catalogs(&model(), &catalogs, &MockConnector, "MDSCHEMA_CATALOGS", &[])
+            .await
+            .unwrap();
+        assert!(all_cats.contains("<CATALOG_NAME>FoodMart</CATALOG_NAME>"));
+        assert!(all_cats.contains("<CATALOG_NAME>Finance</CATALOG_NAME>"));
+
+        let filtered = rowset_with_catalogs(
+            &model(),
+            &catalogs,
+            &MockConnector,
+            "MDSCHEMA_CUBES",
+            &[("CATALOG_NAME", "Finance")],
+        )
+        .await
+        .unwrap();
+        assert!(filtered.contains("<CATALOG_NAME>Finance</CATALOG_NAME>"));
+        assert!(!filtered.contains("<CATALOG_NAME>FoodMart</CATALOG_NAME>"));
     }
 }

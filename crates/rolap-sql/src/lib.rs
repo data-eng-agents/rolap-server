@@ -24,15 +24,16 @@ use rolap_connector::Capabilities;
 use rolap_ir::{AggExpr, BinOp, Expr, RelNode, SortDir};
 
 pub mod clickhouse;
+pub mod doris;
 pub mod duckdb;
+pub mod starrocks;
 
 /// SQL compilation failures: unknown backends and plan shapes outside the
 /// lowering's spine grammar (see module docs).
 #[derive(Debug, thiserror::Error)]
 pub enum SqlError {
-    /// `backend` is not `"clickhouse"` or `"duckdb"` (Doris arrives in
-    /// Phase 4, not as a surprise string — SPEC §1.2 item 4).
-    #[error("unknown backend '{0}' (v1 supports 'clickhouse' and 'duckdb')")]
+    /// `backend` is not `"clickhouse"`, `"doris"`, `"starrocks"`, or `"duckdb"`.
+    #[error("unknown backend '{0}' (supported: 'clickhouse', 'doris', 'starrocks', 'duckdb')")]
     UnknownBackend(String),
     /// Plan shape the flat spine compiler cannot represent faithfully.
     #[error("unsupported plan shape for SQL compilation: {0}")]
@@ -69,9 +70,11 @@ pub fn explain(rel: &RelNode, backend: &str, caps: &Capabilities) -> Result<Expl
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Dialect {
+pub(crate) enum Dialect {
     ClickHouse,
     DuckDB,
+    Doris,
+    StarRocks,
 }
 
 impl Dialect {
@@ -79,8 +82,14 @@ impl Dialect {
         match backend {
             "clickhouse" => Ok(Self::ClickHouse),
             "duckdb" => Ok(Self::DuckDB),
+            "doris" => Ok(Self::Doris),
+            "starrocks" => Ok(Self::StarRocks),
             other => Err(SqlError::UnknownBackend(other.to_string())),
         }
+    }
+
+    fn uses_backticks(self) -> bool {
+        matches!(self, Self::Doris | Self::StarRocks)
     }
 
     fn render_agg(
@@ -92,6 +101,8 @@ impl Dialect {
         match self {
             Self::ClickHouse => clickhouse::render_agg(agg, caps, used),
             Self::DuckDB => duckdb::render_agg(agg, caps, used),
+            Self::Doris => doris::render_agg(agg, caps, used),
+            Self::StarRocks => starrocks::render_agg(agg, caps, used),
         }
     }
 }
@@ -156,7 +167,7 @@ fn compile_top(
                     keys.iter()
                         .map(|(c, d)| {
                             (
-                                quote_alias(c),
+                                quote_alias_for(dialect, c),
                                 match d {
                                     SortDir::Asc => "ASC",
                                     SortDir::Desc => "DESC",
@@ -236,7 +247,7 @@ fn compile_select(
 ) -> Result<String, SqlError> {
     let mut sel = Select::default();
     walk(rel, &mut sel, dialect, caps, used)?;
-    render_select(&sel)
+    render_select(&sel, dialect)
 }
 
 /// Fold one spine into a [`Select`]. `Sort`/`Limit` are rejected here — they
@@ -263,7 +274,7 @@ fn walk(
             sel.select = Some(
                 columns
                     .iter()
-                    .map(|(alias, e)| (e.clone(), quote_alias(alias)))
+                    .map(|(alias, e)| (e.clone(), quote_alias_for(dialect, alias)))
                     .collect(),
             );
             walk(source, sel, dialect, caps, used)
@@ -279,24 +290,24 @@ fn walk(
             sel.aggregated = true;
             sel.group_by = group_by
                 .iter()
-                .map(|c| (quote_ref(c), quote_alias(c)))
+                .map(|c| (quote_ref_for(dialect, c), quote_alias_for(dialect, c)))
                 .collect();
             let mut aggs = Vec::with_capacity(measures.len());
             let mut agg_exprs = Vec::with_capacity(measures.len());
             for m in measures {
                 let sql = dialect.render_agg(m, caps, used)?;
                 agg_exprs.push((m.alias.clone(), sql.clone()));
-                aggs.push((sql, quote_alias(&m.alias)));
+                aggs.push((sql, quote_alias_for(dialect, &m.alias)));
             }
             sel.agg_exprs = agg_exprs;
             sel.aggs = aggs;
             walk(source, sel, dialect, caps, used)
         }
         RelNode::Filter { source, predicate } => {
-            sel.wheres.push((sel.aggregated, render_expr(predicate)));
+            sel.wheres.push((sel.aggregated, render_expr_for(dialect, predicate)));
             walk(source, sel, dialect, caps, used)
         }
-        RelNode::Scan { .. } | RelNode::Join { .. } => walk_factor(node, sel),
+        RelNode::Scan { .. } | RelNode::Join { .. } => walk_factor(node, sel, dialect),
         RelNode::Union { .. } => Err(SqlError::UnsupportedShape(
             "Union below plan top".to_string(),
         )),
@@ -308,7 +319,7 @@ fn walk(
 /// shapes the lowering emits. A `Left` join keeps every left row, so a
 /// dimension-table scan may drive `FROM` and bring the fact table in
 /// optionally (members with no facts still appear, with NULL measures).
-fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
+fn walk_factor(node: &RelNode, sel: &mut Select, dialect: Dialect) -> Result<(), SqlError> {
     match node {
         RelNode::Scan { table } => {
             if sel.from.is_some() {
@@ -316,7 +327,7 @@ fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
                     "multiple Scan roots".to_string(),
                 ));
             }
-            sel.from = Some(quote_ref(table));
+            sel.from = Some(quote_ref_for(dialect, table));
             Ok(())
         }
         RelNode::Join {
@@ -325,7 +336,7 @@ fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
             keys,
             kind,
         } => {
-            walk_factor(left, sel)?;
+            walk_factor(left, sel, dialect)?;
             let RelNode::Scan { table } = right.as_ref() else {
                 return Err(SqlError::UnsupportedShape(
                     "join of non-scan input".to_string(),
@@ -333,9 +344,9 @@ fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
             };
             sel.joins.push((
                 *kind,
-                quote_ref(table),
+                quote_ref_for(dialect, table),
                 keys.iter()
-                    .map(|(l, r)| (quote_ref(l), quote_ref(r)))
+                    .map(|(l, r)| (quote_ref_for(dialect, l), quote_ref_for(dialect, r)))
                     .collect(),
             ));
             Ok(())
@@ -346,11 +357,16 @@ fn walk_factor(node: &RelNode, sel: &mut Select) -> Result<(), SqlError> {
     }
 }
 
-fn render_select(sel: &Select) -> Result<String, SqlError> {
+fn render_select(sel: &Select, dialect: Dialect) -> Result<String, SqlError> {
     let items: Vec<String> = match (&sel.select, sel.aggregated) {
         (Some(cols), _) => cols
             .iter()
-            .map(|(e, a)| format!("{} AS {a}", render_project_expr(e, &sel.agg_exprs)))
+            .map(|(e, a)| {
+                format!(
+                    "{} AS {a}",
+                    render_project_expr_for(dialect, e, &sel.agg_exprs)
+                )
+            })
             .collect(),
         (None, true) => {
             let mut items: Vec<String> = sel
@@ -409,6 +425,28 @@ fn render_select(sel: &Select) -> Result<String, SqlError> {
 
 // ── Shared rendering ─────────────────────────────────────────────────
 
+/// Quote a dotted reference part-by-part (`"a"."b"."c"` for ClickHouse/DuckDB,
+/// `` `a`.`b`.`c` `` for Doris/StarRocks).
+pub(crate) fn quote_ref_for(dialect: Dialect, name: &str) -> String {
+    if dialect.uses_backticks() {
+        name.split('.')
+            .map(|part| format!("`{}`", part.replace('`', "``")))
+            .collect::<Vec<_>>()
+            .join(".")
+    } else {
+        quote_ref(name)
+    }
+}
+
+/// Quote an output alias as one identifier.
+pub(crate) fn quote_alias_for(dialect: Dialect, name: &str) -> String {
+    if dialect.uses_backticks() {
+        format!("`{}`", name.replace('`', "``"))
+    } else {
+        quote_alias(name)
+    }
+}
+
 /// Quote a dotted reference part-by-part: `a.b.c` → `"a"."b"."c"`.
 fn quote_ref(name: &str) -> String {
     name.split('.')
@@ -424,56 +462,57 @@ fn quote_alias(name: &str) -> String {
 }
 
 fn render_expr(e: &Expr) -> String {
+    render_expr_for(Dialect::ClickHouse, e)
+}
+
+fn render_expr_for(dialect: Dialect, e: &Expr) -> String {
     match e {
-        Expr::Column(c) => quote_ref(c),
+        Expr::Column(c) => quote_ref_for(dialect, c),
         Expr::Str(s) => format!("'{}'", s.replace('\'', "''")),
         Expr::Num(n) => format!("{n}"),
         Expr::Bool(b) => format!("{b}"),
         Expr::Null => "NULL".to_string(),
         Expr::List(items) => {
-            let inner = items.iter().map(render_expr).collect::<Vec<_>>().join(", ");
+            let inner = items
+                .iter()
+                .map(|x| render_expr_for(dialect, x))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!("({inner})")
         }
         Expr::Binary { left, op, right } => {
-            let l = render_expr(left);
-            let r = render_expr(right);
+            let l = render_expr_for(dialect, left);
+            let r = render_expr_for(dialect, right);
             if *op == BinOp::In {
                 format!("({l} IN {r})")
             } else {
                 format!("({l} {} {r})", render_binop(*op))
             }
         }
-        Expr::Paren(inner) => format!("({})", render_expr(inner)),
+        Expr::Paren(inner) => format!("({})", render_expr_for(dialect, inner)),
     }
 }
 
 /// Render a `Project` expression, expanding measure aliases to the aggregate
 /// SQL the `Aggregate` below it computes.
-///
-/// `Profit = [Measures].[Store Sales] - [Measures].[Store Cost]` lowers to
-/// `Project[(Store Sales - Store Cost) AS Profit]` above an `Aggregate` that
-/// outputs `Store Sales` / `Store Cost`. In one flat SELECT the aliases are
-/// not visible to a sibling expression in every engine (ClickHouse rejects
-/// them outright), so a `Column` naming a measure is substituted with its
-/// aggregate. Dimension columns pass through untouched.
-fn render_project_expr(e: &Expr, aggs: &[(String, String)]) -> String {
+fn render_project_expr_for(dialect: Dialect, e: &Expr, aggs: &[(String, String)]) -> String {
     match e {
         Expr::Column(c) => match aggs.iter().find(|(alias, _)| alias == c) {
             Some((_, sql)) => sql.clone(),
-            None => quote_ref(c),
+            None => quote_ref_for(dialect, c),
         },
         Expr::Binary { left, op, right } => {
-            let l = render_project_expr(left, aggs);
-            let r = render_project_expr(right, aggs);
+            let l = render_project_expr_for(dialect, left, aggs);
+            let r = render_project_expr_for(dialect, right, aggs);
             if *op == BinOp::In {
                 format!("({l} IN {r})")
             } else {
                 format!("({l} {} {r})", render_binop(*op))
             }
         }
-        Expr::Paren(inner) => format!("({})", render_project_expr(inner, aggs)),
+        Expr::Paren(inner) => format!("({})", render_project_expr_for(dialect, inner, aggs)),
         // Scalars and lists carry no column references.
-        other => render_expr(other),
+        other => render_expr_for(dialect, other),
     }
 }
 
@@ -778,8 +817,55 @@ mod tests {
 
     #[test]
     fn unknown_backend_is_an_error() {
-        let err = compile(&scan_agg_plan(), "doris", &caps_exact()).unwrap_err();
+        let err = compile(&scan_agg_plan(), "snowflake", &caps_exact()).unwrap_err();
         assert!(matches!(err, SqlError::UnknownBackend(_)));
+    }
+
+    #[test]
+    fn doris_and_starrocks_use_backticks_and_mysql_aggregates() {
+        let plan = scan_agg_plan();
+        for backend in ["doris", "starrocks"] {
+            let sql = compile(&plan, backend, &caps_exact()).unwrap();
+            assert!(
+                sql.contains("FROM `foodmart`.`sales_fact_1997`"),
+                "{backend}: {sql}"
+            );
+            assert!(
+                sql.contains("AS `foodmart.time_by_day.the_year`"),
+                "{backend}: {sql}"
+            );
+            assert!(
+                sql.contains("sum(`foodmart`.`sales_fact_1997`.`unit_sales`) AS `Unit Sales`"),
+                "{backend}: {sql}"
+            );
+            let mysql = sqlparser::dialect::MySqlDialect {};
+            sqlparser::parser::Parser::parse_sql(&mysql, &sql)
+                .unwrap_or_else(|e| panic!("unparsable {backend} SQL: {e}\n{sql}"));
+        }
+
+        let distinct_plan = RelNode::Aggregate {
+            source: Box::new(RelNode::Scan {
+                table: "f".to_string(),
+            }),
+            group_by: vec![],
+            measures: vec![AggExpr {
+                alias: "C".to_string(),
+                aggregation: Aggregation::CountDistinct,
+                column: Some("f.c".to_string()),
+            }],
+        };
+        let doris_exact = compile(&distinct_plan, "doris", &caps_exact()).unwrap();
+        assert!(doris_exact.contains("count(DISTINCT `f`.`c`)"), "{doris_exact}");
+        let doris_approx = compile(&distinct_plan, "doris", &caps_approx()).unwrap();
+        assert!(
+            doris_approx.contains("approx_count_distinct(`f`.`c`)"),
+            "{doris_approx}"
+        );
+        let sr_approx = compile(&distinct_plan, "starrocks", &caps_approx()).unwrap();
+        assert!(
+            sr_approx.contains("approx_count_distinct(`f`.`c`)"),
+            "{sr_approx}"
+        );
     }
 
     #[test]

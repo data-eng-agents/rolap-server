@@ -11,7 +11,7 @@ is, and you can see when and why that changed.
 | # | Title | Status |
 |---|---|---|
 | [0001](0001-olap-ir-as-architectural-center.md) | OLAP IR (not the MDX parser or SQL generator) is the architectural center | Accepted |
-| [0002](0002-duckdb-ci-only-test-backend.md) | DuckDB is a CI/test-only second backend, not a v1 product target | Accepted |
+| [0002](0002-duckdb-ci-only-test-backend.md) | DuckDB is a CI/test-only second backend, not a v1 product target | Superseded by ADR-0016 |
 | [0003](0003-turso-default-control-plane-store.md) | Embedded Turso is the default control-plane store; Postgres is the HA upgrade path | Accepted |
 | [0004](0004-test-workspace-live-harness.md) | test-workspace is the live harness | Accepted |
 | [0005](0005-harness-logical-consolidation.md) | Harness logical consolidation | Accepted |
@@ -25,6 +25,11 @@ is, and you can see when and why that changed.
 | [0013](0013-remote-server-deployment.md) | Remote deployment keeps XMLA-over-HTTP; adds service install, TLS and capability discovery | Proposed |
 | [0014](0014-keychain-credential-storage.md) | Server credentials live in the OS keychain, referenced by the config | Proposed |
 | [0015](0015-certificate-pinning.md) | Pin the server certificate beside the system trust store, not instead of it | Proposed |
+| [0016](0016-duckdb-hybrid-lakehouse-federation.md) | Hybrid execution routing — native OLAP pushdown plus DuckDB Lakehouse & federation | Accepted |
+| [0017](0017-multi-catalog-datasource-registry.md) | Dynamic multi-catalog and multi-datasource registry | Proposed |
+| [0018](0018-power-bi-tabular-and-flight-sql.md) | Dual-track Power BI compatibility via Flight SQL DirectQuery and XMLA Tabular/DAX | Proposed |
+| [0019](0019-centralized-log-and-audit-manager.md) | Centralized Log, Event, and Query Audit Manager | Accepted |
+| [0020](0020-visual-cube-designer-bidirectional-yaml.md) | Visual Cube Designer with bidirectional GitOps YAML synchronization | Proposed |
 
 ## When to write one
 

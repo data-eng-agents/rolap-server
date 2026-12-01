@@ -5,6 +5,7 @@
 //! server-side sessions (the eMondrian session race in `test-workspace`
 //! is the cautionary tale). See `PLAN.md` Step 3.4 and `SPEC.md` §1.4.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -19,10 +20,176 @@ use axum::{
 };
 use rolap_audit::{NoopSink, QueryLogSink};
 use rolap_connector::DatabaseConnector;
-use rolap_semantic::SemanticModel;
+use rolap_ir::{route_cube, ExecutionPath, RoutingPolicy};
+use rolap_semantic::{
+    CatalogRegistry, DatasourceConfig, DatasourceRegistry, DatasourceSummary, SemanticModel,
+};
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{discover, execute};
+
+/// Snapshot of a currently executing XMLA query exposed via `GET /queries/active`.
+#[derive(Debug, Clone, Serialize)]
+pub struct InFlightQuery {
+    pub request_id: Uuid,
+    pub cube: String,
+    pub backend: Option<String>,
+    pub mdx_preview: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone)]
+struct InFlightEntry {
+    request_id: Uuid,
+    cube: String,
+    backend: Option<String>,
+    mdx_preview: String,
+    started_at: chrono::DateTime<chrono::Utc>,
+    started: Instant,
+}
+
+#[derive(Clone, Default)]
+struct InFlightStore {
+    entries: HashMap<Uuid, InFlightEntry>,
+    connectors: HashMap<Uuid, Arc<dyn DatabaseConnector + Send + Sync>>,
+}
+
+/// Thread-safe registry of currently running XMLA queries so the control plane
+/// can inspect active work and issue `POST /queries/{request_id}/cancel`.
+#[derive(Clone, Default)]
+pub struct InFlightRegistry {
+    inner: Arc<RwLock<InFlightStore>>,
+}
+
+impl InFlightRegistry {
+    pub fn register(
+        &self,
+        request_id: Uuid,
+        cube: String,
+        backend: Option<String>,
+        mdx: &str,
+    ) -> InFlightGuard {
+        self.register_internal(request_id, cube, backend, mdx, None)
+    }
+
+    pub fn register_with_connector(
+        &self,
+        request_id: Uuid,
+        cube: String,
+        backend: Option<String>,
+        mdx: &str,
+        connector: Arc<dyn DatabaseConnector + Send + Sync>,
+    ) -> InFlightGuard {
+        self.register_internal(request_id, cube, backend, mdx, Some(connector))
+    }
+
+    fn register_internal(
+        &self,
+        request_id: Uuid,
+        cube: String,
+        backend: Option<String>,
+        mdx: &str,
+        connector: Option<Arc<dyn DatabaseConnector + Send + Sync>>,
+    ) -> InFlightGuard {
+        let preview: String = mdx.trim().chars().take(160).collect();
+        let entry = InFlightEntry {
+            request_id,
+            cube,
+            backend,
+            mdx_preview: preview,
+            started_at: chrono::Utc::now(),
+            started: Instant::now(),
+        };
+        let mut store = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        store.entries.insert(request_id, entry);
+        if let Some(conn) = connector {
+            store.connectors.insert(request_id, conn);
+        }
+        InFlightGuard {
+            registry: self.clone(),
+            request_id,
+        }
+    }
+
+    pub fn list(&self) -> Vec<InFlightQuery> {
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let mut items: Vec<InFlightQuery> = guard
+            .entries
+            .values()
+            .map(|e| InFlightQuery {
+                request_id: e.request_id,
+                cube: e.cube.clone(),
+                backend: e.backend.clone(),
+                mdx_preview: e.mdx_preview.clone(),
+                started_at: e.started_at,
+                elapsed_ms: e.started.elapsed().as_millis() as u64,
+            })
+            .collect();
+        items.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        items
+    }
+
+    pub fn get(&self, request_id: Uuid) -> Option<InFlightQuery> {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .get(&request_id)
+            .map(|e| InFlightQuery {
+                request_id: e.request_id,
+                cube: e.cube.clone(),
+                backend: e.backend.clone(),
+                mdx_preview: e.mdx_preview.clone(),
+                started_at: e.started_at,
+                elapsed_ms: e.started.elapsed().as_millis() as u64,
+            })
+    }
+
+    pub fn connector_for(&self, request_id: Uuid) -> Option<Arc<dyn DatabaseConnector + Send + Sync>> {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .connectors
+            .get(&request_id)
+            .cloned()
+    }
+
+    pub fn remove(&self, request_id: Uuid) -> Option<InFlightQuery> {
+        let mut store = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        store.connectors.remove(&request_id);
+        store.entries.remove(&request_id).map(|e| InFlightQuery {
+            request_id: e.request_id,
+            cube: e.cube,
+            backend: e.backend,
+            mdx_preview: e.mdx_preview,
+            started_at: e.started_at,
+            elapsed_ms: e.started.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len()
+    }
+}
+
+/// Drops the entry from [`InFlightRegistry`] when the Execute handler finishes
+/// or is cancelled by the client.
+pub struct InFlightGuard {
+    registry: InFlightRegistry,
+    request_id: Uuid,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.registry.remove(self.request_id);
+    }
+}
 
 /// Response header carrying the SQL the MDX compiled to, escaped by
 /// [`crate::sqlheader`]. Read by the desktop app; ignored by Excel and Power BI.
@@ -44,17 +211,24 @@ pub struct AppState {
     schema_path: PathBuf,
     started_at: Instant,
     /// Durable audit of every `Execute` — `docs/OBSERVABILITY.md §2.1`.
-    /// Defaults to [`NoopSink`] so a library user that never wires a control
-    /// plane is not forced to have a database.
     query_log: Arc<dyn QueryLogSink>,
-    /// Identity recorded for requests that carry none. See
-    /// [`crate::audit::SINGLE_TENANT_USER`].
+    /// Identity recorded for requests that carry none.
     audit_user: Uuid,
     audit_tenant: Option<Uuid>,
-    /// Governor limits applied to every Execute (SPEC §1.5 item 18). Defaults
-    /// to [`rolap_governor::Limits::default`]; `rolap-server` overrides them
-    /// from the environment.
+    /// Governor limits applied to every Execute (SPEC §1.5 item 18).
     limits: rolap_governor::Limits,
+    /// Active executing XMLA requests tracked for `/queries/active` & cancel.
+    in_flight: InFlightRegistry,
+    /// Primary catalog name (defaults to `FoodMart`).
+    catalog_name: Arc<RwLock<String>>,
+    /// Multi-catalog registry (ADR-0017).
+    catalogs: CatalogRegistry,
+    /// Multi-datasource metadata registry (ADR-0016).
+    datasources: DatasourceRegistry,
+    /// Live connector handles keyed by logical datasource name.
+    connectors: Arc<RwLock<HashMap<String, Arc<dyn DatabaseConnector + Send + Sync>>>>,
+    /// Hybrid Path A/B routing guardrails.
+    routing_policy: RoutingPolicy,
 }
 
 impl AppState {
@@ -73,6 +247,8 @@ impl AppState {
         schema_path: PathBuf,
         started_at: Instant,
     ) -> Self {
+        let catalogs = CatalogRegistry::from_single_model((*model).clone(), Some(schema_path.clone()));
+        let primary = catalogs.primary_name();
         Self {
             model: Arc::new(RwLock::new((*model).clone())),
             connector,
@@ -82,11 +258,16 @@ impl AppState {
             audit_user: crate::audit::SINGLE_TENANT_USER,
             audit_tenant: None,
             limits: rolap_governor::Limits::default(),
+            in_flight: InFlightRegistry::default(),
+            catalog_name: Arc::new(RwLock::new(primary)),
+            catalogs,
+            datasources: DatasourceRegistry::new(),
+            connectors: Arc::new(RwLock::new(HashMap::new())),
+            routing_policy: RoutingPolicy::default(),
         }
     }
 
-    /// Attach the durable query log. `rolap-server` builds a `TursoSink` and
-    /// hands it here; without this the sink is constructed and dropped.
+    /// Attach the durable query log.
     pub fn with_query_log(mut self, sink: Arc<dyn QueryLogSink>) -> Self {
         self.query_log = sink;
         self
@@ -98,21 +279,98 @@ impl AppState {
         self
     }
 
+    /// Configure Path A / Path B federation guardrails.
+    pub fn with_routing_policy(mut self, policy: RoutingPolicy) -> Self {
+        self.routing_policy = policy;
+        self
+    }
+
+    /// Configure the primary catalog name (defaults to `"FoodMart"`).
+    pub fn with_catalog_name(self, catalog: impl Into<String>) -> Self {
+        let name = catalog.into();
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let old_primary = self.primary_catalog_name();
+            *self
+                .catalog_name
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = trimmed.to_string();
+            if old_primary != trimmed {
+                if let Some(existing) = self.catalogs.remove(&old_primary) {
+                    self.catalogs.register_or_replace(
+                        trimmed.to_string(),
+                        existing.model,
+                        existing.schema_path,
+                    );
+                }
+            }
+            self.catalogs.set_primary(trimmed.to_string());
+        }
+        self
+    }
+
+    /// Register an additional (or updated) XMLA catalog and its model.
+    pub fn register_catalog(
+        &self,
+        catalog_name: impl Into<String>,
+        model: SemanticModel,
+        schema_path: Option<PathBuf>,
+    ) {
+        let name = catalog_name.into();
+        let primary = self.primary_catalog_name();
+        if name == primary {
+            self.replace_model(model.clone());
+        }
+        self.catalogs.register_or_replace(name, model, schema_path);
+    }
+
+    /// Register a physical datasource and optionally bind its live connector.
+    pub fn register_datasource(
+        &self,
+        cfg: DatasourceConfig,
+        connector: Option<Arc<dyn DatabaseConnector + Send + Sync>>,
+    ) {
+        let ds_name = cfg.name.clone();
+        self.datasources.register(cfg);
+        if let Some(conn) = connector {
+            self.register_connector(ds_name, conn);
+        }
+    }
+
+    /// Register a live connector for a logical datasource name (e.g.
+    /// `"doris_prod"`, `"duckdb_federated"`).
+    pub fn register_connector(
+        &self,
+        datasource_name: impl Into<String>,
+        connector: Arc<dyn DatabaseConnector + Send + Sync>,
+    ) {
+        self.connectors
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(datasource_name.into(), connector);
+    }
+
+    /// Secret-free summaries for `GET /datasources`.
+    pub fn datasource_summaries(&self) -> Vec<DatasourceSummary> {
+        self.datasources.summaries()
+    }
+
+    pub fn catalogs(&self) -> &CatalogRegistry {
+        &self.catalogs
+    }
+
+    pub fn datasources(&self) -> &DatasourceRegistry {
+        &self.datasources
+    }
+
     /// Record requests against a specific identity.
-    ///
-    /// Single-node deployments leave this alone and get
-    /// [`crate::audit::SINGLE_TENANT_USER`]. It exists so a multi-tenant
-    /// deployment can attribute queries without waiting for `/xmla` to grow
-    /// sessions.
     pub fn with_audit_identity(mut self, user_id: Uuid, tenant_id: Option<Uuid>) -> Self {
         self.audit_user = user_id;
         self.audit_tenant = tenant_id;
         self
     }
 
-    /// Build state around an existing lock. Production goes through
-    /// [`AppState::new`]; this exists so tests can exercise lock-poison
-    /// recovery without manufacturing a poisoned lock by other means.
+    /// Build state around an existing lock (tests).
     pub fn from_lock(
         model: Arc<RwLock<SemanticModel>>,
         connector: Arc<dyn DatabaseConnector + Send + Sync>,
@@ -126,13 +384,23 @@ impl AppState {
             audit_user: crate::audit::SINGLE_TENANT_USER,
             audit_tenant: None,
             limits: rolap_governor::Limits::default(),
+            in_flight: InFlightRegistry::default(),
+            catalog_name: Arc::new(RwLock::new("FoodMart".to_string())),
+            catalogs: CatalogRegistry::new(),
+            datasources: DatasourceRegistry::new(),
+            connectors: Arc::new(RwLock::new(HashMap::new())),
+            routing_policy: RoutingPolicy::default(),
         }
     }
 
-    /// Clone the model out of the lock. **Never hold the guard past this call.**
-    ///
-    /// Poisoning is tolerated: a panic in an unrelated task must not take down
-    /// Discover/Execute, both of which are read-only with respect to the model.
+    fn primary_catalog_name(&self) -> String {
+        self.catalog_name
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Clone the primary model out of the lock. **Never hold the guard past this call.**
     pub fn model_snapshot(&self) -> SemanticModel {
         self.model
             .read()
@@ -140,26 +408,82 @@ impl AppState {
             .clone()
     }
 
-    /// Swap in a new model. The caller is responsible for having validated it —
-    /// reload must never install a model that failed to parse.
+    /// Resolve a semantic model by optional XMLA catalog name (`None` or
+    /// matching primary catalog returns the live primary model).
+    pub fn model_for_catalog(&self, catalog_hint: Option<&str>) -> Option<SemanticModel> {
+        let primary = self.primary_catalog_name();
+        match catalog_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Some(self.model_snapshot()),
+            Some(cat) if cat == primary => Some(self.model_snapshot()),
+            Some(cat) => self.catalogs.get(cat).map(|entry| entry.model),
+        }
+    }
+
+    /// Swap in a new primary model.
     pub fn replace_model(&self, model: SemanticModel) {
+        let primary = self.primary_catalog_name();
         *self
             .model
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = model;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = model.clone();
+        self.catalogs
+            .register_or_replace(primary, model, Some(self.schema_path.clone()));
     }
 
     pub fn connector(&self) -> &Arc<dyn DatabaseConnector + Send + Sync> {
         &self.connector
     }
 
+    /// Resolve the backend connector and Path A/B routing plan for a cube.
+    pub fn resolve_execution_target(
+        &self,
+        model: &SemanticModel,
+        cube_hint: Option<&str>,
+    ) -> (Arc<dyn DatabaseConnector + Send + Sync>, Option<ExecutionPath>) {
+        let cube = cube_hint
+            .and_then(|name| model.cube(name))
+            .or_else(|| model.cubes().first());
+        let Some(cube) = cube else {
+            return (self.connector.clone(), None);
+        };
+        let path = route_cube(cube, &self.datasources.kinds_map(), &self.routing_policy);
+        let connectors = self.connectors.read().unwrap_or_else(|p| p.into_inner());
+        let chosen = match &path {
+            ExecutionPath::NativePushdown { datasource, .. } => connectors
+                .get(datasource)
+                .cloned()
+                .unwrap_or_else(|| self.connector.clone()),
+            ExecutionPath::DuckDbFederation {
+                federation_target,
+                primary_datasource,
+                ..
+            } => connectors
+                .get(federation_target)
+                .or_else(|| connectors.get(primary_datasource))
+                .cloned()
+                .unwrap_or_else(|| self.connector.clone()),
+        };
+        (chosen, Some(path))
+    }
+
     /// The durable query log.
-    ///
-    /// Exposed for the control plane's read/purge routes. It is deliberately
-    /// read-mostly: the query path writes through this same sink, so a route
-    /// cannot observe a different store than the one that recorded the query.
     pub fn query_log(&self) -> &Arc<dyn QueryLogSink> {
         &self.query_log
+    }
+
+    /// In-flight Execute query registry for live monitoring and cancellation.
+    pub fn in_flight(&self) -> &InFlightRegistry {
+        &self.in_flight
+    }
+
+    /// Active catalog names served by this instance.
+    pub fn catalog_names(&self) -> Vec<String> {
+        let mut names = self.catalogs.catalog_names();
+        let primary = self.primary_catalog_name();
+        if !names.contains(&primary) {
+            names.insert(0, primary);
+        }
+        names
     }
 
     /// Schema file this server loaded, and the source for reload.
@@ -363,11 +687,27 @@ async fn discover_handler(
 ) -> Response<Body> {
     let request_type = extract_tag(&body, "RequestType").unwrap_or_default();
     let restrictions = extract_restrictions(&body);
-    let model = state.model_snapshot();
+    let catalog_prop = catalog_from_request(&body);
+    let requested_catalog = restrictions
+        .iter()
+        .find(|(k, _)| *k == "CATALOG_NAME")
+        .map(|(_, v)| *v)
+        .or(catalog_prop.as_deref());
+    let model = state
+        .model_for_catalog(requested_catalog)
+        .unwrap_or_else(|| state.model_snapshot());
+    let cube_hint = restrictions
+        .iter()
+        .find(|(k, _)| *k == "CUBE_NAME")
+        .map(|(_, v)| *v);
+    let (connector, _) = state.resolve_execution_target(&model, cube_hint);
+    let catalog_names = state.catalog_names();
+    let catalog_refs: Vec<&str> = catalog_names.iter().map(String::as_str).collect();
     let session = session.as_deref();
-    match discover::rowset(
+    match discover::rowset_with_catalogs(
         &model,
-        state.connector.as_ref(),
+        &catalog_refs,
+        connector.as_ref(),
         &request_type,
         &restrictions,
     )
@@ -394,37 +734,15 @@ async fn discover_handler(
 async fn execute_handler(state: AppState, body: String, session: Option<String>) -> Response<Body> {
     let statement = extract_tag(&body, "Statement").unwrap_or_default();
     let session_map = std::collections::BTreeMap::new();
-    // Minted before the query runs so it can be returned in a header on the
-    // error path too, and so the response and the log row agree.
     let request_id = uuid::Uuid::new_v4();
     let started_at = chrono::Utc::now();
     let started = Instant::now();
 
-    // Row security. XMLA carries a `Roles` property on the Execute request
-    // (Power BI and Excel both send one), and the deployment default is the
-    // most privileged role a client can ask for — so an unset role means
-    // "no restriction", never "the RegionalManager predicate applies to
-    // everyone". A role the model does not define is a resolve fault, which
-    // is the right answer: it is a configuration error, not a silent pass.
-    //
-    // When the request names no role, the deployment's default applies:
-    // `ROLAP_XMLA_ROLE` restricts every client that asks for nothing, and
-    // an unset variable means admin. Request wins over environment: a
-    // client that explicitly asks for a role must not be silently
-    // downgraded to the deployment default (nor upgraded past it).
     let role = resolve_role(
         role_from_request(&body),
         std::env::var("ROLAP_XMLA_ROLE").ok(),
     );
 
-    // Excel's connection test: MSOLAP sends an `Execute` with an empty
-    // `<Statement>` to probe a new connection and expects an empty cellset,
-    // not an error. The oracle answers 200 with
-    // `<root xmlns="urn:schemas-microsoft-com:xml-analysis:empty"/>`; a
-    // fault here (of any HTTP shape) makes Excel report "Unable to connect
-    // to data source. Reason: Unable to locate database server", which is
-    // how this was captured 2026-10-08 - the real Excel dialog against this
-    // server, next to a live eMondrian comparison.
     if statement.trim().is_empty() {
         return Response::builder()
             .status(StatusCode::OK)
@@ -436,16 +754,53 @@ async fn execute_handler(state: AppState, body: String, session: Option<String>)
             )))
             .unwrap();
     }
-    // Snapshot the model and drop the lock BEFORE the await below: run_mdx
-    // awaits the connector, and a guard held across it is !Send.
-    let model = state.model_snapshot();
-    let backend = Some(state.connector.name().to_string());
-    // The request id doubles as the backend query id: the log row, the
-    // response header and a governor `KILL QUERY` all name the same query.
+
+    let catalog_prop = catalog_from_request(&body);
+    let model = match state.model_for_catalog(catalog_prop.as_deref()) {
+        Some(m) => m,
+        None => {
+            let requested = catalog_prop.unwrap_or_default();
+            let err = execute::ExecuteError::Resolve(format!("unknown catalog '{requested}'"));
+            crate::audit::record(crate::audit::ExecuteAudit {
+                sink: &state.query_log,
+                user_id: state.audit_user,
+                tenant_id: state.audit_tenant,
+                backend: None,
+                request_id,
+                mdx: &statement,
+                started_at,
+                started,
+                outcome: Err(&err),
+            })
+            .await;
+            let (status, fault) = fault_for(&err, session.as_deref());
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "text/xml")
+                .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string())
+                .body(Body::from(fault))
+                .unwrap();
+        }
+    };
+
+    let cube_hint = crate::audit::cube_from_mdx(&statement);
+    let (connector, exec_path) = state.resolve_execution_target(&model, cube_hint.as_deref());
+    let backend = Some(match &exec_path {
+        Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
+        _ => connector.name().to_string(),
+    });
     let query_id = request_id.to_string();
+    let cube_label = cube_hint.unwrap_or_else(|| crate::audit::UNKNOWN_CUBE.to_string());
+    let _in_flight_guard = state.in_flight.register_with_connector(
+        request_id,
+        cube_label,
+        backend.clone(),
+        &statement,
+        connector.clone(),
+    );
     let outcome = execute::run_mdx_with_limits(
         &model,
-        state.connector.as_ref(),
+        connector.as_ref(),
         &statement,
         role.as_deref(),
         &session_map,
@@ -453,6 +808,7 @@ async fn execute_handler(state: AppState, body: String, session: Option<String>)
         &query_id,
     )
     .await;
+    drop(_in_flight_guard);
     // Recorded for successes and failures alike. A query that never compiled is
     // precisely the one you want in the log, and it has no `compiled_sql`.
     crate::audit::record(crate::audit::ExecuteAudit {
@@ -670,6 +1026,24 @@ fn role_from_request(xml: &str) -> Option<String> {
         .find(|(k, _)| k.eq_ignore_ascii_case("roles") || k.eq_ignore_ascii_case("role"))
         .map(|(_, v)| v.trim().to_string())
         .filter(|r| !r.is_empty())
+}
+
+/// The catalog the Execute/Discover `<PropertyList>` asked for, supporting both
+/// `<Name>Catalog</Name><Value>...</Value>` and direct `<Catalog>...</Catalog>`.
+fn catalog_from_request(xml: &str) -> Option<String> {
+    if let Some(val) = extract_properties(xml)
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("catalog"))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|c| !c.is_empty())
+    {
+        return Some(val);
+    }
+    let start = xml.find("<PropertyList>")? + "<PropertyList>".len();
+    let end = xml[start..].find("</PropertyList>")? + start;
+    child_value(&xml[start..end], "Catalog")
+        .map(|v| v.trim().to_string())
+        .filter(|c| !c.is_empty())
 }
 
 /// Combine the request's role with the deployment default
@@ -1658,5 +2032,150 @@ mod tests {
 
         // A blank environment value is as good as unset.
         assert_eq!(resolve_role(None, Some("  ".to_string())), None);
+    }
+
+    #[test]
+    fn in_flight_registry_tracks_and_cleans_up_on_drop() {
+        let reg = InFlightRegistry::default();
+        let id = Uuid::new_v4();
+        assert_eq!(reg.count(), 0);
+        {
+            let _guard = reg.register(
+                id,
+                "Sales".into(),
+                Some("clickhouse".into()),
+                "SELECT {} ON COLUMNS FROM [Sales]",
+            );
+            assert_eq!(reg.count(), 1);
+            let active = reg.list();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].request_id, id);
+            assert_eq!(active[0].cube, "Sales");
+        }
+        assert_eq!(reg.count(), 0, "guard drop must unregister request");
+        assert!(reg.get(id).is_none());
+    }
+
+    struct NamedConnector {
+        label: &'static str,
+        seen_sql: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl NamedConnector {
+        fn new(label: &'static str) -> Self {
+            Self {
+                label,
+                seen_sql: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> usize {
+            self.seen_sql.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rolap_connector::DatabaseConnector for NamedConnector {
+        async fn execute(
+            &self,
+            sql: &str,
+        ) -> Result<Vec<arrow::record_batch::RecordBatch>, rolap_connector::Error> {
+            self.seen_sql.lock().unwrap().push(sql.to_string());
+            Ok(Vec::new())
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                dialect_id: self.label,
+                ..Capabilities::default()
+            }
+        }
+        fn name(&self) -> &'static str {
+            self.label
+        }
+        async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_catalog_and_path_a_vs_path_b_routing_in_xmla() {
+        let primary_conn = Arc::new(NamedConnector::new("clickhouse"));
+        let doris_conn = Arc::new(NamedConnector::new("doris"));
+        let duckdb_conn = Arc::new(NamedConnector::new("duckdb"));
+
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            primary_conn.clone(),
+            default_schema_path(),
+            Instant::now(),
+        );
+        state.register_datasource(
+            DatasourceConfig {
+                name: "doris_fin".to_string(),
+                kind: rolap_semantic::DatasourceKind::Doris,
+                endpoint: "http://doris:8030".to_string(),
+                database: "finance".to_string(),
+                username: String::new(),
+                password_ref: None,
+                options: Default::default(),
+            },
+            Some(doris_conn.clone()),
+        );
+        state.register_datasource(
+            DatasourceConfig {
+                name: "iceberg_lake".to_string(),
+                kind: rolap_semantic::DatasourceKind::IcebergRest,
+                endpoint: "http://polaris:8181".to_string(),
+                database: "lake".to_string(),
+                username: String::new(),
+                password_ref: None,
+                options: Default::default(),
+            },
+            None,
+        );
+        state.register_connector("duckdb_federated", duckdb_conn.clone());
+
+        // Point Finance cube at Doris (Path A) and create a Lakehouse model.
+        let doris_yaml = include_str!("../../../crates/rolap-ir/tests/fixtures/foodmart.yaml")
+            .replace("datasource: clickhouse", "datasource: doris_fin")
+            .replace("name: Sales", "name: FinanceSales");
+        let finance_model = SemanticModel::load_str(&doris_yaml, "finance.yaml").unwrap();
+        state.register_catalog("Finance", finance_model, None);
+
+        let lake_yaml = include_str!("../../../crates/rolap-ir/tests/fixtures/foodmart.yaml")
+            .replace("datasource: clickhouse", "datasource: iceberg_lake")
+            .replace("name: Sales", "name: LakeSales");
+        let lake_model = SemanticModel::load_str(&lake_yaml, "lake.yaml").unwrap();
+        state.register_catalog("Lakehouse", lake_model, None);
+
+        let (_status, cat_xml) = xmla(
+            &state,
+            "Discover",
+            &discover("MDSCHEMA_CATALOGS", ""),
+        )
+        .await;
+        assert!(cat_xml.contains("<CATALOG_NAME>FoodMart</CATALOG_NAME>"));
+        assert!(cat_xml.contains("<CATALOG_NAME>Finance</CATALOG_NAME>"));
+        assert!(cat_xml.contains("<CATALOG_NAME>Lakehouse</CATALOG_NAME>"));
+
+        // Execute against Finance -> Path A routes to doris_conn.
+        let (status, _) = xmla(
+            &state,
+            "Execute",
+            r#"<Execute xmlns="urn:schemas-microsoft-com:xml-analysis"><Command><Statement>SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [FinanceSales]</Statement></Command><Properties><PropertyList><Catalog>Finance</Catalog></PropertyList></Properties></Execute>"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doris_conn.calls(), 1);
+        assert_eq!(duckdb_conn.calls(), 0);
+
+        // Execute against Lakehouse -> Path B routes to duckdb_conn.
+        let (status, _) = xmla(
+            &state,
+            "Execute",
+            r#"<Execute xmlns="urn:schemas-microsoft-com:xml-analysis"><Command><Statement>SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [LakeSales]</Statement></Command><Properties><PropertyList><Catalog>Lakehouse</Catalog></PropertyList></Properties></Execute>"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(duckdb_conn.calls(), 1);
     }
 }

@@ -7,14 +7,22 @@ import {
   type QueryHistoryWire,
   type QueryStatusName,
 } from '@/lib/queryLog'
+import {
+  mapActiveQueries,
+  mapAuditSummary,
+  mapSystemEventPage,
+  type ActiveQuery,
+  type ActiveQueryWire,
+  type AuditSummarySnapshot,
+  type AuditSummaryWire,
+  type EventStatusName,
+  type SystemEventPage,
+  type SystemEventPageWire,
+} from '@/lib/auditManager'
 
 /**
- * Server-side query history: read, filter, page and purge.
- *
- * The desktop's own `logStore` reads `app.log`, which only contains events from
- * this client process. Queries that `rolap-server` runs for Excel or Power
- * Query never appear there; they live in the durable `query_log` table and are
- * reached through the authenticated control-plane route.
+ * Server-side query history, system events, active query management, and summary
+ * telemetry over the authenticated control plane (ADR-0019).
  */
 export const useQueryLogStore = defineStore('queryLog', () => {
   const page = ref<QueryHistoryPage | null>(null)
@@ -27,9 +35,24 @@ export const useQueryLogStore = defineStore('queryLog', () => {
   /** True while a purge is in flight, so the button cannot be double-fired. */
   const purging = ref(false)
 
-  // The search box is typed into; a request per keystroke would both hammer the
-  // server and race responses.
+  // --- Centralized System Events state (/logs/events) ----------------------
+  const eventsPage = ref<SystemEventPage | null>(null)
+  const eventsCurrentPage = ref(0)
+  const eventsPageSize = ref(50)
+  const eventsSearch = ref('')
+  const eventsStatus = ref<'' | EventStatusName>('')
+  const eventsLoading = ref(false)
+  const eventsError = ref<string | null>(null)
+  const eventsPurging = ref(false)
+
+  // --- Summary & Active Queries state (/logs/summary, /queries/active) -----
+  const summary = ref<AuditSummarySnapshot | null>(null)
+  const activeQueries = ref<ActiveQuery[]>([])
+  const activeLoading = ref(false)
+  const cancellingId = ref<string | null>(null)
+
   let searchTimer: ReturnType<typeof setTimeout> | null = null
+  let eventsSearchTimer: ReturnType<typeof setTimeout> | null = null
 
   const load = async (targetPage = currentPage.value) => {
     loading.value = true
@@ -46,8 +69,6 @@ export const useQueryLogStore = defineStore('queryLog', () => {
       currentPage.value = page.value.page
       loadError.value = null
     } catch (e: any) {
-      // An unreachable server must read as "I could not look", not as "there
-      // are no queries" - the whole point of the page is diagnosis.
       loadError.value = String(e?.message ?? e)
     } finally {
       loading.value = false
@@ -87,13 +108,6 @@ export const useQueryLogStore = defineStore('queryLog', () => {
     await load(0)
   }
 
-  /**
-   * Delete rows and reload from page 0.
-   *
-   * Either `olderThanDays` or `all` - never neither, never both. The Rust
-   * command rejects ambiguity before it reaches the server, and the server
-   * rejects it again for any other client.
-   */
   const purge = async (scope: { olderThanDays?: number; all?: boolean }) => {
     purging.value = true
     try {
@@ -107,6 +121,98 @@ export const useQueryLogStore = defineStore('queryLog', () => {
       return res.deleted ?? 0
     } finally {
       purging.value = false
+    }
+  }
+
+  // --- System Events actions -----------------------------------------------
+
+  const loadEvents = async (targetPage = eventsCurrentPage.value) => {
+    eventsLoading.value = true
+    try {
+      const res = await invoke<SystemEventPageWire>('list_system_events', {
+        filter: {
+          search: eventsSearch.value,
+          status: eventsStatus.value,
+          page: targetPage,
+          pageSize: eventsPageSize.value,
+        },
+      })
+      eventsPage.value = mapSystemEventPage(res)
+      eventsCurrentPage.value = eventsPage.value.page
+      eventsError.value = null
+    } catch (e: any) {
+      eventsError.value = String(e?.message ?? e)
+    } finally {
+      eventsLoading.value = false
+    }
+  }
+
+  const nextEvents = async () => {
+    if (!eventsPage.value?.hasNext) return
+    await loadEvents(eventsCurrentPage.value + 1)
+  }
+
+  const prevEvents = async () => {
+    if (!eventsPage.value?.hasPrev) return
+    await loadEvents(Math.max(0, eventsCurrentPage.value - 1))
+  }
+
+  const setEventsStatus = async (value: '' | EventStatusName) => {
+    eventsStatus.value = value
+    await loadEvents(0)
+  }
+
+  const setEventsSearch = (value: string) => {
+    eventsSearch.value = value
+    if (eventsSearchTimer) clearTimeout(eventsSearchTimer)
+    eventsSearchTimer = setTimeout(() => {
+      eventsSearchTimer = null
+      void loadEvents(0)
+    }, 250)
+  }
+
+  const purgeEvents = async (scope: { olderThanDays?: number; all?: boolean }) => {
+    eventsPurging.value = true
+    try {
+      const res = await invoke<{ deleted: number }>('purge_system_events', {
+        request: {
+          olderThanDays: scope.olderThanDays,
+          all: scope.all ?? false,
+        },
+      })
+      await loadEvents(0)
+      return res.deleted ?? 0
+    } finally {
+      eventsPurging.value = false
+    }
+  }
+
+  // --- Audit summary & in-flight query management --------------------------
+
+  const loadSummary = async () => {
+    const res = await invoke<AuditSummaryWire>('get_audit_summary')
+    summary.value = mapAuditSummary(res)
+    return summary.value
+  }
+
+  const loadActiveQueries = async () => {
+    activeLoading.value = true
+    try {
+      const res = await invoke<{ active?: ActiveQueryWire[] | null }>('list_active_queries')
+      activeQueries.value = mapActiveQueries(res)
+    } finally {
+      activeLoading.value = false
+    }
+  }
+
+  const cancelRunningQuery = async (requestId: string) => {
+    cancellingId.value = requestId
+    try {
+      await invoke('cancel_running_query', { requestId })
+      await loadActiveQueries().catch(() => {})
+      await load(currentPage.value).catch(() => {})
+    } finally {
+      cancellingId.value = null
     }
   }
 
@@ -126,5 +232,28 @@ export const useQueryLogStore = defineStore('queryLog', () => {
     setSearch,
     flushSearch,
     purge,
+    // System events
+    eventsPage,
+    eventsCurrentPage,
+    eventsPageSize,
+    eventsSearch,
+    eventsStatus,
+    eventsLoading,
+    eventsError,
+    eventsPurging,
+    loadEvents,
+    nextEvents,
+    prevEvents,
+    setEventsStatus,
+    setEventsSearch,
+    purgeEvents,
+    // Summary & Active queries
+    summary,
+    activeQueries,
+    activeLoading,
+    cancellingId,
+    loadSummary,
+    loadActiveQueries,
+    cancelRunningQuery,
   }
 })

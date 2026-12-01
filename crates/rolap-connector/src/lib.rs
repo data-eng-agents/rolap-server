@@ -8,11 +8,15 @@ use async_trait::async_trait;
 
 pub mod backends;
 pub mod clickhouse;
+pub mod doris;
 pub mod duckdb;
+pub mod http_sql;
+pub mod starrocks;
 
 pub use backends::{
     ClickHouseConnector, DorisConnector, DuckDBConnector, Endpoint, StarRocksConnector,
 };
+pub use duckdb::DuckDbConfig;
 
 /// Errors surfaced by connector implementations.
 #[derive(Debug, thiserror::Error)]
@@ -31,27 +35,17 @@ pub enum Error {
 /// Common interface every backend (ClickHouse, Doris, StarRocks, DuckDB)
 /// implements, so the SQL compiler and query executor stay backend-agnostic.
 ///
-/// Implementations should prefer ADBC / Arrow Flight SQL where the backend
-/// supports it, and fall back to a native or MySQL-protocol driver where it
-/// doesn't (notably: Doris's Flight SQL support is documented upstream as
-/// experimental, so its MySQL-protocol fallback is mandatory, not optional).
+/// Implementations prefer ADBC / Arrow Flight SQL or native Arrow protocols
+/// where available, with pooled HTTP/MySQL-protocol fallbacks where upstream
+/// Flight SQL is experimental (notably Apache Doris / StarRocks).
 #[async_trait]
 pub trait DatabaseConnector: Send + Sync {
     /// Execute a compiled SQL statement and return the resulting Arrow
     /// record batches.
-    ///
-    /// TODO: return a proper streaming type (e.g. a boxed `Stream` of
-    /// `RecordBatch`) once a streaming dependency is pulled in; a `Vec` is
-    /// a placeholder to keep the trait dependency-light for now.
     async fn execute(&self, sql: &str) -> Result<Vec<arrow::record_batch::RecordBatch>, Error>;
 
     /// Execute with a caller-minted query id, so the governor can cancel
     /// exactly this query when its deadline expires.
-    ///
-    /// The default forwards to [`execute`](DatabaseConnector::execute): a
-    /// backend that cannot name a query (DuckDB is embedded, Doris is a stub)
-    /// stays correct, it just cannot be cancelled server-side. ClickHouse
-    /// overrides it because it has a `KILL QUERY` path.
     async fn execute_with_id(
         &self,
         sql: &str,
@@ -61,12 +55,12 @@ pub trait DatabaseConnector: Send + Sync {
     }
 
     /// Report which optional capabilities this backend supports, so the SQL
-    /// compiler (`rolap-sql`) can decide, e.g., whether to emit exact or
-    /// approximate `COUNT(DISTINCT ...)`, or use materialized-view rewrites.
+    /// compiler (`rolap-sql`) can decide dialect features, exact vs.
+    /// approximate `COUNT(DISTINCT ...)`, query tagging, and MV rewrites.
     fn capabilities(&self) -> Capabilities;
 
-    /// Backend name for SQL compilation (`"clickhouse"` / `"duckdb"`).
-    /// Defaults to the type name; backends override with the dialect key.
+    /// Backend name for SQL compilation (`"clickhouse"` / `"doris"` /
+    /// `"starrocks"` / `"duckdb"`). Defaults to `"clickhouse"`.
     fn name(&self) -> &'static str {
         "clickhouse"
     }
@@ -76,12 +70,12 @@ pub trait DatabaseConnector: Send + Sync {
     async fn cancel(&self, query_id: &str) -> Result<(), Error>;
 }
 
-/// Backend capability flags consulted by the SQL compiler.
+/// Backend capability flags consulted by the SQL compiler and query executor.
 ///
-/// Intentionally a plain struct of booleans/limits rather than a
+/// Intentionally a plain struct of booleans/metadata rather than a
 /// trait-object-based capability system — capabilities are data, and the
 /// compiler should be able to reason about them without dynamic dispatch.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capabilities {
     /// Backend supports exact `COUNT(DISTINCT ...)` efficiently at scale.
     pub exact_distinct_count: bool,
@@ -89,4 +83,20 @@ pub struct Capabilities {
     pub materialized_view_rewrite: bool,
     /// Backend supports approximate aggregation functions (e.g. HLL).
     pub approx_aggregations: bool,
+    /// Backend supports `WITH` common table expressions cleanly.
+    pub supports_cte: bool,
+    /// Backend supports SQL window functions (`OVER (...)`).
+    pub supports_window_functions: bool,
+    /// Backend supports `GROUP BY GROUPING SETS` / `ROLLUP` / `CUBE`.
+    pub supports_rollup_grouping_sets: bool,
+    /// Backend supports `ARRAY JOIN` / `UNNEST` patterns.
+    pub supports_array_join: bool,
+    /// Backend safely ignores leading `/* rolap_request_id=... */` comments.
+    pub supports_query_comment_tags: bool,
+    /// Backend supports server-side query cancellation (`KILL QUERY` / Flight cancel).
+    pub supports_kill_query: bool,
+    /// Backend can query external Iceberg/Delta tables directly.
+    pub supports_iceberg_external: bool,
+    /// Canonical SQL dialect identifier (`"clickhouse"`, `"doris"`, `"starrocks"`, `"duckdb"`).
+    pub dialect_id: &'static str,
 }

@@ -552,6 +552,7 @@ where
 /// `commands::schema::*` in `lib.rs` — `generate_handler!` resolves each
 /// command's hidden `__cmd__` companion in its defining module, so a `pub
 /// use` re-export is not sufficient.
+pub mod audit;
 pub mod logs;
 pub mod query_log;
 pub mod schema;

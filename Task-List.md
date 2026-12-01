@@ -8,11 +8,46 @@ still worth reading.
 
 Legend: `[ ]` not started · `[~]` in progress · `[x]` done · `[!]` blocked
 
-Last updated: 2026-11-13.
+Last updated: 2026-12-01.
 
 ---
 
-## Active — Desktop UI milestones (M0–M7)
+## Active — V2 Platform Roadmap (P0–P3)
+
+Strategic evolution toward a full multi-catalog, hybrid ClickHouse / Doris /
+StarRocks / DuckDB v2 Lakehouse platform with dual Excel + Power BI support,
+Centralized Log & Audit Manager, and Visual Cube Designer inside `OlapAssist Studio`.
+(`plans/` is the canonical task-plan folder in this repository.)
+
+### Priority Matrix & Master Index
+
+| Priority | Task / Feature Track | ADRs | PLAN | SPEC | Status |
+|---|---|---|---|---|---|
+| **P0** | **Centralized Log & Audit Manager** (`CentralAuditManager`, `system_events`, `InFlightRegistry` + `/queries/{id}/cancel`, `/logs/events`, `/logs/summary`, Studio Dashboard + `Logs` correlation) | [`ADR-0019`](docs/adr/0019-centralized-log-and-audit-manager.md) | [`CENTRALIZED-LOG-AUDIT-MANAGER-PLAN.md`](plans/CENTRALIZED-LOG-AUDIT-MANAGER-PLAN.md) | [`CENTRALIZED-LOG-AUDIT-MANAGER-SPEC.md`](plans/CENTRALIZED-LOG-AUDIT-MANAGER-SPEC.md) | `[~]` |
+| **P0** | **Multi-Catalog Registry, Real Cache (L0–L3), & Pooled Connectors** (`rolap-cache` Moka L0–L3 + `/cache/*`, `ClickHouseConnector` client reuse, dynamic catalog name helpers, DuckDB pool prep) | [`ADR-0016`](docs/adr/0016-duckdb-hybrid-lakehouse-federation.md) · [`ADR-0017`](docs/adr/0017-multi-catalog-datasource-registry.md) | [`MULTI-CATALOG-CACHE-POOLING-PLAN.md`](plans/MULTI-CATALOG-CACHE-POOLING-PLAN.md) | [`MULTI-CATALOG-CACHE-POOLING-SPEC.md`](plans/MULTI-CATALOG-CACHE-POOLING-SPEC.md) | `[~]` |
+| **P1** | **Hybrid Engines & DuckDB v2 Lakehouse Federation** (`DorisConnector`, `StarRocksConnector`, `rolap-sql` dialects, DuckDB `DuckDbPool` + Lakehouse extensions + Path A/Path B router, `CatalogRegistry`/`DatasourceRegistry`, `/catalogs`, `/datasources`) | [`ADR-0016`](docs/adr/0016-duckdb-hybrid-lakehouse-federation.md) · [`ADR-0017`](docs/adr/0017-multi-catalog-datasource-registry.md) | [`HYBRID-ENGINES-LAKEHOUSE-PLAN.md`](plans/HYBRID-ENGINES-LAKEHOUSE-PLAN.md) | [`HYBRID-ENGINES-LAKEHOUSE-SPEC.md`](plans/HYBRID-ENGINES-LAKEHOUSE-SPEC.md) | `[~]` |
+| **P1** | **Postgres HA Audit Read/Purge + SQL `request_id` Tagging + Retention** (`PostgresSink` read/purge parity, SQL comment tagging in `rolap-xmla`, `enforce_retention` + startup retention policy; OTLP exporter remaining) | [`ADR-0019`](docs/adr/0019-centralized-log-and-audit-manager.md) | [`CENTRALIZED-LOG-AUDIT-MANAGER-PLAN.md`](plans/CENTRALIZED-LOG-AUDIT-MANAGER-PLAN.md) | [`CENTRALIZED-LOG-AUDIT-MANAGER-SPEC.md`](plans/CENTRALIZED-LOG-AUDIT-MANAGER-SPEC.md) | `[~]` |
+| **P1/P2** | **OLAP IR & SQL Compiler Analytical Depth** (CTE DAG, multi-hop snowflake & M2M bridges, `YTD`/`ParallelPeriod`/Windows, `Filter()`/`HAVING`/`NON EMPTY` pushdown, semi-additive measures, MV routing) | [`ADR-0001`](docs/adr/0001-olap-ir-as-architectural-center.md) | [`OLAP-IR-SQL-DEPTH-PLAN.md`](plans/OLAP-IR-SQL-DEPTH-PLAN.md) | [`OLAP-IR-SQL-DEPTH-SPEC.md`](plans/OLAP-IR-SQL-DEPTH-SPEC.md) | `[ ]` |
+| **P2** | **OlapAssist Studio Visual Cube Designer & Analytical Workbench** (`VueFlow` canvas ↔ YAML, physical schema introspector, connected `Explorer` → Pivot → MDX → `FilterBuilder` → Pivot Matrix, `EXPLAIN MDX`, `.odc`/`.pbids` exports) | [`ADR-0020`](docs/adr/0020-visual-cube-designer-bidirectional-yaml.md) · [`DESKTOP-UI-SPEC.md`](plans/DESKTOP-UI-SPEC.md) | [`STUDIO-VISUAL-DESIGNER-UX-PLAN.md`](plans/STUDIO-VISUAL-DESIGNER-UX-PLAN.md) | [`STUDIO-VISUAL-DESIGNER-UX-SPEC.md`](plans/STUDIO-VISUAL-DESIGNER-UX-SPEC.md) | `[ ]` |
+| **P3** | **Power BI Dual-Track & Enterprise Auth** (Track 1: Arrow Flight SQL DirectQuery + `.mez`/`.pbids`; Track 2: XMLA Level 3 `TMSCHEMA_*`/`ms-binxml` + `rolap-dax`; OIDC/JWT dynamic RLS binding) | [`ADR-0018`](docs/adr/0018-power-bi-tabular-and-flight-sql.md) | [`POWERBI-TABULAR-DAX-PLAN.md`](plans/POWERBI-TABULAR-DAX-PLAN.md) | [`POWERBI-TABULAR-DAX-SPEC.md`](plans/POWERBI-TABULAR-DAX-SPEC.md) | `[ ]` |
+
+### P0 Execution Breakdown (Code Written — Pending Host `cargo` Verification; Frontend Green)
+
+- `[~]` **P0.1 `rolap-cache` real L0–L3 Moka engine:** byte-weighted L3 + TTL, hit/miss/eviction metrics, role-isolated keys, surgical `invalidate_catalog` / `invalidate_cube` (code & 4 Rust unit tests written; awaiting host `scripts/cargo.ps1 test -p rolap-cache`).
+- `[~]` **P0.2 `rolap-audit` Centralized Audit Manager (`CentralAuditManager`):** `SystemEvent`, `EventType`, `EventLogSink`, `TursoSink` `system_events` table + `summary()`, `prepare_backend_sql` request-id comment policy (code & 4 Rust unit tests written; awaiting host `scripts/cargo.ps1 test -p rolap-audit`).
+- `[~]` **P0.3 `rolap-xmla` & `rolap-server` runtime wiring:** `InFlightRegistry` on `AppState` with RAII drop cleanup, `/logs/events`, `/logs/summary`, `/queries/active`, `/queries/{request_id}/cancel`, `/cache/stats`, `/cache/invalidate`, dynamic `catalog_names()` foundation, and capability updates (code & Rust tests written; awaiting host `scripts/cargo.ps1 test`).
+- `[~]` **P0.4 `rolap-connector` pooling foundation:** reusable client slot on `ClickHouseConnector` with transparent reconnect on stale connection (code & unit test written; awaiting host `scripts/cargo.ps1 test -p rolap-connector`).
+- `[x]` **P0.5 `OlapAssist Studio` P0 observability (Frontend verified · Rust commands written):** Tauri commands (`commands/audit.rs`: `list_system_events`, `purge_system_events`, `get_audit_summary`, `list_active_queries`, `cancel_running_query`, `get_cache_stats`, `invalidate_cache`), `src/lib/auditManager.ts` + tests, live Dashboard (`Index.vue`) telemetry, `Logs.vue` `System events` tab, active query cancel bar, & `request_id` cross-jump (`npm test` 148/148, `vue-tsc` 0 errors, `vite build` run in container; `cargo test -p rolap-desktop` pending host Rust toolchain).
+
+### P1 Execution Breakdown (Code Written — Pending Host `cargo` Verification)
+
+- `[~]` **P1.1 Multi-engine connectors & SQL dialects (`rolap-connector`, `rolap-sql`):** `DorisConnector` and `StarRocksConnector` (pooled HTTP SQL + JSON/NDJSON Arrow decoders + `KILL QUERY`), `rolap-sql` `doris` & `starrocks` MySQL-family dialects, expanded `Capabilities`, and concurrent `DuckDbPool` removing global `DUCKDB_LOCK` with `DuckDbConfig` Lakehouse extension/guardrail preamble (awaiting host `scripts/cargo.ps1 test`).
+- `[~]` **P1.2 Multi-catalog / datasource registry & Path A/B routing (`rolap-semantic`, `rolap-ir`, `rolap-xmla`, `rolap-server`):** `CatalogRegistry`, `DatasourceRegistry`, `ExecutionPath` (`NativePushdown` vs. `DuckDbFederation` preserving `ADR-0001` predicates in `rolap-ir`), XMLA `<Catalog>` routing in `Discover` & `Execute`, `InFlightRegistry::connector_for` cancellation dispatch, `rolap.toml` `[[datasources]]`/`[[catalogs]]` + `ROLAP_BACKEND` wiring, and `GET /catalogs` + `GET /datasources` secret-redacted endpoints (awaiting host `scripts/cargo.ps1 test`).
+- `[~]` **P1.3 Centralized Audit P1 (`rolap-audit`, `rolap-xmla`, `rolap-server`):** `/* rolap_request_id=<uuid> */` injection on outgoing backend SQL (keeping reported `QueryResult.sql` clean), `PostgresSink` query/event read & purge parity (`--features postgres`), and `CentralAuditManager::enforce_retention` + startup `audit_retention_days` / `ROLAP_AUDIT_RETENTION_DAYS` enforcement (awaiting host `scripts/cargo.ps1 test`; optional OTLP trace exporter remains planned).
+
+---
+
+## Completed — Desktop UI milestones (M0–M7)
 
 PLAN: [`plans/DESKTOP-UI-PLAN.md`](plans/DESKTOP-UI-PLAN.md)
 SPEC: [`plans/DESKTOP-UI-SPEC.md`](plans/DESKTOP-UI-SPEC.md)

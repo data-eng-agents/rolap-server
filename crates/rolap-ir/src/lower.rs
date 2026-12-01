@@ -1712,6 +1712,7 @@ mod tests {
         Dimension {
             name: name.to_string(),
             table: table.to_string(),
+            datasource: None,
             join: rolap_semantic::Join {
                 fact_column: key.to_string(),
                 dim_column: key.to_string(),
@@ -1724,6 +1725,7 @@ mod tests {
     fn test_cube() -> Cube {
         Cube {
             name: "Sales".to_string(),
+            catalog: None,
             description: None,
             datasource: "ch".to_string(),
             fact_table: "foodmart.sales_fact_1997".to_string(),

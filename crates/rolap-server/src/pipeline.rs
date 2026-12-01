@@ -8,12 +8,18 @@
 //! this module re-exports it and adds the server-specific state construction
 //! (schema loading + connector wiring).
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rolap_connector::ClickHouseConnector;
-use rolap_semantic::SemanticModel;
+use rolap_connector::{
+    ClickHouseConnector, DatabaseConnector, DorisConnector, DuckDBConnector, StarRocksConnector,
+};
+use rolap_semantic::{DatasourceConfig, DatasourceKind, SemanticModel};
 
 pub use rolap_xmla::routes::AppState;
+
+use crate::config::{CatalogFileEntry, DatasourceFileEntry, Settings};
 
 /// Load the semantic model from a schema file path (env `ROLAP_SCHEMA`,
 /// default `schemas/examples/sales_cube.yaml`).
@@ -22,7 +28,7 @@ pub fn load_model() -> anyhow::Result<SemanticModel> {
 }
 
 /// Load a semantic model from an explicit path.
-pub fn load_model_from(path: &std::path::Path) -> anyhow::Result<SemanticModel> {
+pub fn load_model_from(path: &Path) -> anyhow::Result<SemanticModel> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("cannot read schema {}: {e}", path.display()))?;
     let model = SemanticModel::load_str(&text, &path.display().to_string())
@@ -41,6 +47,145 @@ pub fn clickhouse_connector() -> anyhow::Result<ClickHouseConnector> {
         std::env::var("ROLAP_CLICKHOUSE_DATABASE").unwrap_or_else(|_| "foodmart".to_string());
     ClickHouseConnector::connect(&endpoint, &user, &password, &database)
         .map_err(|e| anyhow::anyhow!("clickhouse connector: {e}"))
+}
+
+/// Instantiate a concrete [`DatabaseConnector`] for a [`DatasourceKind`].
+pub fn build_connector_for(
+    kind: DatasourceKind,
+    endpoint: &str,
+    username: &str,
+    password: &str,
+    database: &str,
+) -> anyhow::Result<Arc<dyn DatabaseConnector + Send + Sync>> {
+    match kind {
+        DatasourceKind::ClickHouse => Ok(Arc::new(
+            ClickHouseConnector::connect(endpoint, username, password, database)
+                .map_err(|e| anyhow::anyhow!("clickhouse connector: {e}"))?,
+        )),
+        DatasourceKind::Doris => Ok(Arc::new(
+            DorisConnector::connect(endpoint, username, password, database)
+                .map_err(|e| anyhow::anyhow!("doris connector: {e}"))?,
+        )),
+        DatasourceKind::StarRocks => Ok(Arc::new(
+            StarRocksConnector::connect(endpoint, username, password, database)
+                .map_err(|e| anyhow::anyhow!("starrocks connector: {e}"))?,
+        )),
+        DatasourceKind::DuckDB
+        | DatasourceKind::IcebergRest
+        | DatasourceKind::Delta
+        | DatasourceKind::ParquetS3
+        | DatasourceKind::DuckLake => Ok(Arc::new(
+            DuckDBConnector::connect(endpoint, username, password, database)
+                .map_err(|e| anyhow::anyhow!("duckdb connector: {e}"))?,
+        )),
+    }
+}
+
+fn resolve_secret_ref(password_ref: Option<&str>) -> String {
+    let Some(raw) = password_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let var_name = raw.strip_prefix("env:").unwrap_or(raw).trim();
+    std::env::var(var_name).unwrap_or_default()
+}
+
+fn primary_connector_for(
+    backend: &str,
+    primary_ds_name: String,
+) -> anyhow::Result<(DatasourceConfig, Arc<dyn DatabaseConnector + Send + Sync>)> {
+    let normalized = backend.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "clickhouse" => {
+            let endpoint = std::env::var("ROLAP_CLICKHOUSE_ENDPOINT")
+                .unwrap_or_else(|_| "localhost:9000".to_string());
+            let username =
+                std::env::var("ROLAP_CLICKHOUSE_USER").unwrap_or_else(|_| "rolap".to_string());
+            let password =
+                std::env::var("ROLAP_CLICKHOUSE_PASSWORD").unwrap_or_else(|_| "rolap".to_string());
+            let database = std::env::var("ROLAP_CLICKHOUSE_DATABASE")
+                .unwrap_or_else(|_| "foodmart".to_string());
+            let conn = ClickHouseConnector::connect(&endpoint, &username, &password, &database)
+                .map_err(|e| anyhow::anyhow!("clickhouse connector: {e}"))?;
+            let cfg = DatasourceConfig {
+                name: primary_ds_name,
+                kind: DatasourceKind::ClickHouse,
+                endpoint,
+                database,
+                username,
+                password_ref: Some("env:ROLAP_CLICKHOUSE_PASSWORD".to_string()),
+                options: BTreeMap::new(),
+            };
+            Ok((cfg, Arc::new(conn)))
+        }
+        "doris" => {
+            let endpoint = std::env::var("ROLAP_DORIS_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:8030".to_string());
+            let username =
+                std::env::var("ROLAP_DORIS_USER").unwrap_or_else(|_| "root".to_string());
+            let password = std::env::var("ROLAP_DORIS_PASSWORD").unwrap_or_default();
+            let database =
+                std::env::var("ROLAP_DORIS_DATABASE").unwrap_or_else(|_| "foodmart".to_string());
+            let conn = DorisConnector::connect(&endpoint, &username, &password, &database)
+                .map_err(|e| anyhow::anyhow!("doris connector: {e}"))?;
+            let cfg = DatasourceConfig {
+                name: primary_ds_name,
+                kind: DatasourceKind::Doris,
+                endpoint,
+                database,
+                username,
+                password_ref: std::env::var("ROLAP_DORIS_PASSWORD")
+                    .ok()
+                    .filter(|p| !p.is_empty())
+                    .map(|_| "env:ROLAP_DORIS_PASSWORD".to_string()),
+                options: BTreeMap::new(),
+            };
+            Ok((cfg, Arc::new(conn)))
+        }
+        "starrocks" => {
+            let endpoint = std::env::var("ROLAP_STARROCKS_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:8030".to_string());
+            let username =
+                std::env::var("ROLAP_STARROCKS_USER").unwrap_or_else(|_| "root".to_string());
+            let password = std::env::var("ROLAP_STARROCKS_PASSWORD").unwrap_or_default();
+            let database = std::env::var("ROLAP_STARROCKS_DATABASE")
+                .unwrap_or_else(|_| "foodmart".to_string());
+            let conn = StarRocksConnector::connect(&endpoint, &username, &password, &database)
+                .map_err(|e| anyhow::anyhow!("starrocks connector: {e}"))?;
+            let cfg = DatasourceConfig {
+                name: primary_ds_name,
+                kind: DatasourceKind::StarRocks,
+                endpoint,
+                database,
+                username,
+                password_ref: std::env::var("ROLAP_STARROCKS_PASSWORD")
+                    .ok()
+                    .filter(|p| !p.is_empty())
+                    .map(|_| "env:ROLAP_STARROCKS_PASSWORD".to_string()),
+                options: BTreeMap::new(),
+            };
+            Ok((cfg, Arc::new(conn)))
+        }
+        "duckdb" => {
+            let endpoint = std::env::var("ROLAP_DUCKDB_PATH")
+                .or_else(|_| std::env::var("ROLAP_DUCKDB_SAMPLE"))
+                .unwrap_or_else(|_| ":memory:".to_string());
+            let conn = DuckDBConnector::connect(&endpoint, "", "", "")
+                .map_err(|e| anyhow::anyhow!("duckdb connector: {e}"))?;
+            let cfg = DatasourceConfig {
+                name: primary_ds_name,
+                kind: DatasourceKind::DuckDB,
+                endpoint,
+                database: String::new(),
+                username: String::new(),
+                password_ref: None,
+                options: BTreeMap::new(),
+            };
+            Ok((cfg, Arc::new(conn)))
+        }
+        other => anyhow::bail!(
+            "unsupported backend `{other}` (expected clickhouse, doris, starrocks, or duckdb)"
+        ),
+    }
 }
 
 /// Governor limits from the environment (SPEC §1.5 item 18).
@@ -83,12 +228,137 @@ pub fn app_state() -> anyhow::Result<AppState> {
 ///
 /// A service must use this: its working directory is not the repository, so the
 /// relative default path resolves to nothing and the process exits at startup.
-pub fn app_state_at(schema: &std::path::Path) -> anyhow::Result<AppState> {
-    let model = load_model_from(schema)?;
-    let connector = clickhouse_connector()?;
-    Ok(AppState::new(Arc::new(model), Arc::new(connector))
-        .with_schema_path(schema)
-        .with_limits(governor_limits()))
+pub fn app_state_at(schema: &Path) -> anyhow::Result<AppState> {
+    let settings = Settings {
+        schema: Some(schema.to_string_lossy().to_string()),
+        backend: std::env::var("ROLAP_BACKEND").unwrap_or_else(|_| "clickhouse".to_string()),
+        ..Settings::default()
+    };
+    app_state_from_settings(&settings)
+}
+
+/// Build [`AppState`] from resolved [`Settings`] (`rolap.toml` + `ROLAP_*` + CLI),
+/// wiring primary + additional datasources, multi-catalog schemas, and DuckDB v2
+/// Path B federation when configured.
+pub fn app_state_from_settings(settings: &Settings) -> anyhow::Result<AppState> {
+    let schema = settings.schema_path();
+    let model = load_model_from(&schema)?;
+    let primary_ds_name = model
+        .cubes()
+        .first()
+        .map(|c| c.datasource.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| settings.backend.clone());
+    let (primary_cfg, primary_conn) = primary_connector_for(&settings.backend, primary_ds_name)?;
+
+    let state = AppState::new(Arc::new(model), primary_conn.clone())
+        .with_schema_path(&schema)
+        .with_limits(governor_limits());
+    state.register_datasource(primary_cfg, Some(primary_conn));
+
+    let mut need_federation = state
+        .model_snapshot()
+        .cubes()
+        .iter()
+        .any(|c| {
+            c.dimensions.iter().any(|d| {
+                d.datasource
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|ds| !ds.is_empty() && ds != c.datasource.trim())
+            })
+        });
+    let mut register_ds_entry = |entry: &DatasourceFileEntry| -> anyhow::Result<()> {
+        if entry.kind.is_lakehouse_or_duckdb() {
+            need_federation = true;
+        }
+        let password = resolve_secret_ref(entry.password_ref.as_deref());
+        let conn = build_connector_for(
+            entry.kind,
+            &entry.endpoint,
+            &entry.username,
+            &password,
+            &entry.database,
+        )?;
+        state.register_datasource(
+            DatasourceConfig {
+                name: entry.name.clone(),
+                kind: entry.kind,
+                endpoint: entry.endpoint.clone(),
+                database: entry.database.clone(),
+                username: entry.username.clone(),
+                password_ref: entry.password_ref.clone(),
+                options: BTreeMap::new(),
+            },
+            Some(conn),
+        );
+        Ok(())
+    };
+
+    for entry in &settings.datasources {
+        register_ds_entry(entry)?;
+    }
+
+    if let Ok(raw_ds) = std::env::var("ROLAP_DATASOURCES_JSON") {
+        let trimmed = raw_ds.trim();
+        if !trimmed.is_empty() {
+            let parsed: Vec<DatasourceConfig> = serde_json::from_str(trimmed)
+                .map_err(|e| anyhow::anyhow!("invalid ROLAP_DATASOURCES_JSON: {e}"))?;
+            for cfg in parsed {
+                if cfg.kind.is_lakehouse_or_duckdb() {
+                    need_federation = true;
+                }
+                let password = resolve_secret_ref(cfg.password_ref.as_deref());
+                let conn = build_connector_for(
+                    cfg.kind,
+                    &cfg.endpoint,
+                    &cfg.username,
+                    &password,
+                    &cfg.database,
+                )?;
+                state.register_datasource(cfg, Some(conn));
+            }
+        }
+    }
+
+    let mut catalogs_to_load: Vec<CatalogFileEntry> = settings.catalogs.clone();
+    if let Ok(raw_cats) = std::env::var("ROLAP_CATALOGS_JSON") {
+        let trimmed = raw_cats.trim();
+        if !trimmed.is_empty() {
+            let parsed: Vec<CatalogFileEntry> = serde_json::from_str(trimmed)
+                .map_err(|e| anyhow::anyhow!("invalid ROLAP_CATALOGS_JSON: {e}"))?;
+            catalogs_to_load.extend(parsed);
+        }
+    }
+
+    for cat in catalogs_to_load {
+        let cat_path = PathBuf::from(&cat.schema);
+        let cat_model = load_model_from(&cat_path)?;
+        if cat_model.cubes().iter().any(|c| {
+            c.dimensions.iter().any(|d| {
+                d.datasource
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|ds| !ds.is_empty() && ds != c.datasource.trim())
+            })
+        }) {
+            need_federation = true;
+        }
+        state.register_catalog(cat.name, cat_model, Some(cat_path));
+    }
+
+    let fed_path = std::env::var("ROLAP_DUCKDB_FEDERATION_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if need_federation || fed_path.is_some() {
+        let endpoint = fed_path.unwrap_or_else(|| ":memory:".to_string());
+        let fed_conn = DuckDBConnector::connect(&endpoint, "", "", "")
+            .map_err(|e| anyhow::anyhow!("duckdb federation connector: {e}"))?;
+        state.register_connector("duckdb_federated", Arc::new(fed_conn));
+    }
+
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -114,5 +384,50 @@ mod tests {
         assert!(path.is_file(), "missing {}", path.display());
         let state = app_state_at(&path).expect("an absolute schema path loads");
         assert_eq!(state.schema_path(), path.as_path());
+        assert_eq!(state.datasource_summaries().len(), 1);
+    }
+
+    #[test]
+    fn app_state_from_settings_registers_doris_lakehouse_and_extra_catalogs() {
+        let path = example_schema();
+        let settings = Settings {
+            schema: Some(path.to_string_lossy().to_string()),
+            backend: "doris".to_string(),
+            datasources: vec![
+                DatasourceFileEntry {
+                    name: "sr_mart".to_string(),
+                    kind: DatasourceKind::StarRocks,
+                    endpoint: "http://127.0.0.1:8030".to_string(),
+                    database: "analytics".to_string(),
+                    username: "root".to_string(),
+                    password_ref: Some("env:ROLAP_NONEXISTENT_PASS".to_string()),
+                },
+                DatasourceFileEntry {
+                    name: "polaris_lake".to_string(),
+                    kind: DatasourceKind::IcebergRest,
+                    endpoint: "http://127.0.0.1:8181".to_string(),
+                    database: "warehouse".to_string(),
+                    username: String::new(),
+                    password_ref: None,
+                },
+            ],
+            catalogs: vec![CatalogFileEntry {
+                name: "Finance".to_string(),
+                schema: path.to_string_lossy().to_string(),
+            }],
+            ..Settings::default()
+        };
+
+        let state = app_state_from_settings(&settings).expect("multi-engine settings load");
+        assert_eq!(state.connector().name(), "doris");
+        let names = state.catalog_names();
+        assert!(names.contains(&"FoodMart".to_string()), "{names:?}");
+        assert!(names.contains(&"Finance".to_string()), "{names:?}");
+
+        let summaries = state.datasource_summaries();
+        assert!(summaries.iter().any(|d| d.name == "sr_mart" && d.dialect == "starrocks"));
+        assert!(summaries
+            .iter()
+            .any(|d| d.name == "polaris_lake" && d.is_lakehouse && d.dialect == "duckdb"));
     }
 }

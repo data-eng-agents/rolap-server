@@ -20,6 +20,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod manager;
+pub use manager::{
+    AuditSummary, CentralAuditManager, EventFilter, EventLogSink, EventPage, EventStatus,
+    EventType, NoopEventSink, RetentionReport, SystemEvent,
+};
+
 /// One row of the durable query log — see `docs/OBSERVABILITY.md §2.1` for
 /// the matching schema (both sinks use the same shape).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,13 +218,11 @@ pub use postgres_sink::PostgresSink;
 #[cfg(feature = "postgres")]
 mod postgres_sink {
     use super::*;
-    use sqlx::PgPool;
+    use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
     /// Multi-node HA sink — see the module docs for when this is the right
-    /// choice over the default `TursoSink`. Expects the `query_log` table
-    /// (and the control plane's `users`/`tenants` tables it references) to
-    /// already exist; this crate does not own migrations — see
-    /// `rolap migrate` in `docs/CLI.md`.
+    /// choice over the default `TursoSink`. Expects `query_log` and
+    /// `system_events` tables to exist via `rolap migrate`.
     pub struct PostgresSink {
         pool: PgPool,
     }
@@ -226,6 +230,74 @@ mod postgres_sink {
     impl PostgresSink {
         pub fn new(pool: PgPool) -> Self {
             Self { pool }
+        }
+    }
+
+    fn decode_query_row(row: &sqlx::postgres::PgRow) -> Result<QueryLogEntry, Error> {
+        let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+        let raw_status: String = row.try_get("status").map_err(map_err)?;
+        let status = QueryStatus::parse(raw_status.trim().trim_matches('"'))
+            .unwrap_or(QueryStatus::Error);
+        Ok(QueryLogEntry {
+            request_id: row.try_get("request_id").map_err(map_err)?,
+            user_id: row.try_get("user_id").map_err(map_err)?,
+            tenant_id: row.try_get("tenant_id").map_err(map_err)?,
+            cube: row.try_get("cube").map_err(map_err)?,
+            mdx_text: row.try_get("mdx_text").map_err(map_err)?,
+            compiled_sql: row.try_get("compiled_sql").map_err(map_err)?,
+            backend: row.try_get("backend").map_err(map_err)?,
+            started_at: row.try_get("started_at").map_err(map_err)?,
+            duration_ms: row.try_get("duration_ms").map_err(map_err)?,
+            row_count: row.try_get("row_count").map_err(map_err)?,
+            status,
+            error_message: row.try_get("error_message").map_err(map_err)?,
+        })
+    }
+
+    fn push_query_filters<'a>(qb: &mut QueryBuilder<'a, Postgres>, filter: &'a QueryFilter) {
+        let mut has_where = false;
+        let mut sep = |qb: &mut QueryBuilder<'a, Postgres>| {
+            if has_where {
+                qb.push(" AND ");
+            } else {
+                qb.push(" WHERE ");
+                has_where = true;
+            }
+        };
+
+        if let Some(search) = &filter.search {
+            sep(qb);
+            let pattern = format!("%{search}%");
+            qb.push("(");
+            qb.push("mdx_text ILIKE ").push_bind(pattern.clone());
+            qb.push(" OR COALESCE(compiled_sql, '') ILIKE ").push_bind(pattern.clone());
+            qb.push(" OR cube ILIKE ").push_bind(pattern.clone());
+            qb.push(" OR COALESCE(error_message, '') ILIKE ").push_bind(pattern);
+            qb.push(")");
+        }
+        if let Some(status) = filter.status {
+            sep(qb);
+            let bare = status.as_str().to_string();
+            let quoted = serde_json::to_string(&status).unwrap_or_else(|_| bare.clone());
+            qb.push("(status = ").push_bind(bare);
+            qb.push(" OR status = ").push_bind(quoted);
+            qb.push(")");
+        }
+        if let Some(cube) = &filter.cube {
+            sep(qb);
+            qb.push("cube = ").push_bind(cube.clone());
+        }
+        if let Some(user_id) = filter.user_id {
+            sep(qb);
+            qb.push("user_id = ").push_bind(user_id);
+        }
+        if let Some(from) = filter.from {
+            sep(qb);
+            qb.push("started_at >= ").push_bind(from);
+        }
+        if let Some(to) = filter.to {
+            sep(qb);
+            qb.push("started_at <= ").push_bind(to);
         }
     }
 
@@ -250,7 +322,7 @@ mod postgres_sink {
             .bind(entry.started_at)
             .bind(entry.duration_ms)
             .bind(entry.row_count)
-            .bind(serde_json::to_string(&entry.status).unwrap_or_default())
+            .bind(entry.status.as_str())
             .bind(&entry.error_message)
             .execute(&self.pool)
             .await
@@ -258,25 +330,276 @@ mod postgres_sink {
             Ok(())
         }
 
-        /// Reading is not implemented for Postgres yet.
-        ///
-        /// The table is created by `rolap migrate`, which this crate does not
-        /// own, so its column types are not known here (`started_at` could be
-        /// `timestamptz` or `text`). Guessing would compile and then fail at
-        /// runtime against a real schema. Returning `Unsupported` makes the
-        /// API answer 501 instead of pretending the log is empty.
-        async fn query_page(&self, _filter: &QueryFilter) -> Result<QueryPage, Error> {
-            Err(Error::Unsupported(
-                "browsing the query log is implemented for the embedded Turso store only"
-                    .to_string(),
-            ))
+        async fn recent_for_user(
+            &self,
+            user_id: Uuid,
+            limit: u32,
+        ) -> Result<Vec<QueryLogEntry>, Error> {
+            let rows = sqlx::query(
+                r#"
+                SELECT request_id, user_id, tenant_id, cube, mdx_text, compiled_sql,
+                       backend, started_at, duration_ms, row_count, status, error_message
+                FROM query_log
+                WHERE user_id = $1
+                ORDER BY started_at DESC
+                LIMIT $2
+                "#,
+            )
+            .bind(user_id)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            rows.iter().map(decode_query_row).collect()
         }
 
-        async fn purge(&self, _cutoff: Option<DateTime<Utc>>) -> Result<usize, Error> {
-            Err(Error::Unsupported(
-                "purging the query log is implemented for the embedded Turso store only"
-                    .to_string(),
-            ))
+        async fn query_page(&self, filter: &QueryFilter) -> Result<QueryPage, Error> {
+            let page_size = filter.page_size.max(1);
+            let offset = filter.page.saturating_mul(page_size) as i64;
+
+            let mut count_qb = QueryBuilder::new("SELECT COUNT(*)::BIGINT AS total FROM query_log");
+            push_query_filters(&mut count_qb, filter);
+            let count_row = count_qb
+                .build()
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| Error::Sink(e.to_string()))?;
+            let total: i64 = count_row
+                .try_get("total")
+                .map_err(|e| Error::Sink(e.to_string()))?;
+
+            let mut data_qb = QueryBuilder::new(
+                "SELECT request_id, user_id, tenant_id, cube, mdx_text, compiled_sql, \
+                 backend, started_at, duration_ms, row_count, status, error_message \
+                 FROM query_log",
+            );
+            push_query_filters(&mut data_qb, filter);
+            data_qb.push(" ORDER BY started_at DESC LIMIT ");
+            data_qb.push_bind(page_size as i64);
+            data_qb.push(" OFFSET ");
+            data_qb.push_bind(offset);
+
+            let rows = data_qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| Error::Sink(e.to_string()))?;
+            let entries = rows
+                .iter()
+                .map(decode_query_row)
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(QueryPage {
+                entries,
+                total: total.max(0) as usize,
+                page: filter.page,
+                page_size,
+            })
+        }
+
+        async fn purge(&self, cutoff: Option<DateTime<Utc>>) -> Result<usize, Error> {
+            let res = match cutoff {
+                Some(ts) => {
+                    sqlx::query("DELETE FROM query_log WHERE started_at < $1")
+                        .bind(ts)
+                        .execute(&self.pool)
+                        .await
+                }
+                None => sqlx::query("DELETE FROM query_log").execute(&self.pool).await,
+            }
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            Ok(res.rows_affected() as usize)
+        }
+    }
+
+    fn decode_event_row(row: &sqlx::postgres::PgRow) -> Result<SystemEvent, Error> {
+        let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+        let raw_type: String = row.try_get("event_type").map_err(map_err)?;
+        let raw_status: String = row.try_get("status").map_err(map_err)?;
+        Ok(SystemEvent {
+            event_id: row.try_get("event_id").map_err(map_err)?,
+            created_at: row.try_get("created_at").map_err(map_err)?,
+            event_type: EventType::parse(&raw_type),
+            status: EventStatus::parse(&raw_status).unwrap_or(EventStatus::Ok),
+            actor: row.try_get("actor").map_err(map_err)?,
+            target: row.try_get("target").map_err(map_err)?,
+            request_id: row.try_get("request_id").map_err(map_err)?,
+            detail: row.try_get("detail").map_err(map_err)?,
+        })
+    }
+
+    fn push_event_filters<'a>(qb: &mut QueryBuilder<'a, Postgres>, filter: &'a EventFilter) {
+        let mut has_where = false;
+        let mut sep = |qb: &mut QueryBuilder<'a, Postgres>| {
+            if has_where {
+                qb.push(" AND ");
+            } else {
+                qb.push(" WHERE ");
+                has_where = true;
+            }
+        };
+
+        if let Some(search) = &filter.search {
+            sep(qb);
+            let pattern = format!("%{search}%");
+            qb.push("(");
+            qb.push("event_type ILIKE ").push_bind(pattern.clone());
+            qb.push(" OR COALESCE(actor, '') ILIKE ").push_bind(pattern.clone());
+            qb.push(" OR COALESCE(target, '') ILIKE ").push_bind(pattern.clone());
+            qb.push(" OR COALESCE(detail, '') ILIKE ").push_bind(pattern);
+            qb.push(")");
+        }
+        if let Some(et) = &filter.event_type {
+            sep(qb);
+            qb.push("event_type = ").push_bind(et.clone());
+        }
+        if let Some(status) = filter.status {
+            sep(qb);
+            qb.push("status = ").push_bind(status.as_str().to_string());
+        }
+        if let Some(req) = filter.request_id {
+            sep(qb);
+            qb.push("request_id = ").push_bind(req);
+        }
+        if let Some(from) = filter.from {
+            sep(qb);
+            qb.push("created_at >= ").push_bind(from);
+        }
+        if let Some(to) = filter.to {
+            sep(qb);
+            qb.push("created_at <= ").push_bind(to);
+        }
+    }
+
+    #[async_trait]
+    impl EventLogSink for PostgresSink {
+        async fn record_event(&self, event: &SystemEvent) -> Result<(), Error> {
+            sqlx::query(
+                r#"
+                INSERT INTO system_events
+                    (event_id, created_at, event_type, status, actor, target, request_id, detail)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                "#,
+            )
+            .bind(event.event_id)
+            .bind(event.created_at)
+            .bind(event.event_type.as_str())
+            .bind(event.status.as_str())
+            .bind(&event.actor)
+            .bind(&event.target)
+            .bind(event.request_id)
+            .bind(&event.detail)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            Ok(())
+        }
+
+        async fn list_events(&self, filter: &EventFilter) -> Result<EventPage, Error> {
+            let page_size = filter.page_size.max(1);
+            let offset = filter.page.saturating_mul(page_size) as i64;
+
+            let mut count_qb =
+                QueryBuilder::new("SELECT COUNT(*)::BIGINT AS total FROM system_events");
+            push_event_filters(&mut count_qb, filter);
+            let count_row = count_qb
+                .build()
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| Error::Sink(e.to_string()))?;
+            let total: i64 = count_row
+                .try_get("total")
+                .map_err(|e| Error::Sink(e.to_string()))?;
+
+            let mut data_qb = QueryBuilder::new(
+                "SELECT event_id, created_at, event_type, status, actor, target, request_id, detail \
+                 FROM system_events",
+            );
+            push_event_filters(&mut data_qb, filter);
+            data_qb.push(" ORDER BY created_at DESC LIMIT ");
+            data_qb.push_bind(page_size as i64);
+            data_qb.push(" OFFSET ");
+            data_qb.push_bind(offset);
+
+            let rows = data_qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| Error::Sink(e.to_string()))?;
+            let entries = rows
+                .iter()
+                .map(decode_event_row)
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(EventPage {
+                entries,
+                total: total.max(0) as usize,
+                page: filter.page,
+                page_size,
+            })
+        }
+
+        async fn purge_events(&self, cutoff: Option<DateTime<Utc>>) -> Result<usize, Error> {
+            let res = match cutoff {
+                Some(ts) => {
+                    sqlx::query("DELETE FROM system_events WHERE created_at < $1")
+                        .bind(ts)
+                        .execute(&self.pool)
+                        .await
+                }
+                None => sqlx::query("DELETE FROM system_events").execute(&self.pool).await,
+            }
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            Ok(res.rows_affected() as usize)
+        }
+
+        async fn audit_summary(&self) -> Result<AuditSummary, Error> {
+            let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+            let qrow = sqlx::query(
+                r#"
+                SELECT
+                    COUNT(*)::BIGINT AS total_queries,
+                    COUNT(*) FILTER (WHERE TRIM(BOTH '"' FROM status) = 'success')::BIGINT AS success_queries,
+                    COUNT(*) FILTER (WHERE TRIM(BOTH '"' FROM status) = 'error')::BIGINT AS error_queries,
+                    COUNT(*) FILTER (WHERE TRIM(BOTH '"' FROM status) = 'cancelled')::BIGINT AS cancelled_queries,
+                    COUNT(*) FILTER (WHERE TRIM(BOTH '"' FROM status) = 'governor_rejected')::BIGINT AS governor_rejected_queries,
+                    AVG(duration_ms)::DOUBLE PRECISION AS avg_duration_ms,
+                    MAX(started_at) AS last_query_at
+                FROM query_log
+                "#,
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+
+            let erow = sqlx::query(
+                r#"
+                SELECT
+                    COUNT(*)::BIGINT AS total_events,
+                    COUNT(*) FILTER (WHERE status = 'error')::BIGINT AS error_events,
+                    MAX(created_at) AS last_event_at
+                FROM system_events
+                "#,
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+
+            Ok(AuditSummary {
+                total_queries: qrow.try_get::<i64, _>("total_queries").map_err(map_err)?.max(0) as usize,
+                success_queries: qrow.try_get::<i64, _>("success_queries").map_err(map_err)?.max(0) as usize,
+                error_queries: qrow.try_get::<i64, _>("error_queries").map_err(map_err)?.max(0) as usize,
+                cancelled_queries: qrow.try_get::<i64, _>("cancelled_queries").map_err(map_err)?.max(0) as usize,
+                governor_rejected_queries: qrow
+                    .try_get::<i64, _>("governor_rejected_queries")
+                    .map_err(map_err)?
+                    .max(0) as usize,
+                avg_duration_ms: qrow.try_get("avg_duration_ms").map_err(map_err)?,
+                total_events: erow.try_get::<i64, _>("total_events").map_err(map_err)?.max(0) as usize,
+                error_events: erow.try_get::<i64, _>("error_events").map_err(map_err)?.max(0) as usize,
+                last_query_at: qrow.try_get("last_query_at").map_err(map_err)?,
+                last_event_at: erow.try_get("last_event_at").map_err(map_err)?,
+            })
         }
     }
 }

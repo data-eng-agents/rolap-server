@@ -1,0 +1,13 @@
+{
+  "name": "rolap-workspace",
+  "private": true,
+  "workspaces": [
+    "crates/rolap-desktop/apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@rolap/desktop",
+    "build": "npm run build --workspace=@rolap/desktop",
+    "lint": "npm run typecheck --workspace=@rolap/desktop",
+    "test": "npm run test --workspace=@rolap/desktop"
+  }
+}

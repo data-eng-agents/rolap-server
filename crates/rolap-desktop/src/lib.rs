@@ -104,6 +104,13 @@ pub fn run() {
             commands::logs::set_log_dir,
             commands::query_log::query_history,
             commands::query_log::purge_query_history,
+            commands::audit::list_system_events,
+            commands::audit::purge_system_events,
+            commands::audit::get_audit_summary,
+            commands::audit::list_active_queries,
+            commands::audit::cancel_running_query,
+            commands::audit::get_cache_stats,
+            commands::audit::invalidate_cache,
             commands::server_logs::list_server_log_files,
             commands::server_logs::read_server_logs,
         ])

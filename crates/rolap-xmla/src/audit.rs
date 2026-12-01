@@ -120,7 +120,10 @@ impl ExecuteAudit<'_> {
                 started_at,
                 duration_ms: Some(elapsed.as_millis() as i64),
                 row_count: None,
-                status: QueryStatus::Error,
+                status: match e {
+                    ExecuteError::Governance(_) => QueryStatus::GovernorRejected,
+                    _ => QueryStatus::Error,
+                },
                 error_message: Some(e.to_string()),
             },
         }
@@ -134,7 +137,7 @@ impl ExecuteAudit<'_> {
 /// only has to be right often enough to make a failed query findable, and it can
 /// be wrong without affecting the response. A `from` inside a member name yields
 /// a nonsense name, which is the same cost as `<unknown>`.
-fn cube_from_mdx(mdx: &str) -> Option<String> {
+pub(crate) fn cube_from_mdx(mdx: &str) -> Option<String> {
     let lower = mdx.to_ascii_lowercase();
     let after_from = &mdx[lower.find("from")? + "from".len()..];
     let open = after_from.find('[')?;

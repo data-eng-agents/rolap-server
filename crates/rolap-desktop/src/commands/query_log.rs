@@ -44,7 +44,7 @@ pub struct QueryHistoryFilter {
     /// 0-based page index.
     #[serde(default)]
     pub page: Option<usize>,
-    #[serde(default)]
+    #[serde(default, alias = "page_size")]
     pub page_size: Option<usize>,
 }
 
@@ -55,7 +55,7 @@ pub struct QueryHistoryFilter {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PurgeRequest {
-    #[serde(default)]
+    #[serde(default, alias = "older_than_days")]
     pub older_than_days: Option<i64>,
     #[serde(default)]
     pub all: bool,

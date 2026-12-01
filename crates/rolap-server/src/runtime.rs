@@ -8,7 +8,10 @@
 //! thing an operator would find is that the two disagree.
 
 use axum::{routing::get, Router};
-use rolap_audit::{QueryLogSink, TursoSink};
+use rolap_audit::{
+    CentralAuditManager, EventStatus, EventType, SystemEvent, TursoSink,
+};
+use rolap_cache::CacheManager;
 use rolap_xmla::routes;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -97,28 +100,70 @@ pub async fn serve(
         trust_proxy = settings.trust_proxy,
         credentials = if creds.is_some() { "configured" } else { "missing" },
         schema = %schema.display(),
+        backend = %settings.backend,
+        retention_days = ?settings.audit_retention_days,
         "resolved configuration"
     );
 
+    let sql_tagging = sql_tagging_enabled();
+
     // Default control-plane store: embedded Turso, single file, no server
-    // process — see docs/OBSERVABILITY.md §2 for why this is the default
-    // and docs/ARCHITECTURE.md §3.4 for the Postgres HA upgrade path.
-    let query_log: Arc<dyn QueryLogSink> = match TursoSink::open(&settings.db_path).await {
+    // process — see docs/OBSERVABILITY.md §2 and ADR-0019.
+    let audit = match TursoSink::open(&settings.db_path).await {
         Ok(sink) => {
-            tracing::info!(path = %settings.db_path, "opened embedded query log (Turso)");
-            Arc::new(sink)
+            tracing::info!(path = %settings.db_path, "opened embedded query & event audit store (Turso)");
+            let shared = Arc::new(sink);
+            Arc::new(CentralAuditManager::new(shared.clone(), shared).with_sql_tagging(sql_tagging))
         }
         Err(err) => {
-            tracing::warn!(%err, "failed to open embedded query log; falling back to noop (not persisted)");
-            Arc::new(rolap_audit::NoopSink)
+            tracing::warn!(%err, "failed to open embedded audit store; falling back to noop (not persisted)");
+            Arc::new(CentralAuditManager::noop().with_sql_tagging(sql_tagging))
         }
     };
 
-    // Build the XMLA app state (schema + connector). Failing fast here is
-    // preferable to serving 500s on every request. The audit sink is attached
-    // here: it used to be built and then dropped on the floor, which left the
-    // `query_log` table — `compiled_sql` column included — permanently empty.
-    let state = pipeline::app_state_at(&schema)?.with_query_log(query_log);
+    if let Some(days) = settings.audit_retention_days.filter(|&d| d > 0) {
+        match audit.enforce_retention(days).await {
+            Ok(report) => {
+                tracing::info!(
+                    target: "audit",
+                    retention_days = report.retention_days,
+                    deleted_queries = report.deleted_queries,
+                    deleted_events = report.deleted_events,
+                    "enforced startup audit retention policy"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "audit",
+                    %err,
+                    retention_days = days,
+                    "failed to enforce startup audit retention policy"
+                );
+            }
+        }
+    }
+
+    let cache = Arc::new(CacheManager::default());
+
+    // Build the XMLA app state (primary + additional catalogs, datasources, and
+    // DuckDB federation). Failing fast here is preferable to serving 500s on
+    // every request.
+    let state =
+        pipeline::app_state_from_settings(settings)?.with_query_log(audit.query_sink().clone());
+
+    audit
+        .emit_event(
+            SystemEvent::new(EventType::ServerStarted, EventStatus::Ok)
+                .actor("system")
+                .target(bind.to_string())
+                .detail(format!(
+                    "schema={} backend={} catalogs={}",
+                    schema.display(),
+                    state.connector().name(),
+                    state.catalog_names().len()
+                )),
+        )
+        .await;
 
     // Warn loudly when nothing will be reachable: both planes fail closed.
     if creds.is_none() {
@@ -135,6 +180,8 @@ pub async fn serve(
         // The same path `rolap_logging::init` returned above, which is the
         // directory the file is actually in.
         log_dir,
+        audit,
+        cache,
     };
 
     // One gate on both planes. `/xmla` was deliberately left open while the
@@ -216,5 +263,33 @@ pub async fn console_shutdown() {
         Err(err) => {
             tracing::warn!(%err, "cannot listen for an interrupt; the process stops only when killed")
         }
+    }
+}
+
+fn parse_sql_tagging(raw: Option<&str>) -> bool {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off") => {
+            false
+        }
+        _ => true,
+    }
+}
+
+fn sql_tagging_enabled() -> bool {
+    parse_sql_tagging(std::env::var("ROLAP_SQL_REQUEST_TAGGING").ok().as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_tagging_defaults_on_and_honors_explicit_opt_out() {
+        assert!(parse_sql_tagging(None));
+        assert!(parse_sql_tagging(Some("")));
+        assert!(parse_sql_tagging(Some("true")));
+        assert!(!parse_sql_tagging(Some("0")));
+        assert!(!parse_sql_tagging(Some("false")));
+        assert!(!parse_sql_tagging(Some("OFF")));
     }
 }

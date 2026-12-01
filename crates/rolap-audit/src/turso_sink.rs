@@ -44,7 +44,10 @@ use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database};
 
-use super::{Error, QueryFilter, QueryLogEntry, QueryLogSink, QueryPage, QueryStatus};
+use super::{
+    AuditSummary, Error, EventFilter, EventLogSink, EventPage, EventStatus, EventType,
+    QueryFilter, QueryLogEntry, QueryLogSink, QueryPage, QueryStatus, SystemEvent,
+};
 
 const SCHEMA: &str = r#"
     CREATE TABLE IF NOT EXISTS query_log (
@@ -63,6 +66,20 @@ const SCHEMA: &str = r#"
     );
     CREATE INDEX IF NOT EXISTS query_log_user_started_idx
         ON query_log (user_id, started_at DESC);
+    CREATE TABLE IF NOT EXISTS system_events (
+        event_id        TEXT PRIMARY KEY,
+        created_at      TEXT NOT NULL,
+        event_type      TEXT NOT NULL,
+        status          TEXT NOT NULL,
+        actor           TEXT,
+        target          TEXT,
+        request_id      TEXT,
+        detail          TEXT
+    );
+    CREATE INDEX IF NOT EXISTS system_events_created_idx
+        ON system_events (created_at DESC);
+    CREATE INDEX IF NOT EXISTS system_events_request_idx
+        ON system_events (request_id);
 "#;
 
 /// How long a busy database is waited on before giving up.
@@ -512,6 +529,293 @@ fn row_to_entry(row: &turso::Row) -> QueryLogEntry {
     }
 }
 
+#[async_trait]
+impl EventLogSink for TursoSink {
+    async fn record_event(&self, event: &SystemEvent) -> Result<(), Error> {
+        let conn = self.writer.lock().await;
+        conn.execute(
+            "INSERT INTO system_events \
+                (event_id, created_at, event_type, status, actor, target, request_id, detail) \
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (
+                event.event_id.to_string(),
+                event.created_at.to_rfc3339(),
+                event.event_type.as_str().to_string(),
+                event.status.as_str().to_string(),
+                event.actor.clone(),
+                event.target.clone(),
+                event.request_id.map(|r| r.to_string()),
+                event.detail.clone(),
+            ),
+        )
+        .await
+        .map_err(|e| Error::Sink(format!("record_event: {e}")))?;
+        Ok(())
+    }
+
+    async fn list_events(&self, filter: &EventFilter) -> Result<EventPage, Error> {
+        let conn = self.checkout().await?;
+        let result = self.list_events_on(&conn, filter).await;
+        self.checkin(conn).await;
+        result
+    }
+
+    async fn purge_events(&self, cutoff: Option<DateTime<Utc>>) -> Result<usize, Error> {
+        let cutoff = cutoff.map(|d| d.to_rfc3339()).unwrap_or_default();
+        let conn = self.writer.lock().await;
+        let deleted = conn
+            .execute(
+                "DELETE FROM system_events WHERE (?1 = '' OR created_at < ?1)",
+                (cutoff,),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("purge_events: {e}")))?;
+        Ok(deleted as usize)
+    }
+
+    async fn audit_summary(&self) -> Result<AuditSummary, Error> {
+        let conn = self.checkout().await?;
+        let result = self.audit_summary_on(&conn).await;
+        self.checkin(conn).await;
+        result
+    }
+}
+
+impl TursoSink {
+    const EVENT_WHERE: &'static str = " (?1 = '' OR (
+                lower(event_type) LIKE ?1 ESCAPE '\\'
+             OR lower(coalesce(actor, '')) LIKE ?1 ESCAPE '\\'
+             OR lower(coalesce(target, '')) LIKE ?1 ESCAPE '\\'
+             OR lower(coalesce(detail, '')) LIKE ?1 ESCAPE '\\'
+             OR lower(coalesce(request_id, '')) LIKE ?1 ESCAPE '\\'))
+           AND (?2 = '' OR event_type = ?2)
+           AND (?3 = '' OR status = ?3)
+           AND (?4 = '' OR request_id = ?4)
+           AND (?5 = '' OR created_at >= ?5)
+           AND (?6 = '' OR created_at <= ?6) ";
+
+    fn event_filter_bindings(
+        filter: &EventFilter,
+    ) -> (String, String, String, String, String, String) {
+        let search = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let escaped = s
+                    .to_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            })
+            .unwrap_or_default();
+        (
+            search,
+            filter.event_type.clone().unwrap_or_default(),
+            filter
+                .status
+                .map(|s| s.as_str().to_string())
+                .unwrap_or_default(),
+            filter
+                .request_id
+                .map(|r| r.to_string())
+                .unwrap_or_default(),
+            filter.from.map(|d| d.to_rfc3339()).unwrap_or_default(),
+            filter.to.map(|d| d.to_rfc3339()).unwrap_or_default(),
+        )
+    }
+
+    async fn list_events_on(
+        &self,
+        conn: &Connection,
+        filter: &EventFilter,
+    ) -> Result<EventPage, Error> {
+        let (search, event_type, status, request_id, from, to) =
+            Self::event_filter_bindings(filter);
+        let page_size = filter.page_size.max(1);
+        let offset = filter.page.saturating_mul(page_size);
+
+        let mut total_rows = conn
+            .query(
+                &format!("SELECT COUNT(*) FROM system_events WHERE {}", Self::EVENT_WHERE),
+                (
+                    search.clone(),
+                    event_type.clone(),
+                    status.clone(),
+                    request_id.clone(),
+                    from.clone(),
+                    to.clone(),
+                ),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("count list_events: {e}")))?;
+
+        let total: usize = match total_rows
+            .next()
+            .await
+            .map_err(|e| Error::Sink(format!("count event row: {e}")))?
+        {
+            Some(row) => row_usize(&row, 0),
+            None => 0,
+        };
+
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT event_id, created_at, event_type, status, actor, target, request_id, detail \
+                     FROM system_events WHERE {} \
+                     ORDER BY created_at DESC, event_id DESC LIMIT ?7 OFFSET ?8",
+                    Self::EVENT_WHERE
+                ),
+                (
+                    search,
+                    event_type,
+                    status,
+                    request_id,
+                    from,
+                    to,
+                    page_size as i64,
+                    offset as i64,
+                ),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("list_events: {e}")))?;
+
+        let mut entries = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| Error::Sink(format!("event row: {e}")))?
+        {
+            entries.push(row_to_event(&row));
+        }
+
+        Ok(EventPage {
+            entries,
+            total,
+            page: filter.page,
+            page_size,
+        })
+    }
+
+    async fn audit_summary_on(&self, conn: &Connection) -> Result<AuditSummary, Error> {
+        let mut q_rows = conn
+            .query(
+                "SELECT \
+                    COUNT(*), \
+                    SUM(CASE WHEN status = '\"success\"' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN status = '\"error\"' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN status = '\"cancelled\"' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN status = '\"governor_rejected\"' THEN 1 ELSE 0 END), \
+                    AVG(duration_ms), \
+                    MAX(started_at) \
+                 FROM query_log",
+                (),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("audit_summary queries: {e}")))?;
+
+        let mut summary = AuditSummary::default();
+        if let Some(row) = q_rows
+            .next()
+            .await
+            .map_err(|e| Error::Sink(format!("audit_summary query row: {e}")))?
+        {
+            summary.total_queries = row_usize(&row, 0);
+            summary.success_queries = row_usize(&row, 1);
+            summary.error_queries = row_usize(&row, 2);
+            summary.cancelled_queries = row_usize(&row, 3);
+            summary.governor_rejected_queries = row_usize(&row, 4);
+            summary.avg_duration_ms = row_f64(&row, 5);
+            summary.last_query_at = row_rfc3339(&row, 6);
+        }
+
+        let mut e_rows = conn
+            .query(
+                "SELECT \
+                    COUNT(*), \
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), \
+                    MAX(created_at) \
+                 FROM system_events",
+                (),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("audit_summary events: {e}")))?;
+
+        if let Some(row) = e_rows
+            .next()
+            .await
+            .map_err(|e| Error::Sink(format!("audit_summary event row: {e}")))?
+        {
+            summary.total_events = row_usize(&row, 0);
+            summary.error_events = row_usize(&row, 1);
+            summary.last_event_at = row_rfc3339(&row, 2);
+        }
+
+        Ok(summary)
+    }
+}
+
+fn row_usize(row: &turso::Row, i: usize) -> usize {
+    match row.get_value(i) {
+        Ok(turso::Value::Integer(n)) => n.max(0) as usize,
+        Ok(turso::Value::Real(f)) => f.max(0.0) as usize,
+        Ok(turso::Value::Text(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn row_f64(row: &turso::Row, i: usize) -> Option<f64> {
+    match row.get_value(i) {
+        Ok(turso::Value::Real(f)) => Some(f),
+        Ok(turso::Value::Integer(n)) => Some(n as f64),
+        Ok(turso::Value::Text(s)) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn row_rfc3339(row: &turso::Row, i: usize) -> Option<DateTime<Utc>> {
+    match row.get_value(i) {
+        Ok(turso::Value::Text(s)) => chrono::DateTime::parse_from_rfc3339(&s)
+            .ok()
+            .map(|d| d.with_timezone(&Utc)),
+        _ => None,
+    }
+}
+
+fn row_to_event(row: &turso::Row) -> SystemEvent {
+    use turso::Value;
+
+    let text = |i: usize| -> Option<String> {
+        match row.get_value(i) {
+            Ok(Value::Text(s)) => Some(s),
+            Ok(Value::Integer(n)) => Some(n.to_string()),
+            Ok(Value::Real(f)) => Some(f.to_string()),
+            _ => None,
+        }
+    };
+
+    SystemEvent {
+        event_id: text(0)
+            .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+            .unwrap_or_else(uuid::Uuid::nil),
+        created_at: text(1)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now),
+        event_type: EventType::parse(&text(2).unwrap_or_default()),
+        status: text(3)
+            .and_then(|s| EventStatus::parse(&s))
+            .unwrap_or(EventStatus::Ok),
+        actor: text(4),
+        target: text(5),
+        request_id: text(6).and_then(|s| uuid::Uuid::parse_str(&s).ok()),
+        detail: text(7),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,6 +1197,71 @@ mod tests {
             .await
             .expect("empty");
         assert_eq!(empty.total, 0);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn system_events_round_trip_filter_and_summary() {
+        let path = scratch("events");
+        let sink = TursoSink::open(&path).await.expect("open");
+        let user = Uuid::new_v4();
+
+        let mut ok_q = entry(user, "Sales");
+        ok_q.duration_ms = Some(20);
+        let mut err_q = entry(user, "Sales");
+        err_q.status = QueryStatus::Error;
+        err_q.duration_ms = Some(40);
+        sink.record(&ok_q).await.expect("record ok query");
+        sink.record(&err_q).await.expect("record err query");
+
+        let req_id = err_q.request_id;
+        let ev1 = SystemEvent::new(EventType::SchemaReloaded, EventStatus::Ok)
+            .actor("studio")
+            .target("foodmart_cube.yaml");
+        let ev2 = SystemEvent::new(EventType::QueryCancelled, EventStatus::Warn)
+            .actor("studio")
+            .target("Sales")
+            .request_id(req_id)
+            .detail("user requested cancel");
+        let ev3 = SystemEvent::new(EventType::SchemaValidationFailed, EventStatus::Error)
+            .detail("missing table");
+
+        for ev in [&ev1, &ev2, &ev3] {
+            sink.record_event(ev).await.expect("record_event");
+        }
+
+        let by_req = sink
+            .list_events(&EventFilter {
+                request_id: Some(req_id),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("list_events by request_id");
+        assert_eq!(by_req.total, 1);
+        assert_eq!(by_req.entries[0].event_id, ev2.event_id);
+
+        let by_err = sink
+            .list_events(&EventFilter {
+                status: Some(EventStatus::Error),
+                page_size: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("list_events by status");
+        assert_eq!(by_err.total, 1);
+        assert_eq!(by_err.entries[0].event_type, EventType::SchemaValidationFailed);
+
+        let summary = sink.audit_summary().await.expect("summary");
+        assert_eq!(summary.total_queries, 2);
+        assert_eq!(summary.success_queries, 1);
+        assert_eq!(summary.error_queries, 1);
+        assert_eq!(summary.total_events, 3);
+        assert_eq!(summary.error_events, 1);
+        assert!(summary.avg_duration_ms.unwrap() > 29.0);
+
+        let deleted = sink.purge_events(None).await.expect("purge_events");
+        assert_eq!(deleted, 3);
         let _ = std::fs::remove_dir_all(&path);
     }
 }

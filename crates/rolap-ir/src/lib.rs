@@ -16,6 +16,7 @@ pub mod normalize;
 pub mod olap;
 pub mod rel;
 pub mod resolver;
+pub mod router;
 
 pub use lower::{lower, LowerError};
 pub use normalize::normalize_ir;
@@ -28,3 +29,4 @@ pub use rel::{
     SortDir,
 };
 pub use resolver::Resolver;
+pub use router::{route_cube, ExecutionPath, RoutingPolicy};

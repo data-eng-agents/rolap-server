@@ -19,6 +19,7 @@
 //! [`bind_policy`], so "check-config passed" really does mean "run will not
 //! refuse to start".
 
+use rolap_semantic::DatasourceKind;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,32 @@ pub enum TlsMode {
 /// default XMLA port to every network the host was on. Loopback is the safe
 /// default; exposing the server is now an explicit `ROLAP_BIND` (with TLS).
 pub const DEFAULT_BIND: &str = "127.0.0.1:8081";
+
+/// One physical datasource declared in `rolap.toml` (`[[datasources]]`).
+///
+/// Never carries raw passwords: `password_ref` names an env var (`env:MY_PASS`)
+/// or keychain identifier resolved at startup.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DatasourceFileEntry {
+    pub name: String,
+    pub kind: DatasourceKind,
+    pub endpoint: String,
+    #[serde(default)]
+    pub database: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password_ref: Option<String>,
+}
+
+/// One additional XMLA catalog declared in `rolap.toml` (`[[catalogs]]`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogFileEntry {
+    pub name: String,
+    pub schema: String,
+}
 
 /// The `rolap.toml` body, every field optional.
 ///
@@ -61,6 +88,16 @@ pub struct FileConfig {
     /// systemd — the server would start and immediately exit with "cannot read
     /// schema". Naming it here is what makes an install reproducible.
     pub schema: Option<String>,
+    /// Primary analytical backend (`clickhouse`, `doris`, `starrocks`, `duckdb`).
+    pub backend: Option<String>,
+    /// Optional startup retention window for `query_log` & `system_events` in days.
+    pub audit_retention_days: Option<u32>,
+    /// Additional physical datasources for multi-engine and Lakehouse routing.
+    #[serde(default)]
+    pub datasources: Vec<DatasourceFileEntry>,
+    /// Additional XMLA catalogs beyond the primary schema file.
+    #[serde(default)]
+    pub catalogs: Vec<CatalogFileEntry>,
 }
 
 /// Values that came from the command line.
@@ -90,6 +127,10 @@ pub struct Settings {
     pub db_path: String,
     pub log_dir: Option<String>,
     pub schema: Option<String>,
+    pub backend: String,
+    pub audit_retention_days: Option<u32>,
+    pub datasources: Vec<DatasourceFileEntry>,
+    pub catalogs: Vec<CatalogFileEntry>,
 }
 
 impl Default for Settings {
@@ -103,6 +144,10 @@ impl Default for Settings {
             db_path: "rolap.db".to_string(),
             log_dir: None,
             schema: None,
+            backend: "clickhouse".to_string(),
+            audit_retention_days: None,
+            datasources: Vec::new(),
+            catalogs: Vec::new(),
         }
     }
 }
@@ -189,6 +234,24 @@ pub fn resolve(
             || env("ROLAP_SCHEMA"),
             file.schema.as_ref(),
         ),
+        backend: pick(None, || env("ROLAP_BACKEND"), file.backend.as_ref())
+            .unwrap_or_else(|| "clickhouse".to_string()),
+        audit_retention_days: env("ROLAP_AUDIT_RETENTION_DAYS")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .and_then(|v| match v.parse::<u32>() {
+                Ok(days) => Some(days),
+                Err(_) => {
+                    tracing::warn!(
+                        value = %v,
+                        "ROLAP_AUDIT_RETENTION_DAYS must be a positive integer; ignoring"
+                    );
+                    None
+                }
+            })
+            .or(file.audit_retention_days),
+        datasources: file.datasources.clone(),
+        catalogs: file.catalogs.clone(),
     }
 }
 
@@ -466,6 +529,33 @@ pub fn problems(settings: &Settings) -> Vec<String> {
              start in the repository directory)",
             schema.display()
         ));
+    }
+
+    if settings.audit_retention_days == Some(0) {
+        out.push("audit_retention_days must be a positive integer (greater than 0)".to_string());
+    }
+
+    for cat in &settings.catalogs {
+        if cat.name.trim().is_empty() {
+            out.push("catalog entry must declare a non-empty `name`".to_string());
+        } else if !Path::new(&cat.schema).is_file() {
+            out.push(format!(
+                "catalog `{}` schema file {} does not exist",
+                cat.name, cat.schema
+            ));
+        }
+    }
+
+    for ds in &settings.datasources {
+        if ds.name.trim().is_empty() {
+            out.push("datasource entry must declare a non-empty `name`".to_string());
+        }
+        if ds.endpoint.trim().is_empty() {
+            out.push(format!(
+                "datasource `{}` must declare a non-empty `endpoint`",
+                ds.name
+            ));
+        }
     }
 
     out
@@ -1181,5 +1271,49 @@ mod tests {
             !text.to_lowercase().contains("password ="),
             "an example config is the first file people copy: no credentials in it"
         );
+    }
+
+    #[test]
+    fn multi_catalog_and_datasource_entries_parse_without_raw_passwords() {
+        let toml = r#"
+backend = "doris"
+audit_retention_days = 90
+
+[[datasources]]
+name = "doris_fin"
+kind = "doris"
+endpoint = "http://doris:8030"
+database = "finance"
+username = "rolap"
+password_ref = "env:DORIS_PASSWORD"
+
+[[datasources]]
+name = "iceberg_lake"
+kind = "iceberg_rest"
+endpoint = "http://polaris:8181"
+database = "warehouse"
+
+[[catalogs]]
+name = "Finance"
+schema = "/etc/rolap/finance.yaml"
+"#;
+        let parsed = parse_file(toml, Path::new("rolap.toml")).expect("multi-catalog toml");
+        assert_eq!(parsed.backend.as_deref(), Some("doris"));
+        assert_eq!(parsed.audit_retention_days, Some(90));
+        assert_eq!(parsed.datasources.len(), 2);
+        assert_eq!(parsed.datasources[0].kind, DatasourceKind::Doris);
+        assert_eq!(
+            parsed.datasources[0].password_ref.as_deref(),
+            Some("env:DORIS_PASSWORD")
+        );
+        assert_eq!(parsed.datasources[1].kind, DatasourceKind::IcebergRest);
+        assert_eq!(parsed.catalogs.len(), 1);
+        assert_eq!(parsed.catalogs[0].name, "Finance");
+
+        let resolved = resolve(&CliOverrides::default(), no_env, &parsed);
+        assert_eq!(resolved.backend, "doris");
+        assert_eq!(resolved.audit_retention_days, Some(90));
+        assert_eq!(resolved.datasources.len(), 2);
+        assert_eq!(resolved.catalogs.len(), 1);
     }
 }

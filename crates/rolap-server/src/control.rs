@@ -13,13 +13,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
-use rolap_audit::{QueryFilter, QueryStatus};
+use rolap_audit::{
+    CentralAuditManager, EventFilter, EventStatus, EventType, QueryFilter, QueryStatus,
+    SystemEvent,
+};
+use rolap_cache::CacheManager;
 use rolap_xmla::routes::AppState;
 use serde_json::{json, Value};
 
@@ -35,14 +39,11 @@ pub struct ControlState {
     /// Cache for `system.*` lookups; None means "build from the app connector".
     pub catalog: Arc<PhysicalCatalog>,
     /// The directory this process actually writes `rolap-server.log.<date>` to.
-    ///
-    /// It is passed in rather than looked up: `logs::server_log_dir()` reads the
-    /// environment, which knows nothing about `--log-dir` or `log_dir` in
-    /// `rolap.toml`. Measured: a server started with `--log-dir` wrote its lines
-    /// to that directory while `/logs/app` answered `404 no log files yet` for
-    /// `%ProgramData%\rolap\logs` - the manager showing a directory nobody
-    /// writes to. One resolved path, used by the writer and the reader.
     pub log_dir: std::path::PathBuf,
+    /// Centralized log/event/query audit manager (ADR-0019).
+    pub audit: Arc<CentralAuditManager>,
+    /// Four-tier in-process cache manager (L0-L3 moka).
+    pub cache: Arc<CacheManager>,
 }
 
 /// Build the authenticated control router.
@@ -57,6 +58,15 @@ pub fn router(state: ControlState) -> Router {
         // a shared filesystem (`REMOTE-SERVER-SPEC` §4).
         .route("/logs/app/files", get(list_app_log_files))
         .route("/logs/app", get(read_app_log))
+        // Centralized audit events, summary, active query cancellation & cache stats.
+        .route("/logs/events", get(list_events).delete(purge_events))
+        .route("/logs/summary", get(audit_summary))
+        .route("/queries/active", get(list_active_queries))
+        .route("/queries/{request_id}/cancel", post(cancel_active_query))
+        .route("/cache/stats", get(cache_stats))
+        .route("/cache/invalidate", post(cache_invalidate))
+        .route("/catalogs", get(list_catalogs))
+        .route("/datasources", get(list_datasources))
         .with_state(state)
 }
 
@@ -125,7 +135,19 @@ async fn validate_schema(
         )
             .into_response();
     }
-    Json(validate_content(content, &path, &state.catalog).await).into_response()
+    let report = validate_content(content, &path, &state.catalog).await;
+    if report.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        state
+            .audit
+            .emit_event(
+                SystemEvent::new(EventType::SchemaValidationFailed, EventStatus::Warn)
+                    .actor("control_plane")
+                    .target(path.clone())
+                    .detail("schema validation failed"),
+            )
+            .await;
+    }
+    Json(report).into_response()
 }
 
 /// `POST /schema/reload` — re-read the schema file and swap the live model.
@@ -140,6 +162,16 @@ async fn reload_schema(State(state): State<ControlState>, headers: HeaderMap) ->
     let model = match pipeline::load_model_from(&path) {
         Ok(m) => m,
         Err(e) => {
+            let safe_err = rolap_logging::redact_secret(&e.to_string());
+            state
+                .audit
+                .emit_event(
+                    SystemEvent::new(EventType::SchemaReloaded, EventStatus::Error)
+                        .actor("control_plane")
+                        .target(path.display().to_string())
+                        .detail(safe_err.clone()),
+                )
+                .await;
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
@@ -152,6 +184,16 @@ async fn reload_schema(State(state): State<ControlState>, headers: HeaderMap) ->
     };
     let cube_count = model.cubes().len();
     state.app.replace_model(model);
+    state.cache.clear_all();
+    state
+        .audit
+        .emit_event(
+            SystemEvent::new(EventType::SchemaReloaded, EventStatus::Ok)
+                .actor("control_plane")
+                .target(path.display().to_string())
+                .detail(format!("reloaded {cube_count} cube(s); cache invalidated")),
+        )
+        .await;
     (
         StatusCode::OK,
         Json(json!({
@@ -186,10 +228,12 @@ async fn server_info(State(state): State<ControlState>, headers: HeaderMap) -> R
         "version": env!("CARGO_PKG_VERSION"),
         "api_version": API_VERSION,
         "capabilities": CAPABILITIES,
-        "backend": "clickhouse",
+        "backend": state.app.connector().name(),
+        "catalogs": state.app.catalog_names(),
         "uptime": format!("{}s", state.app.uptime().as_secs()),
         "schema_path": state.app.schema_path().display().to_string(),
         "cube_count": state.app.model_snapshot().cubes().len(),
+        "active_queries": state.app.in_flight().count(),
     }))
     .into_response()
 }
@@ -213,9 +257,14 @@ pub const CAPABILITIES: &[&str] = &[
     "schema.reload",
     "schema.list",
     "logs.queries",
-    // Covers both `/logs/app/files` and `/logs/app`: one capability, because a
-    // manager that can list files and cannot read them has nothing to show.
+    // Covers both `/logs/app/files` and `/logs/app`.
     "logs.app",
+    "logs.events",
+    "logs.summary",
+    "queries.manage",
+    "cache.manage",
+    "catalogs.list",
+    "datasources.list",
 ];
 
 /// Default page size for `GET /logs/queries`; the desktop UI shows this many.
@@ -284,9 +333,352 @@ async fn purge_queries(
         PurgeScope::All => None,
     };
     match state.app.query_log().purge(cutoff).await {
+        Ok(deleted) => {
+            state
+                .audit
+                .emit_event(
+                    SystemEvent::new(EventType::AuditPurged, EventStatus::Ok)
+                        .actor("control_plane")
+                        .target("query_log")
+                        .detail(format!("deleted {deleted} row(s)")),
+                )
+                .await;
+            Json(json!({ "deleted": deleted })).into_response()
+        }
+        Err(e) => sink_failure(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Centralized audit events, summary, query cancellation & cache controls
+// ---------------------------------------------------------------------------
+
+const EVENT_STATUS_NAMES: [&str; 3] = ["ok", "warn", "error"];
+
+fn parse_event_status(raw: &str) -> Result<EventStatus, String> {
+    EventStatus::parse(raw).ok_or_else(|| {
+        format!(
+            "unknown event status '{raw}'; expected one of {}",
+            EVENT_STATUS_NAMES.join(", ")
+        )
+    })
+}
+
+fn event_filter_from(params: &HashMap<String, String>) -> Result<EventFilter, String> {
+    let text = |key: &str| {
+        params
+            .get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let status = match text("status") {
+        Some(raw) => Some(parse_event_status(&raw)?),
+        None => None,
+    };
+    let request_id = match text("request_id") {
+        Some(raw) => Some(
+            uuid::Uuid::parse_str(&raw)
+                .map_err(|e| format!("request_id must be a UUID (got '{raw}'): {e}"))?,
+        ),
+        None => None,
+    };
+    let filter = EventFilter {
+        search: text("search"),
+        event_type: text("event_type"),
+        status,
+        request_id,
+        from: parse_time(params, "from")?,
+        to: parse_time(params, "to")?,
+        page: parse_bounded(params, "page", 0, 0, MAX_PAGE)?,
+        page_size: parse_bounded(params, "page_size", DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)?,
+    };
+    if let (Some(from), Some(to)) = (filter.from, filter.to) {
+        if from > to {
+            return Err(format!(
+                "from ({}) must not be after to ({})",
+                from.to_rfc3339(),
+                to.to_rfc3339()
+            ));
+        }
+    }
+    Ok(filter)
+}
+
+/// `GET /logs/events?search=&event_type=&status=&request_id=&from=&to=&page=&page_size=`.
+async fn list_events(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let filter = match event_filter_from(&params) {
+        Ok(f) => f,
+        Err(message) => return bad_request(message),
+    };
+    let page = match state.audit.list_events(&filter).await {
+        Ok(p) => p,
+        Err(e) => return sink_failure(e),
+    };
+    let has_prev = page.page > 0 && page.total > 0;
+    let has_next = page.page.saturating_add(1).saturating_mul(page.page_size) < page.total;
+    Json(json!({
+        "entries": page.entries,
+        "total": page.total,
+        "page": page.page,
+        "page_size": page.page_size,
+        "has_next": has_next,
+        "has_prev": has_prev,
+    }))
+    .into_response()
+}
+
+/// `DELETE /logs/events?older_than_days=N` or `?all=true`.
+async fn purge_events(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let scope = match purge_scope(&params) {
+        Ok(s) => s,
+        Err(message) => return bad_request(message),
+    };
+    let cutoff = match scope {
+        PurgeScope::OlderThan(days) => Some(Utc::now() - Duration::days(days)),
+        PurgeScope::All => None,
+    };
+    match state.audit.purge_events(cutoff).await {
         Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => sink_failure(e),
     }
+}
+
+/// `GET /logs/summary` — combined query + system_events + active queries + cache stats.
+async fn audit_summary(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let summary = match state.audit.summary().await {
+        Ok(s) => s,
+        Err(e) => return sink_failure(e),
+    };
+    Json(json!({
+        "audit": summary,
+        "active_queries": state.app.in_flight().count(),
+        "cache": state.cache.stats(),
+    }))
+    .into_response()
+}
+
+/// `GET /queries/active` — currently executing XMLA queries.
+async fn list_active_queries(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let active = state.app.in_flight().list();
+    Json(json!({
+        "active": active,
+        "count": active.len(),
+    }))
+    .into_response()
+}
+
+/// `POST /queries/{request_id}/cancel` — issue backend cancel and record event.
+async fn cancel_active_query(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(request_id): Path<String>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let uuid = match uuid::Uuid::parse_str(request_id.trim()) {
+        Ok(u) => u,
+        Err(e) => return bad_request(format!("request_id must be a UUID: {e}")),
+    };
+    let active = state.app.in_flight().get(uuid);
+    let Some(entry) = active else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no active query with request_id {uuid}") })),
+        )
+            .into_response();
+    };
+    let target_conn = state
+        .app
+        .in_flight()
+        .connector_for(uuid)
+        .unwrap_or_else(|| state.app.connector().clone());
+    let cancel_result = target_conn.cancel(&uuid.to_string()).await;
+    state.app.in_flight().remove(uuid);
+    match cancel_result {
+        Ok(()) => {
+            state
+                .audit
+                .emit_event(
+                    SystemEvent::new(EventType::QueryCancelled, EventStatus::Warn)
+                        .actor("control_plane")
+                        .target(entry.cube)
+                        .request_id(uuid)
+                        .detail("cancelled via control plane"),
+                )
+                .await;
+            Json(json!({ "cancelled": true, "request_id": uuid })).into_response()
+        }
+        Err(err) => {
+            let safe_err = rolap_logging::redact_secret(&err.to_string());
+            state
+                .audit
+                .emit_event(
+                    SystemEvent::new(EventType::QueryCancelled, EventStatus::Error)
+                        .actor("control_plane")
+                        .target(entry.cube)
+                        .request_id(uuid)
+                        .detail(safe_err.clone()),
+                )
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "cancelled": false,
+                    "request_id": uuid,
+                    "error": safe_err,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `GET /cache/stats` — snapshot L0-L3 cache statistics.
+async fn cache_stats(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    Json(state.cache.stats()).into_response()
+}
+
+/// `POST /cache/invalidate` — optionally `{ "catalog": "...", "cube": "..." }` else clear all.
+async fn cache_invalidate(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let parsed: Value = if body.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => return bad_request(format!("malformed request body: {e}")),
+        }
+    };
+    let catalog = parsed
+        .get("catalog")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cube = parsed
+        .get("cube")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (scope, removed) = match (catalog, cube) {
+        (Some(cat), Some(c)) => (format!("{cat}.{c}"), state.cache.invalidate_cube(cat, c)),
+        (Some(cat), None) => (cat.to_string(), state.cache.invalidate_catalog(cat)),
+        (None, Some(c)) => {
+            state.cache.clear_all();
+            (format!("all (requested cube {c})"), 0)
+        }
+        (None, None) => {
+            state.cache.clear_all();
+            ("all".to_string(), 0)
+        }
+    };
+
+    state
+        .audit
+        .emit_event(
+            SystemEvent::new(EventType::CacheInvalidated, EventStatus::Ok)
+                .actor("control_plane")
+                .target(scope.clone())
+                .detail(format!("removed={removed}")),
+        )
+        .await;
+
+    Json(json!({
+        "invalidated": true,
+        "scope": scope,
+        "removed": removed,
+    }))
+    .into_response()
+}
+
+fn catalogs_payload(app: &AppState) -> Value {
+    let primary = app.catalogs().primary_name();
+    let catalogs: Vec<Value> = app
+        .catalogs()
+        .list()
+        .into_iter()
+        .map(|entry| {
+            let cubes: Vec<String> = entry
+                .model
+                .cubes()
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            json!({
+                "name": entry.name,
+                "primary": entry.name == primary,
+                "schema_path": entry.schema_path.map(|p| p.display().to_string()),
+                "cube_count": cubes.len(),
+                "cubes": cubes,
+            })
+        })
+        .collect();
+    json!({
+        "primary": primary,
+        "catalogs": catalogs,
+        "count": catalogs.len(),
+    })
+}
+
+fn datasources_payload(app: &AppState) -> Value {
+    let datasources: Vec<_> = app
+        .datasource_summaries()
+        .into_iter()
+        .map(|mut s| {
+            s.endpoint = rolap_logging::redact_connection_string(&s.endpoint);
+            s
+        })
+        .collect();
+    json!({
+        "datasources": datasources,
+        "count": datasources.len(),
+    })
+}
+
+/// `GET /catalogs` — list registered XMLA catalogs and their cubes.
+async fn list_catalogs(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    Json(catalogs_payload(&state.app)).into_response()
+}
+
+/// `GET /datasources` — list registered datasources without credential secrets.
+async fn list_datasources(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    Json(datasources_payload(&state.app)).into_response()
 }
 
 /// What a `DELETE` is allowed to remove.
@@ -790,6 +1182,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn event_filters_parse_cleanly_and_reject_invalid_values() {
+        let ok = event_filter_from(&params(&[
+            ("event_type", "schema_reloaded"),
+            ("status", "warn"),
+            ("request_id", "9f4c1a2e-6b7d-4c3e-9a10-2d5e8f7c1b3a"),
+        ]))
+        .expect("valid event filter");
+        assert_eq!(ok.event_type.as_deref(), Some("schema_reloaded"));
+        assert_eq!(ok.status, Some(EventStatus::Warn));
+        assert!(ok.request_id.is_some());
+
+        let bad_status = event_filter_from(&params(&[("status", "panic")])).expect_err("bad status");
+        assert!(bad_status.contains("panic"));
+
+        let bad_req =
+            event_filter_from(&params(&[("request_id", "not-uuid")])).expect_err("bad request_id");
+        assert!(bad_req.contains("UUID"));
+    }
+
     /// The advertised capability list is exactly the set of routes [`router`]
     /// exposes. Changing this list is a wire-contract change: the manager gates
     /// UI on it, so a capability that names no route makes it offer a page that
@@ -812,8 +1224,102 @@ mod tests {
                 "schema.list",
                 "logs.queries",
                 "logs.app",
+                "logs.events",
+                "logs.summary",
+                "queries.manage",
+                "cache.manage",
+                "catalogs.list",
+                "datasources.list",
             ],
             "capabilities must match the routes in `router` exactly"
         );
+    }
+
+    struct StubConnector(&'static str);
+
+    #[async_trait::async_trait]
+    impl rolap_connector::DatabaseConnector for StubConnector {
+        async fn execute(
+            &self,
+            _sql: &str,
+        ) -> Result<Vec<arrow::record_batch::RecordBatch>, rolap_connector::Error> {
+            Ok(Vec::new())
+        }
+        fn capabilities(&self) -> rolap_connector::Capabilities {
+            rolap_connector::Capabilities {
+                dialect_id: self.0,
+                ..rolap_connector::Capabilities::default()
+            }
+        }
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn catalogs_and_datasources_payloads_redact_secrets() {
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let app = AppState::new(Arc::new(model.clone()), Arc::new(StubConnector("clickhouse")));
+        app.register_catalog("Finance", model, Some(schema_path));
+        app.register_datasource(
+            rolap_semantic::DatasourceConfig {
+                name: "doris_fin".to_string(),
+                kind: rolap_semantic::DatasourceKind::Doris,
+                endpoint: "http://rolap:supersecret@doris.internal:8030".to_string(),
+                database: "finance".to_string(),
+                username: "rolap".to_string(),
+                password_ref: Some("env:DORIS_PASS".to_string()),
+                options: Default::default(),
+            },
+            Some(Arc::new(StubConnector("doris"))),
+        );
+
+        let cats = catalogs_payload(&app);
+        assert_eq!(cats["count"], 2);
+        assert_eq!(cats["primary"], "FoodMart");
+
+        let ds = datasources_payload(&app);
+        assert_eq!(ds["count"], 1);
+        let serialized = serde_json::to_string(&ds).unwrap();
+        assert!(!serialized.contains("supersecret"), "{serialized}");
+        assert!(!serialized.contains("env:DORIS_PASS"), "{serialized}");
+        assert_eq!(ds["datasources"][0]["has_password_ref"], true);
+        assert_eq!(ds["datasources"][0]["dialect"], "doris");
+    }
+
+    #[test]
+    fn in_flight_connector_lookup_prefers_executing_engine() {
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let app = AppState::new(Arc::new(model), Arc::new(StubConnector("clickhouse")));
+        let req_id = uuid::Uuid::new_v4();
+        let doris_conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("doris"));
+        let _guard = app.in_flight().register_with_connector(
+            req_id,
+            "Finance".into(),
+            Some("doris".into()),
+            "SELECT 1",
+            doris_conn,
+        );
+        let found = app
+            .in_flight()
+            .connector_for(req_id)
+            .expect("registered connector");
+        assert_eq!(found.name(), "doris");
     }
 }

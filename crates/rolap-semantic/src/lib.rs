@@ -11,6 +11,12 @@
 use serde::{Deserialize, Serialize};
 
 pub mod rbac;
+pub mod registry;
+
+pub use registry::{
+    CatalogEntry, CatalogRegistry, DatasourceConfig, DatasourceKind, DatasourceRegistry,
+    DatasourceSummary, DEFAULT_CATALOG_NAME,
+};
 
 /// Placeholder error type for this crate. Validation/loader variants land
 /// with Steps 1.3 (`PLAN.md`).
@@ -111,11 +117,14 @@ pub fn all_member_caption(dimension: &str) -> String {
     format!("All {dimension}s")
 }
 
-/// A dimension: table + join + hierarchies.
+/// A dimension: table + join + hierarchies (with optional physical datasource
+/// override for DuckDB v2 cross-source federation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dimension {
     pub name: String,
     pub table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datasource: Option<String>,
     pub join: Join,
     #[serde(default)]
     pub hierarchies: Vec<Hierarchy>,
@@ -219,6 +228,8 @@ pub struct Role {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cube {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     pub datasource: String,
@@ -584,6 +595,7 @@ mod tests {
     fn example_cube() -> Cube {
         Cube {
             name: "Sales".to_string(),
+            catalog: None,
             description: Some("Order-line-level sales facts.".to_string()),
             datasource: "clickhouse_prod".to_string(),
             fact_table: "sales.fact_order_lines".to_string(),
@@ -612,6 +624,7 @@ mod tests {
             dimensions: vec![Dimension {
                 name: "Product".to_string(),
                 table: "sales.dim_product".to_string(),
+                datasource: None,
                 join: Join {
                     fact_column: "product_id".to_string(),
                     dim_column: "id".to_string(),

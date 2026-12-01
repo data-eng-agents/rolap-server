@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch, type Component } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   Bug, RefreshCw, Copy, Check, ChevronLeft, ChevronRight, FolderOpen,
   XCircle, AlertTriangle, Info, RotateCcw, AlertCircle, Trash2, Database,
-  Server, Radio,
+  Server, Radio, Activity, ShieldAlert, Ban, ExternalLink,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -11,24 +12,34 @@ import Input from '@/components/ui/input.vue'
 import { useLogStore, LIVE_INTERVAL_MS, type LogEntry } from '@/stores/logs'
 import { useQueryLogStore } from '@/stores/queryLog'
 import { QUERY_STATUS_OPTIONS, queryStatusLabel, type QueryStatusName } from '@/lib/queryLog'
+import {
+  EVENT_STATUS_OPTIONS,
+  eventStatusLabel,
+  eventTypeLabel,
+  parseLogRouteQuery,
+  type EventStatusName,
+} from '@/lib/auditManager'
 import { useToast } from '@/composables/useToast'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
+const route = useRoute()
 const store = useLogStore()
 const queryStore = useQueryLogStore()
 const toast = useToast()
 const expanded = ref<Set<string>>(new Set())
 const expandedQueries = ref<Set<string>>(new Set())
+const expandedEvents = ref<Set<string>>(new Set())
 const copied = ref<string | null>(null)
 const dirInput = ref('')
 const savingDir = ref(false)
 
-/** Which half of the page is showing. */
-const tab = ref<'app' | 'queries'>('app')
+/** Which view of the Centralized Log & Audit Manager is showing. */
+const tab = ref<'app' | 'queries' | 'events'>('app')
 
 /** Nothing is deleted until the dialog's confirm button is pressed. */
 const purgeOpen = ref(false)
 const purgeChoice = ref<'30' | '90' | 'all'>('30')
+const purgeTarget = ref<'queries' | 'events'>('queries')
 
 const LEVELS = [
   { value: 'problems', label: 'Errors + warnings' },
@@ -38,6 +49,14 @@ const LEVELS = [
   { value: 'info', label: 'Info' },
   { value: 'debug', label: 'Debug' },
 ]
+
+/** Capability gates from `/server/info`. */
+const eventsAvailable = computed(() =>
+  Boolean(store.serverCapabilities?.includes('logs.events')),
+)
+const activeQueriesAvailable = computed(() =>
+  Boolean(store.serverCapabilities?.includes('queries.manage')),
+)
 
 /**
  * Where the lines come from (SPEC §5.1). `This machine` is always present; the
@@ -97,6 +116,14 @@ const queryTotalPages = computed(() => {
   return Math.max(1, Math.ceil(p.total / p.pageSize))
 })
 
+const eventEntries = computed(() => queryStore.eventsPage?.entries ?? [])
+const eventTotal = computed(() => queryStore.eventsPage?.total ?? 0)
+const eventTotalPages = computed(() => {
+  const p = queryStore.eventsPage
+  if (!p || p.pageSize <= 0) return 1
+  return Math.max(1, Math.ceil(p.total / p.pageSize))
+})
+
 const iconFor = (level: string) => {
   if (level === 'error') return XCircle
   if (level === 'warn' || level === 'warning') return AlertTriangle
@@ -108,9 +135,11 @@ const colorFor = (level: string) => {
   return 'text-muted-foreground'
 }
 const statusClass = (status: string) => {
-  if (status === 'success') return 'text-success'
+  if (status === 'success' || status === 'ok') return 'text-success'
   if (status === 'error') return 'text-destructive'
-  if (status === 'governor_rejected') return 'text-warning'
+  if (status === 'governor_rejected' || status === 'warn' || status === 'cancelled') {
+    return 'text-warning'
+  }
   return 'text-muted-foreground'
 }
 const timeOf = (ts: string) => (ts ? ts.replace('T', ' ').replace('Z', '') : '')
@@ -128,6 +157,13 @@ const toggleQuery = (id: string) => {
   if (next.has(id)) next.delete(id)
   else next.add(id)
   expandedQueries.value = next
+}
+
+const toggleEvent = (id: string) => {
+  const next = new Set(expandedEvents.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedEvents.value = next
 }
 
 const copyEntry = async (entry: LogEntry) => {
@@ -149,14 +185,17 @@ const saveDir = async () => {
   }
 }
 
-const selectTab = (next: 'app' | 'queries') => {
+const selectTab = (next: 'app' | 'queries' | 'events') => {
   tab.value = next
-  // Live belongs to the log table; the query log is read on demand.
+  // Live belongs to the log table; the query/event logs are read on demand.
   if (next !== 'app') store.stopLive()
-  // Lazy: the query log is a server round trip, and most visits are here for
-  // the local app log.
-  if (next === 'queries' && !queryStore.page && !queryStore.loading) {
-    void queryStore.load(0)
+  if (next === 'queries') {
+    if (!queryStore.page && !queryStore.loading) void queryStore.load(0)
+    if (activeQueriesAvailable.value && !queryStore.activeLoading) {
+      void queryStore.loadActiveQueries().catch(() => {})
+    }
+  } else if (next === 'events' && eventsAvailable.value) {
+    if (!queryStore.eventsPage && !queryStore.eventsLoading) void queryStore.loadEvents(0)
   }
   syncBreadcrumbs()
 }
@@ -167,30 +206,104 @@ const selectSource = (next: 'local' | 'server') => {
   syncBreadcrumbs()
 }
 
+/** Correlate a `request_id` from Queries/Events directly into Server App Logs. */
+const inspectRequestInServerLogs = async (requestId: string) => {
+  tab.value = 'app'
+  store.search = requestId
+  if (store.level === 'problems') {
+    store.level = 'all'
+  }
+  if (store.serverSourceAvailable) {
+    if (store.source !== 'server') {
+      await store.setSource('server')
+    } else {
+      await store.load(0)
+    }
+  } else {
+    await store.load(0)
+  }
+  syncBreadcrumbs()
+}
+
+const handleCancelQuery = async (requestId: string) => {
+  try {
+    await queryStore.cancelRunningQuery(requestId)
+    toast.success(`Cancellation requested for ${requestId.slice(0, 8)}`)
+  } catch (e: any) {
+    toast.error(String(e?.message ?? e))
+  }
+}
+
 const refresh = () => {
   if (tab.value === 'app') return store.retry()
+  if (tab.value === 'events') return queryStore.loadEvents(queryStore.eventsCurrentPage)
+  if (activeQueriesAvailable.value) void queryStore.loadActiveQueries().catch(() => {})
   return queryStore.load(queryStore.currentPage)
 }
 
-const openPurge = () => {
-  if (queryTotal.value === 0) return
+const openPurge = (target: 'queries' | 'events') => {
+  if (target === 'queries' && queryTotal.value === 0) return
+  if (target === 'events' && eventTotal.value === 0) return
+  purgeTarget.value = target
   purgeOpen.value = true
 }
 
 const confirmPurge = async () => {
   try {
-    const deleted = await queryStore.purge(
+    const scope =
       purgeChoice.value === 'all'
         ? { all: true }
-        : { olderThanDays: Number(purgeChoice.value) },
-    )
-    purgeOpen.value = false
-    toast.success(`Deleted ${deleted} queries`)
+        : { olderThanDays: Number(purgeChoice.value) }
+    if (purgeTarget.value === 'events') {
+      const deleted = await queryStore.purgeEvents(scope)
+      purgeOpen.value = false
+      toast.success(`Deleted ${deleted} events`)
+    } else {
+      const deleted = await queryStore.purge(scope)
+      purgeOpen.value = false
+      toast.success(`Deleted ${deleted} queries`)
+    }
   } catch (e: any) {
     // The dialog stays open on failure: the server refused for a reason the
     // user may be able to fix (credentials, an unreachable server).
     toast.error(String(e?.message ?? e))
   }
+}
+
+const applyRouteCorrelation = async () => {
+  const parsed = parseLogRouteQuery(route.query as Record<string, unknown>)
+  if (!parsed.tab && !parsed.source && !parsed.search) return false
+
+  if (parsed.tab === 'queries') {
+    if (parsed.search) queryStore.search = parsed.search
+    tab.value = 'queries'
+    await queryStore.load(0)
+    syncBreadcrumbs()
+    return true
+  }
+  if (parsed.tab === 'events' && eventsAvailable.value) {
+    if (parsed.search) queryStore.eventsSearch = parsed.search
+    tab.value = 'events'
+    await queryStore.loadEvents(0)
+    syncBreadcrumbs()
+    return true
+  }
+  if (parsed.search) {
+    store.search = parsed.search
+    store.level = 'all'
+  }
+  if (parsed.source === 'server' && store.serverSourceAvailable) {
+    tab.value = 'app'
+    await store.setSource('server')
+    syncBreadcrumbs()
+    return true
+  }
+  if (parsed.search) {
+    await store.load(0)
+    syncBreadcrumbs()
+    return true
+  }
+  return false
 }
 
 onMounted(async () => {
@@ -203,22 +316,17 @@ onMounted(async () => {
     // A settings read must not take the whole page down with it.
     toast.error(String(e?.message ?? e))
   }
-  // Whether the server offers `logs.app` is a capability question, answered in
-  // the background (§5.5); the local table never waits on it.
-  void store.loadServerInfo().then(syncBreadcrumbs)
+  // Whether the server offers `logs.app` / `logs.events` is a capability question,
+  // answered in the background (§5.5); the local table never waits on it.
+  void store.loadServerInfo().then(async () => {
+    await applyRouteCorrelation()
+    syncBreadcrumbs()
+  })
   syncBreadcrumbs()
 })
 
 onUnmounted(() => store.stopLive())
 
-/**
- * `Errors & Logs > <source> > <level or page>`.
- *
- * The filter and the page are in the trail because they are the two things that
- * decide what the table below contains, and both are easy to lose track of: the
- * page number is in the footer and the level in a dropdown. With them in the
- * header, a screenshot of the trail says what you were looking at.
- */
 const { setBreadcrumbs } = useBreadcrumbs()
 
 function syncBreadcrumbs() {
@@ -230,6 +338,17 @@ function syncBreadcrumbs() {
       { label: 'Errors & Logs', to: '/logs' },
       { label: 'Queries' },
       { label: `Page ${queryStore.currentPage + 1} of ${pages}` },
+    ])
+    return
+  }
+  if (tab.value === 'events') {
+    const total = queryStore.eventsPage?.total ?? 0
+    const size = queryStore.eventsPage?.pageSize ?? queryStore.eventsPageSize
+    const pages = Math.max(1, Math.ceil(total / size))
+    setBreadcrumbs([
+      { label: 'Errors & Logs', to: '/logs' },
+      { label: 'System events' },
+      { label: `Page ${queryStore.eventsCurrentPage + 1} of ${pages}` },
     ])
     return
   }
@@ -259,6 +378,8 @@ watch(
     store.search,
     queryStore.currentPage,
     queryStore.page?.total,
+    queryStore.eventsCurrentPage,
+    queryStore.eventsPage?.total,
   ] as const,
   syncBreadcrumbs,
 )
@@ -274,6 +395,9 @@ watch(
         <p v-if="tab === 'app'" class="text-sm text-muted-foreground">
           {{ locationLine }}
         </p>
+        <p v-else-if="tab === 'events'" class="text-sm text-muted-foreground">
+          Schema reloads, validation alerts, cancellations, and cache invalidations · newest first
+        </p>
         <p v-else class="text-sm text-muted-foreground">
           Recorded by rolap-server on every XMLA execute · newest first
         </p>
@@ -285,6 +409,9 @@ watch(
           </template>
           <!-- The server totals only matching lines, not per-level counts. -->
           <template v-else>{{ store.page?.total ?? 0 }} matching lines</template>
+        </span>
+        <span v-else-if="tab === 'events'" class="text-xs text-muted-foreground">
+          {{ eventTotal }} system events
         </span>
         <span v-else class="text-xs text-muted-foreground">
           {{ queryTotal }} queries recorded
@@ -305,17 +432,19 @@ watch(
         <Button variant="outline" size="sm" class="h-8 px-2 text-xs" @click="refresh">
           <RefreshCw
             class="mr-1 h-3.5 w-3.5"
-            :class="{ 'animate-spin': tab === 'app' ? store.loading : queryStore.loading }"
+            :class="{
+              'animate-spin':
+                tab === 'app'
+                  ? store.loading
+                  : tab === 'events'
+                    ? queryStore.eventsLoading
+                    : queryStore.loading,
+            }"
           /> Refresh
         </Button>
       </div>
     </div>
 
-    <!--
-      Two different logs, and the distinction is the whole point: the app log
-      only knows about this client process, while a query issued by Excel or
-      Power Query runs inside rolap-server and is recorded in `query_log`.
-    -->
     <div
       class="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
       role="tablist"
@@ -339,14 +468,19 @@ watch(
       >
         <Database class="h-3.5 w-3.5" /> Queries
       </button>
+      <button
+        v-if="eventsAvailable"
+        role="tab"
+        :aria-selected="tab === 'events'"
+        class="inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors"
+        :class="tab === 'events' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+        @click="selectTab('events')"
+      >
+        <ShieldAlert class="h-3.5 w-3.5" /> System events
+      </button>
     </div>
 
     <template v-if="tab === 'app'">
-      <!--
-        Which machine's log (SPEC §5.1). The remote entry exists only when that
-        server advertises `logs.app`; an older server gets one inline sentence
-        saying so rather than a silent omission or an error dialog (§5.5).
-      -->
       <div class="flex items-center gap-3 flex-wrap">
         <div
           class="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
@@ -454,20 +588,12 @@ watch(
       </Card>
 
       <Card>
-        <!--
-          A failed read is stated plainly. Without this the table below renders
-          empty and the empty state reads "No entries match the current filter",
-          which on the page whose whole job is diagnosis says "no problems" when
-          the truth is "I could not look".
-        -->
         <div
           v-if="store.loadError"
           class="flex items-start gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
         >
           <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span class="flex-1">Could not read the log: {{ store.loadError }}</span>
-          <!-- SPEC §5.6: an inline error with a Retry, never an empty table that
-               looks like "no logs". -->
           <Button
             variant="outline"
             size="sm"
@@ -478,11 +604,6 @@ watch(
             Retry
           </Button>
         </div>
-        <!--
-          The server scans at most its newest 32 MiB per request (SPEC §4.4), so
-          a page that is not the whole file says so. Silent partial results are
-          how a DBA concludes "the error is not in the log".
-        -->
         <div
           v-if="store.page?.truncated && !store.loadError"
           class="flex items-start gap-2 border-b border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-warning"
@@ -511,8 +632,6 @@ watch(
               class="border-t align-top hover:bg-accent/40 cursor-pointer"
               @click="toggle(e.id)"
             >
-              <!-- SPEC §5.3: a screenshot of a remote row says which machine it
-                   came from, not just the header above it. -->
               <td v-if="store.source === 'server'" class="px-2 py-2">
                 <span
                   class="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
@@ -593,7 +712,39 @@ watch(
       </Card>
     </template>
 
-    <template v-else>
+    <template v-else-if="tab === 'queries'">
+      <!-- Active in-flight queries bar (when server advertises queries.manage) -->
+      <Card v-if="activeQueriesAvailable && queryStore.activeQueries.length > 0" class="border-warning/40 bg-warning/5 p-3">
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <div class="flex items-center gap-1.5 text-xs font-semibold text-warning">
+            <Activity class="h-3.5 w-3.5 animate-pulse" />
+            Active running queries ({{ queryStore.activeQueries.length }})
+          </div>
+        </div>
+        <div class="space-y-1.5">
+          <div
+            v-for="aq in queryStore.activeQueries"
+            :key="aq.requestId"
+            class="flex items-center justify-between gap-3 rounded border bg-background px-2.5 py-1.5 text-xs"
+          >
+            <div class="min-w-0 flex-1">
+              <span class="font-medium">{{ aq.cube }}</span>
+              <span class="ml-2 font-mono text-[10px] text-muted-foreground">{{ aq.requestId }}</span>
+              <span class="ml-2 text-[10px] text-muted-foreground tabular-nums">{{ aq.elapsedMs }} ms</span>
+            </div>
+            <Button
+              variant="destructive"
+              size="sm"
+              class="h-7 px-2 text-[11px]"
+              :disabled="queryStore.cancellingId === aq.requestId"
+              @click="handleCancelQuery(aq.requestId)"
+            >
+              <Ban class="mr-1 h-3 w-3" /> Cancel
+            </Button>
+          </div>
+        </div>
+      </Card>
+
       <Card class="p-3">
         <div class="flex items-end gap-3 flex-wrap">
           <div class="flex-1 min-w-[16rem]">
@@ -626,7 +777,7 @@ watch(
               class="h-8 px-2 text-xs"
               :disabled="queryTotal === 0 || queryStore.purging"
               title="Purge queries"
-              @click="openPurge"
+              @click="openPurge('queries')"
             >
               <Trash2 class="mr-1 h-3.5 w-3.5" /> Purge queries
             </Button>
@@ -688,26 +839,30 @@ watch(
                       v-if="q.compiledSql"
                       class="mt-1 max-h-56 overflow-auto rounded bg-muted/60 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap"
                     >{{ q.compiledSql }}</pre>
-                    <!-- A query can fail during MDX parse, before SQL exists. -->
                     <p v-else class="mt-1 text-[11px] italic text-muted-foreground">No SQL generated</p>
                   </div>
                   <div v-if="q.errorMessage">
                     <div class="text-[10px] uppercase tracking-wide text-muted-foreground">Error</div>
                     <p class="mt-1 text-[11px] text-destructive">{{ q.errorMessage }}</p>
                   </div>
-                  <div class="text-[10px] text-muted-foreground">
-                    Request <span class="font-mono">{{ q.requestId }}</span> · user
-                    <span class="font-mono">{{ q.userId }}</span>
-                    <template v-if="q.backend"> · {{ q.backend }}</template>
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                    <div>
+                      Request <span class="font-mono">{{ q.requestId }}</span> · user
+                      <span class="font-mono">{{ q.userId }}</span>
+                      <template v-if="q.backend"> · {{ q.backend }}</template>
+                    </div>
+                    <button
+                      v-if="q.requestId"
+                      type="button"
+                      class="inline-flex items-center gap-1 rounded border bg-background px-2 py-0.5 text-[10px] font-medium text-foreground hover:bg-accent"
+                      @click.stop="inspectRequestInServerLogs(q.requestId)"
+                    >
+                      <ExternalLink class="h-3 w-3" /> Inspect in logs
+                    </button>
                   </div>
                 </div>
               </td>
             </tr>
-            <!--
-              An empty state is only truthful when the read succeeded. With an
-              error banner above, "No queries recorded yet" would claim the
-              server has no rows when the truth is that it was never reached.
-            -->
             <tr v-if="!queryEntries.length && !queryStore.loadError">
               <td colspan="6" class="px-3 py-12 text-center text-muted-foreground">
                 {{ queryStore.search || queryStore.status ? 'No queries match the current filter.' : 'No queries recorded yet.' }}
@@ -746,11 +901,143 @@ watch(
       </Card>
     </template>
 
-    <!--
-      Cleanup is destructive and irreversible, so it is behind an explicit
-      dialog with a stated scope. "Everything" is its own choice rather than a
-      "0 days" the user could reach by clearing a number field.
-    -->
+    <!-- Centralized System Events tab (when server advertises logs.events) -->
+    <template v-else>
+      <Card class="p-3">
+        <div class="flex items-end gap-3 flex-wrap">
+          <div class="flex-1 min-w-[16rem]">
+            <label class="text-xs font-medium mb-1 block" for="event-search">Search events</label>
+            <Input
+              id="event-search"
+              :model-value="queryStore.eventsSearch"
+              class="h-8 text-xs"
+              placeholder="Event type, actor, target, or detail"
+              @update:model-value="queryStore.setEventsSearch(String($event ?? ''))"
+            />
+          </div>
+          <div>
+            <label class="text-xs font-medium mb-1 block" for="event-status">Status</label>
+            <select
+              id="event-status"
+              :value="queryStore.eventsStatus"
+              class="h-8 rounded border bg-background px-2 text-xs"
+              @change="queryStore.setEventsStatus(($event.target as HTMLSelectElement).value as '' | EventStatusName)"
+            >
+              <option v-for="option in EVENT_STATUS_OPTIONS" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+          </div>
+          <div class="ml-auto flex items-center gap-2">
+            <Button
+              variant="destructive"
+              size="sm"
+              class="h-8 px-2 text-xs"
+              :disabled="eventTotal === 0 || queryStore.eventsPurging"
+              title="Purge events"
+              @click="openPurge('events')"
+            >
+              <Trash2 class="mr-1 h-3.5 w-3.5" /> Purge events
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      <Card>
+        <div
+          v-if="queryStore.eventsError"
+          class="flex items-start gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>Could not load system events: {{ queryStore.eventsError }}</span>
+        </div>
+        <table class="w-full text-xs">
+          <thead class="bg-muted/40">
+            <tr class="text-left">
+              <th class="w-[11rem] px-3 py-2 font-medium">Timestamp</th>
+              <th class="w-[6rem] px-2 py-2 font-medium">Status</th>
+              <th class="w-[11rem] px-2 py-2 font-medium">Event</th>
+              <th class="w-[9rem] px-2 py-2 font-medium">Actor</th>
+              <th class="w-[12rem] px-2 py-2 font-medium">Target</th>
+              <th class="px-2 py-2 font-medium">Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="ev in eventEntries"
+              :key="ev.id"
+              class="border-t align-top hover:bg-accent/40 cursor-pointer"
+              @click="toggleEvent(ev.id)"
+            >
+              <td class="px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                {{ timeOf(ev.createdAt) }}
+              </td>
+              <td class="px-2 py-2">
+                <span class="inline-flex items-center gap-1" :class="statusClass(ev.status)">
+                  {{ eventStatusLabel(ev.status) }}
+                </span>
+              </td>
+              <td class="px-2 py-2 font-mono text-[11px]">
+                {{ eventTypeLabel(ev.eventType) }}
+              </td>
+              <td class="px-2 py-2 font-mono text-[11px] text-muted-foreground truncate">
+                {{ ev.actor }}
+              </td>
+              <td class="px-2 py-2 truncate" :title="ev.target">{{ ev.target }}</td>
+              <td class="px-2 py-2">
+                <div class="truncate text-[11px]">{{ ev.detail || '—' }}</div>
+                <div v-if="expandedEvents.has(ev.id)" class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                  <span v-if="ev.requestId">Request <span class="font-mono">{{ ev.requestId }}</span></span>
+                  <button
+                    v-if="ev.requestId"
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded border bg-background px-2 py-0.5 text-[10px] font-medium text-foreground hover:bg-accent"
+                    @click.stop="inspectRequestInServerLogs(ev.requestId)"
+                  >
+                    <ExternalLink class="h-3 w-3" /> Inspect in logs
+                  </button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="!eventEntries.length && !queryStore.eventsError">
+              <td colspan="6" class="px-3 py-12 text-center text-muted-foreground">
+                {{ queryStore.eventsSearch || queryStore.eventsStatus ? 'No events match the current filter.' : 'No system events recorded yet.' }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="flex items-center justify-between border-t px-3 py-2 text-xs text-muted-foreground">
+          <span>
+            Page {{ (queryStore.eventsPage?.page ?? 0) + 1 }} of {{ eventTotalPages }} · {{ eventTotal }} events
+          </span>
+          <div class="flex items-center gap-1">
+            <Button
+              variant="outline"
+              size="icon"
+              class="h-8 w-8"
+              :disabled="!queryStore.eventsPage?.hasPrev || queryStore.eventsLoading"
+              title="Previous events page"
+              @click="queryStore.prevEvents()"
+            >
+              <ChevronLeft class="h-4 w-4" />
+            </Button>
+            <Button
+              variant="outline"
+              size="icon"
+              class="h-8 w-8"
+              :disabled="!queryStore.eventsPage?.hasNext || queryStore.eventsLoading"
+              title="Next events page"
+              @click="queryStore.nextEvents()"
+            >
+              <ChevronRight class="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+      </Card>
+    </template>
+
+    <!-- Purge confirmation dialog -->
     <div
       v-if="purgeOpen"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
@@ -759,12 +1046,18 @@ watch(
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Purge queries"
+        :aria-label="purgeTarget === 'events' ? 'Purge events' : 'Purge queries'"
         class="w-full max-w-sm rounded-lg border bg-background p-4 shadow-lg"
       >
-        <h2 class="text-sm font-semibold">Purge query history</h2>
+        <h2 class="text-sm font-semibold">
+          {{ purgeTarget === 'events' ? 'Purge system events' : 'Purge query history' }}
+        </h2>
         <p class="mt-1 text-xs text-muted-foreground">
-          This permanently deletes rows from the server's query log. It cannot be undone.
+          {{
+            purgeTarget === 'events'
+              ? 'This permanently deletes rows from the server\'s system event audit table. It cannot be undone.'
+              : 'This permanently deletes rows from the server\'s query log. It cannot be undone.'
+          }}
         </p>
         <div class="mt-3 space-y-2 text-xs">
           <label class="flex items-center gap-2">
@@ -782,7 +1075,12 @@ watch(
         </div>
         <div class="mt-4 flex justify-end gap-2">
           <Button variant="outline" size="sm" @click="purgeOpen = false">Cancel</Button>
-          <Button variant="destructive" size="sm" :disabled="queryStore.purging" @click="confirmPurge">
+          <Button
+            variant="destructive"
+            size="sm"
+            :disabled="purgeTarget === 'events' ? queryStore.eventsPurging : queryStore.purging"
+            @click="confirmPurge"
+          >
             Confirm purge
           </Button>
         </div>

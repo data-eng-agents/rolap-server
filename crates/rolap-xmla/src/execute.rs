@@ -109,7 +109,16 @@ pub async fn run_mdx_with_limits(
     let caps: Capabilities = connector.capabilities();
     let sql = rolap_sql::compile(&plan.root, connector.name(), &caps)
         .map_err(|e| ExecuteError::Compile(e.to_string()))?;
-    let batches = rolap_governor::execute_governed(connector, &sql, query_id, limits)
+    let exec_sql = if caps.supports_query_comment_tags {
+        if let Ok(req_uuid) = uuid::Uuid::parse_str(query_id.trim()) {
+            std::borrow::Cow::Owned(rolap_audit::tag_sql_with_request_id(&sql, req_uuid))
+        } else {
+            std::borrow::Cow::Borrowed(sql.as_str())
+        }
+    } else {
+        std::borrow::Cow::Borrowed(sql.as_str())
+    };
+    let batches = rolap_governor::execute_governed(connector, exec_sql.as_ref(), query_id, limits)
         .await
         .map_err(|e| match e {
             rolap_governor::Error::CrossjoinCardinality { .. } => {
@@ -419,5 +428,57 @@ mod tests {
         .map(|_| ())
         .unwrap_err();
         assert!(matches!(err, ExecuteError::Lower(_)), "{err:?}");
+    }
+
+    struct TaggingConnector {
+        sql: std::sync::Mutex<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl rolap_connector::DatabaseConnector for TaggingConnector {
+        async fn execute(&self, sql: &str) -> Result<Vec<RecordBatch>, rolap_connector::Error> {
+            *self.sql.lock().unwrap() = sql.to_string();
+            Ok(Vec::new())
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                supports_query_comment_tags: true,
+                ..Capabilities::default()
+            }
+        }
+        async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn tags_backend_sql_when_supported_without_mutating_reported_sql() {
+        let connector = TaggingConnector {
+            sql: std::sync::Mutex::new(String::new()),
+        };
+        let session = BTreeMap::new();
+        let req_id = uuid::Uuid::new_v4();
+        let result = run_mdx_with_limits(
+            &model(),
+            &connector,
+            VALID_MDX,
+            None,
+            &session,
+            &rolap_governor::Limits::default(),
+            &req_id.to_string(),
+        )
+        .await
+        .expect("tagged execution must succeed");
+
+        let sent = connector.sql.lock().unwrap().clone();
+        assert!(
+            sent.starts_with(&format!("/* rolap_request_id={req_id} */")),
+            "backend must receive tagged SQL: {sent}"
+        );
+        let reported = result.sql.expect("reported SQL must be present");
+        assert!(
+            !reported.starts_with("/* rolap_request_id="),
+            "QueryResult.sql must remain untagged for UI/audit clarity: {reported}"
+        );
     }
 }

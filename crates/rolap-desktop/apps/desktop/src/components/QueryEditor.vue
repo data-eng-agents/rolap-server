@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { monaco } from '@/monaco'
+import { registerMdxLanguage, type CubeMeta } from '@/lib/mdxLanguage'
 import { useThemeStore } from '@/stores/theme'
 
 /**
@@ -17,6 +18,8 @@ const props = defineProps<{
   /** Identifies the document behind `content` (the query tab id). */
   modelKey?: string
   theme?: string
+  /** Semantic cubes used for MDX autocomplete suggestions. */
+  cubes?: CubeMeta[]
 }>()
 
 const emit = defineEmits<{ 'update:content': [value: string] }>()
@@ -63,14 +66,11 @@ const currentTheme = () => {
 const requestedLanguage = () => (props.language || 'plaintext').toLowerCase()
 
 /**
- * Monaco only understands registered language IDs. `mdx` is not one of them,
- * and passing an unknown ID leaves Monaco's language-dependent pipelines
- * without a tokenizer or bracket configuration. Treat unknown languages as
- * plaintext rather than handing Monaco a language it cannot resolve.
+ * Resolve a registered Monaco language ID (falling back to `plaintext` if a
+ * caller passes an unregistered language id).
  */
 const languageId = () => {
   const requested = requestedLanguage()
-  if (requested === 'mdx') return 'plaintext'
   if (monaco.languages.getLanguages().some((entry) => entry.id === requested)) {
     return requested
   }
@@ -128,11 +128,32 @@ const revealLine = (line: number, col = 1) => {
   editor.focus()
 }
 
-defineExpose({ revealLine })
+/** Insert an MDX snippet at the current cursor/selection and focus the editor. */
+const insertSnippet = (text: string): boolean => {
+  if (!editor) return false
+  const m = editor.getModel()
+  if (!m) return false
+  const lineCount = m.getLineCount()
+  const endCol = m.getLineMaxColumn(lineCount)
+  const range = editor.getSelection() ?? new monaco.Range(lineCount, endCol, lineCount, endCol)
+  editor.executeEdits('cube-explorer', [
+    {
+      range,
+      text,
+      forceMoveMarkers: true,
+    },
+  ])
+  editor.focus()
+  return true
+}
+
+defineExpose({ revealLine, insertSnippet })
 
 onMounted(async () => {
   await nextTick()
   if (!editorRef.value || editor) return
+
+  registerMdxLanguage(monaco, () => props.cubes ?? [])
 
   model = createModel(props.content, modelKeyFor(props.modelKey))
   models.set(modelKeyFor(props.modelKey), model)

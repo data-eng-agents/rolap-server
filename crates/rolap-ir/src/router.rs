@@ -176,13 +176,13 @@ mod tests {
     fn dim(name: &str, ds: Option<&str>) -> Dimension {
         Dimension {
             name: name.to_string(),
-            table: format!("dim_{name}"),
+            table: Some(format!("dim_{name}")),
             datasource: ds.map(str::to_string),
-            join: Join {
+            join: Some(Join {
                 fact_column: "id".to_string(),
                 dim_column: "id".to_string(),
                 relationship: Relationship::ManyToOne,
-            },
+            }),
             hierarchies: vec![],
         }
     }

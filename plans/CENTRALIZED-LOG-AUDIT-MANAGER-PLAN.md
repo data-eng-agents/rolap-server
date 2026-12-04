@@ -51,7 +51,12 @@ Observability and operational auditing are currently split across three disconne
 - Inject `/* rolap_request_id=<uuid> */` at execution time when supported while keeping UI-normalized SQL clean (`[x]` code written).
 - Implement `query_page`, `purge`, `record_event`, `list_events`, `purge_events`, and `audit_summary` on `PostgresSink` (`[x]` code written).
 - Add automatic startup retention enforcement (`CentralAuditManager::enforce_retention` + `audit_retention_days` / `ROLAP_AUDIT_RETENTION_DAYS`) (`[x]` code written).
-- Add `ROLAP_OTEL_ENDPOINT` optional OTLP trace exporter bridge in `rolap-server` + `rolap-logging` and CSV/JSON compliance export (`[ ]` remaining).
+- Add `ROLAP_OTEL_ENDPOINT` optional OTLP trace exporter bridge in `rolap-server` + `rolap-logging` (`[ ]` remaining).
+
+### P1.5 — Durable Task Store, Periodic Retention & Compliance Export (`[ ]`)
+- Add `durable_tasks` table (`TursoSink` + `PostgresSink` parity) with `task_id`, `task_type`, `status` (`queued` | `running` | `succeeded` | `failed` | `cancelled` | `stale_recovered`), `idempotency_key`, `request_id`, `progress_pct`, `checkpoint_json`, `lease_expires_at`, and startup crash-recovery sweep emitting `TaskRecovered` system events.
+- Add `LakehouseMaintenance`, `ConnectionProbed`, `TaskQueued`, `TaskCompleted`, `TaskFailed`, `TaskCancelled`, and `TaskRecovered` variants to `EventType`.
+- Expose `GET /tasks`, `GET /tasks/{task_id}`, `POST /tasks/{task_id}/cancel` (`capabilities: ["tasks.manage"]`), periodic background `audit_retention_purge` task, and `GET /logs/{queries,events}/export?format=csv|jsonl`.
 
 ## 5. Risks and mitigations
 

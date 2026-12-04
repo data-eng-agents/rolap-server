@@ -1,0 +1,101 @@
+# Iceberg REST Semantic Cube Template (Aligned with `docker/docker-compose.dev.yml`)
+# Routes via Path B (`rolap-ir` -> `duckdb` dialect -> DuckDbPool with `iceberg` + `httpfs`).
+# Pairs with `iceberg-rest.rolap.toml` (`datasource: iceberg_lake`) and `01_setup_tables.py`.
+#
+# Table identifiers follow `<attached_catalog>.<namespace>.<table>` once
+# DuckDB v2 attaches Polaris (`ATTACH 'rustfs_catalog' AS lake (TYPE iceberg, ...)`).
+
+cube:
+  name: IcebergLakehouseSales
+  description: "Apache Polaris Iceberg REST cube queried through DuckDB v2 over lake.sales.{orders,customers,products}."
+  datasource: iceberg_lake
+  fact_table: lake.sales.orders
+  grain: "one row per order line item"
+  default_measure: Gross Sales
+
+  measures:
+    - name: Gross Sales
+      column: line_total
+      aggregation: sum
+      format_string: "$#,##0.00"
+    - name: Units Sold
+      column: quantity
+      aggregation: sum
+      format_string: "#,##0"
+    - name: Order Count
+      column: order_id
+      aggregation: count_distinct
+      format_string: "#,##0"
+    - name: Avg Order Value
+      calculated: true
+      expression: "[Measures].[Gross Sales] / [Measures].[Order Count]"
+      format_string: "$#,##0.00"
+
+  dimensions:
+    - name: Customer
+      table: lake.sales.customers
+      join:
+        fact_column: customer_id
+        dim_column: customer_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Geography
+          levels:
+            - name: Country
+              column: country
+            - name: City
+              column: city
+            - name: Segment
+              column: segment
+
+    - name: Product
+      table: lake.sales.products
+      # Optional Path B cross-source federation (join Iceberg orders with StarRocks products):
+      # datasource: starrocks_prod
+      join:
+        fact_column: product_id
+        dim_column: product_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Catalog
+          levels:
+            - name: Category
+              column: category
+            - name: Sub Category
+              column: sub_category
+            - name: Product Name
+              column: product_name
+
+    # Derived SSAS time hierarchy directly on `orders.order_ts`
+    - name: Order Date
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: order_ts
+              time_part: year
+            - name: Quarter
+              column: order_ts
+              time_part: quarter
+            - name: Month
+              column: order_ts
+              time_part: month
+
+    # Degenerate dimension directly on `orders`
+    - name: Order Info
+      hierarchies:
+        - name: Fulfillment
+          levels:
+            - name: Status
+              column: status
+            - name: Channel
+              column: channel
+            - name: Payment Method
+              column: payment_method
+
+  roles:
+    - name: AnalystWebOnly
+      description: "Row-level security applied in rolap-ir before DuckDB v2 compilation (ADR-0001)."
+      row_security:
+        dimension: Order Info
+        predicate: "channel = 'Web'"

@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import {
   FileText, Save, RefreshCw, CheckCircle, History, Plus, Search,
@@ -271,7 +271,11 @@ const onKeydown = (e: KeyboardEvent) => {
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
-  await store.loadFiles()
+  try {
+    await store.loadFiles()
+  } catch {
+    // Missing desktop IPC or unreadable schemas dir leaves the file list empty.
+  }
 
   // Preload the current schema instead of making the user pick one. Without
   // this the page opens empty ("Select a schema file on the left") and the

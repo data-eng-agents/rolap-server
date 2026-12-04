@@ -1832,7 +1832,50 @@ async fn members(
             if let Some(dim) = dimension {
                 if let Some(hierarchy) = dim.hierarchies.first() {
                     if let Some(level) = hierarchy.levels.first() {
-                        let sql = format!("SELECT DISTINCT {} FROM {}", level.column, dim.table);
+                        let table_ref = dim.effective_table(&cube.fact_table);
+                        let col_expr = match (level.time_part, connector.name()) {
+                            (Some(rolap_semantic::TimePart::Year), "clickhouse") => {
+                                format!("toYear({})", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Quarter), "clickhouse") => {
+                                format!("concat('Q', toString(toQuarter({})))", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Month), "clickhouse") => {
+                                format!("formatDateTime({}, '%Y-%m')", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Day), "clickhouse") => {
+                                format!("formatDateTime({}, '%Y-%m-%d')", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Year), "duckdb") => {
+                                format!("CAST(EXTRACT(YEAR FROM {}) AS INTEGER)", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Quarter), "duckdb") => {
+                                format!(
+                                    "concat('Q', CAST(EXTRACT(QUARTER FROM {}) AS VARCHAR))",
+                                    level.column
+                                )
+                            }
+                            (Some(rolap_semantic::TimePart::Month), "duckdb") => {
+                                format!("strftime({}, '%Y-%m')", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Day), "duckdb") => {
+                                format!("strftime({}, '%Y-%m-%d')", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Year), _) => {
+                                format!("YEAR({})", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Quarter), _) => {
+                                format!("CONCAT('Q', QUARTER({}))", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Month), _) => {
+                                format!("DATE_FORMAT({}, '%Y-%m')", level.column)
+                            }
+                            (Some(rolap_semantic::TimePart::Day), _) => {
+                                format!("DATE_FORMAT({}, '%Y-%m-%d')", level.column)
+                            }
+                            (None, _) => level.column.clone(),
+                        };
+                        let sql = format!("SELECT DISTINCT {col_expr} FROM {table_ref}");
                         let batches: Vec<arrow::record_batch::RecordBatch> = connector
                             .execute(&sql)
                             .await

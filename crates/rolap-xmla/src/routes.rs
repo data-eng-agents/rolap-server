@@ -456,12 +456,23 @@ impl AppState {
             ExecutionPath::DuckDbFederation {
                 federation_target,
                 primary_datasource,
+                remote_sources,
                 ..
-            } => connectors
-                .get(federation_target)
-                .or_else(|| connectors.get(primary_datasource))
-                .cloned()
-                .unwrap_or_else(|| self.connector.clone()),
+            } => {
+                if remote_sources.is_empty() {
+                    connectors
+                        .get(primary_datasource)
+                        .or_else(|| connectors.get(federation_target))
+                        .cloned()
+                        .unwrap_or_else(|| self.connector.clone())
+                } else {
+                    connectors
+                        .get(federation_target)
+                        .or_else(|| connectors.get(primary_datasource))
+                        .cloned()
+                        .unwrap_or_else(|| self.connector.clone())
+                }
+            }
         };
         (chosen, Some(path))
     }
@@ -469,6 +480,21 @@ impl AppState {
     /// The durable query log.
     pub fn query_log(&self) -> &Arc<dyn QueryLogSink> {
         &self.query_log
+    }
+
+    /// Governor limits configured for query execution.
+    pub fn limits(&self) -> &rolap_governor::Limits {
+        &self.limits
+    }
+
+    /// Audit user UUID recorded for stateless requests.
+    pub fn audit_user(&self) -> Uuid {
+        self.audit_user
+    }
+
+    /// Optional tenant UUID recorded for audit events.
+    pub fn audit_tenant(&self) -> Option<Uuid> {
+        self.audit_tenant
     }
 
     /// In-flight Execute query registry for live monitoring and cancellation.

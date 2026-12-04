@@ -1011,6 +1011,7 @@ pub fn extract_cube_graph(
                                                 .map(|l| serde_json::json!({
                                                     "name": y_str(l, "name").unwrap_or(""),
                                                     "column": y_str(l, "column").unwrap_or(""),
+                                                    "time_part": y_str(l, "time_part"),
                                                 }))
                                                 .collect::<Vec<_>>())
                                             .unwrap_or_default(),

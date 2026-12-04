@@ -1,4 +1,4 @@
-export type DbType = 'clickhouse' | 'duckdb'
+export type DbType = 'clickhouse' | 'starrocks' | 'doris' | 'iceberg_rest' | 'duckdb'
 
 export interface DatabaseConfig {
   name: string
@@ -9,6 +9,7 @@ export interface DatabaseConfig {
   password?: string
   database?: string
   schema?: string
+  options?: Record<string, string>
 }
 
 export interface ServerConfig {

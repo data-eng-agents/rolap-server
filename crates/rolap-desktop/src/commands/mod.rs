@@ -361,6 +361,7 @@ pub fn list_databases(state: State<'_, AppState>) -> Result<serde_json::Value, S
                 "user": d.user,
                 "database": d.database,
                 "schema": d.schema,
+                "options": d.options,
             })
         })
         .collect();
@@ -385,6 +386,7 @@ pub fn get_active_database(state: State<'_, AppState>) -> Result<serde_json::Val
         "user": db.user,
         "database": db.database,
         "schema": db.schema,
+        "options": db.options,
     }))
 }
 
@@ -1223,14 +1225,203 @@ pub async fn probe_database(
             .cloned()
             .ok_or_else(|| cmd_err("probe_database", format!("Database '{name}' not found")))?
     };
-    crate::commands::probe_connection(
-        db.host,
-        db.port,
-        Some(db.user),
-        Some(db.password),
-        Some(db.database),
-    )
-    .await
+    match db.db_type.trim().to_ascii_lowercase().as_str() {
+        "starrocks" | "doris" => probe_http_sql_engine(&db).await,
+        "iceberg_rest" => probe_iceberg_rest(&db).await,
+        "duckdb" => probe_duckdb_path(&db),
+        _ => {
+            crate::commands::probe_connection(
+                db.host,
+                db.port,
+                Some(db.user),
+                Some(db.password),
+                Some(db.database),
+            )
+            .await
+        }
+    }
+}
+
+async fn probe_http_sql_engine(db: &DatabaseConfig) -> Result<serde_json::Value, String> {
+    let host = db.host.trim();
+    if host.is_empty() {
+        return Err(cmd_err("probe_database", "host is required"));
+    }
+    let port = db
+        .options
+        .get("fe_http_port")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(db.port);
+    let catalog = db
+        .options
+        .get("catalog")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default_catalog");
+    let target_db = if db.database.trim().is_empty() {
+        "information_schema"
+    } else {
+        db.database.trim()
+    };
+    let base = if host.starts_with("http://") || host.starts_with("https://") {
+        host.trim_end_matches('/').to_string()
+    } else {
+        format!("http://{host}:{port}")
+    };
+    let url = format!("{base}/api/v1/catalogs/{catalog}/databases/{target_db}/sql");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| cmd_err("probe_database", e))?;
+    let mut req = client.post(&url).json(&serde_json::json!({ "stmt": "SELECT 1" }));
+    if !db.user.trim().is_empty() {
+        req = req.basic_auth(
+            db.user.trim(),
+            if db.password.is_empty() {
+                None
+            } else {
+                Some(db.password.as_str())
+            },
+        );
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            Ok(serde_json::json!({ "ok": true, "engine": db.db_type }))
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            Err(cmd_err(
+                "probe_database",
+                format!(
+                    "{} ({host}:{port}) answered HTTP {status}: {}",
+                    db.db_type,
+                    truncate(&detail, 200)
+                ),
+            ))
+        }
+        Err(e) => Err(cmd_err(
+            "probe_database",
+            format!("{} ({host}:{port}) did not answer: {e}", db.db_type),
+        )),
+    }
+}
+
+async fn probe_iceberg_rest(db: &DatabaseConfig) -> Result<serde_json::Value, String> {
+    let base = db
+        .options
+        .get("catalog_uri")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| {
+            let host = db.host.trim();
+            if host.starts_with("http://") || host.starts_with("https://") {
+                host.trim_end_matches('/').to_string()
+            } else {
+                format!("http://{host}:{}/api/catalog", db.port)
+            }
+        });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| cmd_err("probe_database", e))?;
+
+    // Resolve OAuth2 bearer token when user+password (client credentials) are configured.
+    let mut bearer_token = None;
+    if !db.user.trim().is_empty() && !db.password.trim().is_empty() {
+        let token_url = format!("{base}/v1/oauth/tokens");
+        let resp = client
+            .post(&token_url)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", db.user.trim()),
+                ("client_secret", db.password.trim()),
+                (
+                    "scope",
+                    db.options
+                        .get("oauth2_scope")
+                        .map(String::as_str)
+                        .unwrap_or("PRINCIPAL_ROLE:ALL"),
+                ),
+            ])
+            .send()
+            .await
+            .map_err(|e| cmd_err("probe_database", format!("Polaris OAuth failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(cmd_err(
+                "probe_database",
+                format!("Iceberg REST OAuth answered HTTP {status}: {}", truncate(&detail, 200)),
+            ));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| cmd_err("probe_database", format!("invalid OAuth response: {e}")))?;
+        bearer_token = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+    } else if !db.password.trim().is_empty() {
+        bearer_token = Some(db.password.trim().to_string());
+    }
+
+    let config_url = format!("{base}/v1/config");
+    let mut req = client.get(&config_url);
+    let warehouse = db
+        .options
+        .get("warehouse")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| db.database.trim());
+    if !warehouse.is_empty() {
+        req = req.query(&[("warehouse", warehouse)]);
+    }
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            Ok(serde_json::json!({ "ok": true, "engine": "iceberg_rest" }))
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            Err(cmd_err(
+                "probe_database",
+                format!("Iceberg REST answered HTTP {status}: {}", truncate(&detail, 200)),
+            ))
+        }
+        Err(e) => Err(cmd_err(
+            "probe_database",
+            format!("Iceberg REST did not answer: {e}"),
+        )),
+    }
+}
+
+fn probe_duckdb_path(db: &DatabaseConfig) -> Result<serde_json::Value, String> {
+    let target = if db.host.trim().is_empty() {
+        db.database.trim()
+    } else {
+        db.host.trim()
+    };
+    if target.eq_ignore_ascii_case(":memory:") || target.eq_ignore_ascii_case("embedded") {
+        return Ok(serde_json::json!({ "ok": true, "engine": "duckdb" }));
+    }
+    if std::path::Path::new(target).exists() {
+        Ok(serde_json::json!({ "ok": true, "engine": "duckdb" }))
+    } else {
+        Err(cmd_err(
+            "probe_database",
+            format!("DuckDB file '{target}' does not exist"),
+        ))
+    }
 }
 
 #[tauri::command]
@@ -1413,6 +1604,7 @@ mod tests {
             password: "rolap".into(),
             database: "foodmart".into(),
             schema: None,
+            options: Default::default(),
         }
     }
 
@@ -1469,18 +1661,15 @@ mod tests {
 
     #[test]
     fn an_unsupported_backend_type_is_refused_before_it_is_saved() {
-        // `Connections.vue` offered `doris`, which `validate()` rejects. Because
-        // the store wrote to localStorage it never surfaced; pointed at the YAML
-        // it would have written a config the server cannot load.
         let mut cfg = config_with(&[("foodmart", "clickhouse")]);
         let before = cfg.clone();
         let err = edit_databases(&mut cfg, |c| {
-            c.databases.push(db("analytics", "doris"));
+            c.databases.push(db("analytics", "postgres"));
             Ok(())
         })
         .expect_err("an unsupported type must be refused");
         assert!(
-            err.contains("unsupported type") && err.contains("doris"),
+            err.contains("unsupported type") && err.contains("postgres"),
             "the error must name the offending type, got: {err}"
         );
         assert_eq!(cfg, before, "the unsupported entry must be rolled back");

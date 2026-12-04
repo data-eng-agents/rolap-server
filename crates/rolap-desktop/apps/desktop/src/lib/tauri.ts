@@ -1,5 +1,19 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 
+export const TAURI_UNAVAILABLE_MESSAGE =
+  'Desktop IPC bridge is unavailable (running in browser preview outside Tauri).'
+
+/**
+ * True only when running inside the Tauri WebView (or E2E mock) where
+ * `window.__TAURI_INTERNALS__.invoke` exists.
+ */
+export function isTauriRuntime(): boolean {
+  if (typeof window === 'undefined') return false
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+    .__TAURI_INTERNALS__
+  return typeof internals?.invoke === 'function'
+}
+
 /**
  * A single entry point for Tauri calls, so no failure is ever visible only as a
  * toast.
@@ -13,18 +27,23 @@ import { invoke as tauriInvoke } from '@tauri-apps/api/core'
  * better than replacing a useful error message with a logging error.
  */
 export async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error(TAURI_UNAVAILABLE_MESSAGE)
+  }
   try {
     return await tauriInvoke<T>(command, args)
   } catch (err) {
     const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
-    try {
-      await tauriInvoke('log_frontend_event', {
-        context: command,
-        message,
-        stack: (err as Error)?.stack ?? null,
-      })
-    } catch {
-      // Logging must never mask the original failure.
+    if (isTauriRuntime()) {
+      try {
+        await tauriInvoke('log_frontend_event', {
+          context: command,
+          message,
+          stack: (err as Error)?.stack ?? null,
+        })
+      } catch {
+        // Logging must never mask the original failure.
+      }
     }
     throw err
   }
@@ -32,6 +51,7 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
 
 /** Report a frontend-only error (no Tauri command involved). */
 export function reportFrontendError(context: string, err: unknown): void {
+  if (!isTauriRuntime()) return
   const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
   void tauriInvoke('log_frontend_event', {
     context,

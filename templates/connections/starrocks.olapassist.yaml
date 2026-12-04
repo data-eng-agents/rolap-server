@@ -1,0 +1,35 @@
+# OlapAssist.yaml — StarRocks Main Connection Template (Draft)
+# See: plans/ICEBERG-MAINTENANCE-STARROCKS-PLAN.md (Phase 1 & Phase 2)
+#
+# Copy into your OlapAssist.yaml `databases:` list once Phase 2 desktop validation
+# (`db_type == "starrocks"`) and FE HTTP probing are enabled.
+
+server:
+  url: http://127.0.0.1:8081
+  credentials:
+    username: ''
+    password: ''
+
+databases:
+  - name: StarRocks Prod
+    # Target engine type (Phase 1 enables `starrocks` in AssistConfig::validate & Studio DB_TYPES)
+    type: starrocks
+    # StarRocks FE host (no scheme). Default FE HTTP SQL port is 8030; MySQL wire is 9030.
+    host: 127.0.0.1
+    port: 8030
+    user: root
+    # Leave blank in YAML when using OS keychain or env secret ref in rolap.toml
+    password: ''
+    # Target StarRocks database (or external catalog.database, e.g. polaris_iceberg.sales)
+    database: rolap_sales
+    # Semantic cube model linked to this connection
+    schema: templates/connections/starrocks_cube.yaml
+    # Typed options (Phase 1 DatabaseConfig.options):
+    options:
+      protocol: http           # http (FE /api/v1 SQL) | flight_sql | mysql
+      fe_http_port: "8030"
+      mysql_port: "9030"
+      flight_sql_port: "9408"
+      catalog: default_catalog
+      # Optional: route StarRocks external Iceberg catalog reads cleanly
+      # catalog: iceberg_catalog

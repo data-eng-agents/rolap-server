@@ -1,0 +1,33 @@
+# rolap.toml — StarRocks Main Engine Template (Draft)
+# Copy to /etc/rolap/rolap.toml or %ProgramData%\rolap\rolap.toml
+#
+# Required environment variables (never put raw secrets in rolap.toml):
+#   ROLAP_USERNAME=studio
+#   ROLAP_PASSWORD=change-me
+#   ROLAP_STARROCKS_ENDPOINT=http://127.0.0.1:8030
+#   ROLAP_STARROCKS_USER=rolap_ro
+#   ROLAP_STARROCKS_PASSWORD=change-me
+#   ROLAP_STARROCKS_DATABASE=rolap_sales
+
+bind = "127.0.0.1:8081"
+db_path = "/var/lib/rolap/rolap.db"
+log_dir = "/var/log/rolap"
+
+# Primary Path A backend & semantic model
+backend = "starrocks"
+schema = "templates/connections/starrocks_cube.yaml"
+audit_retention_days = 90
+
+# Multi-datasource registration (used by named cubes & Path A/Path B router)
+[[datasources]]
+name = "starrocks_prod"
+kind = "starrocks"
+endpoint = "http://127.0.0.1:8030"
+database = "rolap_sales"
+username = "root"
+password_ref = "env:ROLAP_STARROCKS_PASSWORD"
+
+# Optional extra XMLA catalog served alongside the primary catalog
+# [[catalogs]]
+# name = "Finance_StarRocks"
+# schema = "/etc/rolap/schemas/finance_starrocks_cube.yaml"

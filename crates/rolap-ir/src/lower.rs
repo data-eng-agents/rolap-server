@@ -42,13 +42,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use rolap_mdx::ast::OrderDirection;
 use rolap_semantic::rbac::{CmpOp, Literal, Operand, Predicate};
 use rolap_semantic::{
-    Aggregation as SemanticAggregation, Cube, Dimension, Level, Measure, SemanticModel,
+    Aggregation as SemanticAggregation, Cube, Dimension, Level, Measure, SemanticModel, TimePart,
 };
 
 use super::olap::{Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr};
 use super::rel::{
-    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, SlicerMember,
-    SortDir,
+    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, RelTimePart,
+    SlicerMember, SortDir,
 };
 
 /// Lowering failures. Every variant names what could not be lowered and why
@@ -582,7 +582,8 @@ fn expand_set(set: &MemberSet, ctx: &mut LowerCtx) -> Result<Vec<Branch>, LowerE
                 // The OLAP IR member ref carries no hierarchy (the resolver
                 // drops it); single-hierarchy resolution applies.
                 let (dim, levels) = dimension_levels(ctx.cube, dimension, None)?;
-                let (group_cols, filters) = member_path(dim, levels, &m.unique_name)?;
+                let (group_cols, filters) =
+                    member_path(dim, &ctx.cube.fact_table, levels, &m.unique_name)?;
                 Ok(vec![Branch {
                     filters,
                     group_cols,
@@ -608,7 +609,7 @@ fn expand_set(set: &MemberSet, ctx: &mut LowerCtx) -> Result<Vec<Branch>, LowerE
                 filters: Vec::new(),
                 group_cols: levels[..=idx]
                     .iter()
-                    .map(|l| qual(dim, &l.column))
+                    .map(|l| qual_level(dim, &ctx.cube.fact_table, l))
                     .collect(),
             }])
         }
@@ -624,14 +625,15 @@ fn expand_set(set: &MemberSet, ctx: &mut LowerCtx) -> Result<Vec<Branch>, LowerE
                     LowerError::UnsupportedShape("Children set without dimension".to_string())
                 })?;
             let (dim, levels) = dimension_levels(ctx.cube, dimension, set.hierarchy.as_deref())?;
-            let (mut group_cols, filters) = member_path(dim, levels, &m.unique_name)?;
+            let (mut group_cols, filters) =
+                member_path(dim, &ctx.cube.fact_table, levels, &m.unique_name)?;
             let child = levels
                 .get(group_value_depth(dim, levels, &m.unique_name))
                 .ok_or_else(|| LowerError::UnknownLevel {
                     dimension: dimension.clone(),
                     level: format!("child of {}", m.unique_name),
                 })?;
-            group_cols.push(qual(dim, &child.column));
+            group_cols.push(qual_level(dim, &ctx.cube.fact_table, child));
             Ok(vec![Branch {
                 filters,
                 group_cols,
@@ -681,50 +683,34 @@ fn expand_set(set: &MemberSet, ctx: &mut LowerCtx) -> Result<Vec<Branch>, LowerE
                     level: target.clone(),
                 })?;
             let mut branches = expand_set(inner, ctx)?;
-            let own_cols: BTreeSet<String> = levels.iter().map(|l| qual(dim, &l.column)).collect();
+            let own_cols: BTreeSet<String> = levels
+                .iter()
+                .map(|l| qual_level(dim, &ctx.cube.fact_table, l))
+                .collect();
             for b in &mut branches {
-                // A branch that groups other dimensions but not this one is a
-                // different query shape; a branch that groups *nothing* is the
-                // `(All)` member (`DrilldownLevel({[Product].[All Products]})`),
-                // which is exactly the case that must drill into the first
-                // level rather than fail.
                 let groups_other_dims = b.group_cols.iter().any(|c| !own_cols.contains(c));
                 if groups_other_dims && !b.group_cols.iter().any(|c| own_cols.contains(c)) {
                     return Err(LowerError::UnsupportedShape(format!(
                         "DrilldownLevel inner set does not contain dimension '{dimension}'"
                     )));
                 }
-                // `DrilldownLevel(set, level)` drills only the members that sit
-                // **at** the named level. Mondrian leaves the rest untouched:
-                // the oracle answers `DrilldownLevel({[Product].[Product
-                // Family].Members}, [Product].[Product Department])` with the
-                // Product Family members themselves (`[Product].[Drink]`, …),
-                // not their departments, and the same holds for
-                // `DrilldownLevel({[Time].[1997]}, [Time].[Quarter])`. Adding
-                // the deeper column unconditionally — which is what this code
-                // did — quietly replaces every parent with its children, and
-                // the corpus cases compare member counts and cell values.
-                //
-                // A member **at** the named level drills exactly one level
-                // (to its children). A member above it is returned as it is.
                 let deepest_own = b
                     .group_cols
                     .iter()
-                    .filter_map(|c| levels.iter().position(|l| qual(dim, &l.column) == *c))
+                    .filter_map(|c| {
+                        levels
+                            .iter()
+                            .position(|l| qual_level(dim, &ctx.cube.fact_table, l) == *c)
+                    })
                     .max();
                 let drill_from: Vec<usize> = match deepest_own {
-                    // The `(All)` branch groups nothing on this dimension, so
-                    // it drills *to* the named level: that is the one-argument
-                    // form (`DrilldownLevel({[Product].[All Products]})`), the
-                    // union of `(All)` and the first real level that Excel's
-                    // pivot-cache refresh depends on.
                     None => (0..=target_idx).collect(),
                     Some(idx) if idx == target_idx => vec![target_idx + 1],
                     Some(_) => Vec::new(),
                 };
                 for idx in drill_from {
                     if let Some(level) = levels.get(idx) {
-                        let c = qual(dim, &level.column);
+                        let c = qual_level(dim, &ctx.cube.fact_table, level);
                         if !b.group_cols.contains(&c) {
                             b.group_cols.push(c);
                         }
@@ -985,33 +971,62 @@ fn dimension_levels<'a>(
     Ok((dim, &hier.levels))
 }
 
-fn qual(dim: &Dimension, column: &str) -> String {
-    format!("{}.{column}", dim.table)
+fn map_time_part(p: TimePart) -> RelTimePart {
+    match p {
+        TimePart::Year => RelTimePart::Year,
+        TimePart::Quarter => RelTimePart::Quarter,
+        TimePart::Month => RelTimePart::Month,
+        TimePart::Day => RelTimePart::Day,
+    }
 }
 
-/// Map a qualified group column (`foodmart.time_by_day.the_year`) back to
-/// its MDX identity: the dimension (hierarchy) name plus the level name.
-///
-/// `qual` is the only producer of these names, so the reverse lookup is
-/// exact. An unmapped column (a measure alias, or a column no level
-/// claims) yields its bare table as the hierarchy and the column as the
-/// level — the cellset degrades to `[Table].[value]`, never a panic.
+fn qual_col(dim: &Dimension, fact_table: &str, column: &str) -> String {
+    format!("{}.{column}", dim.effective_table(fact_table))
+}
+
+fn qual_level(dim: &Dimension, fact_table: &str, level: &Level) -> String {
+    let base = qual_col(dim, fact_table, &level.column);
+    match level.time_part {
+        Some(p) => format!("{base}{}", map_time_part(p).suffix()),
+        None => base,
+    }
+}
+
+fn level_expr(dim: &Dimension, fact_table: &str, level: &Level) -> Expr {
+    let base = Expr::Column(qual_col(dim, fact_table, &level.column));
+    match level.time_part {
+        Some(p) => Expr::TimePart {
+            part: map_time_part(p),
+            expr: Box::new(base),
+        },
+        None => base,
+    }
+}
+
+/// Map a qualified group key (`foodmart.time_by_day.the_year` or
+/// `rolap_sales.orders.order_ts@year`) back to its MDX identity: the dimension
+/// (hierarchy) name plus the level name.
 fn column_meta(cube: &Cube, qualified: &str) -> AxisColumnMeta {
+    let (base_qualified, wanted_tp) = RelTimePart::split_key(qualified);
     for dim in &cube.dimensions {
-        let prefix = format!("{}.", dim.table);
-        if let Some(column) = qualified.strip_prefix(&prefix) {
-            if let Some(hier) = dim.hierarchies.first() {
-                if let Some(level) = hier.levels.iter().find(|l| l.column == column) {
+        let prefix = format!("{}.", dim.effective_table(&cube.fact_table));
+        if let Some(column) = base_qualified.strip_prefix(&prefix) {
+            for hier in &dim.hierarchies {
+                if let Some(level) = hier.levels.iter().find(|l| {
+                    l.column == column && l.time_part.map(map_time_part) == wanted_tp
+                }) {
                     return AxisColumnMeta {
                         hierarchy: dim.name.clone(),
                         level_name: level.name.clone(),
                     };
                 }
             }
-            return AxisColumnMeta {
-                hierarchy: dim.name.clone(),
-                level_name: column.to_string(),
-            };
+            if !dim.is_degenerate(&cube.fact_table) {
+                return AxisColumnMeta {
+                    hierarchy: dim.name.clone(),
+                    level_name: column.to_string(),
+                };
+            }
         }
     }
     AxisColumnMeta {
@@ -1041,6 +1056,7 @@ fn last_segment(unique_name: &str) -> String {
 /// hierarchy per dimension is assumed — see `dimension_levels`).
 fn member_path(
     dim: &Dimension,
+    fact_table: &str,
     levels: &[Level],
     unique_name: &str,
 ) -> Result<(Vec<String>, Vec<Expr>), LowerError> {
@@ -1048,20 +1064,16 @@ fn member_path(
     if values.len() > levels.len() {
         return Err(LowerError::UnknownMember(unique_name.to_string()));
     }
-    // No values is the `(All)` member: the whole dimension, no grouping and no
-    // filter. It must not become a filter on a member literally named "All
-    // Products" — that matches no row, so every query naming the All member
-    // (and Excel's pivot-cache refresh always does) returned an empty cellset.
     let mut cols = Vec::with_capacity(values.len());
     let mut filters = Vec::with_capacity(values.len());
     for (i, v) in values.iter().enumerate() {
-        let col = qual(dim, &levels[i].column);
+        let lvl = &levels[i];
         filters.push(Expr::Binary {
-            left: Box::new(Expr::Column(col.clone())),
+            left: Box::new(level_expr(dim, fact_table, lvl)),
             op: BinOp::Eq,
             right: Box::new(str_or_num(v)),
         });
-        cols.push(col);
+        cols.push(qual_level(dim, fact_table, lvl));
     }
     Ok((cols, filters))
 }
@@ -1090,7 +1102,10 @@ fn resolve_attr(cube: &Cube, name: &str) -> Result<String, LowerError> {
         for h in &dim.hierarchies {
             for l in &h.levels {
                 if l.column == name {
-                    hits.push(qual(dim, &l.column));
+                    let q = qual_col(dim, &cube.fact_table, &l.column);
+                    if !hits.contains(&q) {
+                        hits.push(q);
+                    }
                 }
             }
         }
@@ -1374,6 +1389,7 @@ fn map_aggregation(a: SemanticAggregation) -> Aggregation {
 fn expr_columns(e: &Expr) -> Vec<&str> {
     match e {
         Expr::Column(c) => vec![c.as_str()],
+        Expr::TimePart { expr, .. } => expr_columns(expr),
         Expr::Binary { left, right, .. } => {
             let mut out = expr_columns(left);
             out.extend(expr_columns(right));
@@ -1385,11 +1401,24 @@ fn expr_columns(e: &Expr) -> Vec<&str> {
     }
 }
 
-/// Find the dimension that owns `col` (qualified as `table.column`).
+/// Find the dimension that owns `col` (qualified as `table.column[@part]`).
 fn dimension_for_col<'a>(cube: &'a Cube, col: &str) -> Option<&'a Dimension> {
+    let (base_col, _) = RelTimePart::split_key(col);
+    // Match explicit level definitions first so multiple degenerate dimensions
+    // sharing `cube.fact_table` do not shadow one another.
+    for dim in &cube.dimensions {
+        for hier in &dim.hierarchies {
+            if hier.levels.iter().any(|l| {
+                qual_level(dim, &cube.fact_table, l) == col
+                    || qual_col(dim, &cube.fact_table, &l.column) == base_col
+            }) {
+                return Some(dim);
+            }
+        }
+    }
     cube.dimensions
         .iter()
-        .find(|d| col.starts_with(&format!("{}.", d.table)))
+        .find(|d| base_col.starts_with(&format!("{}.", d.effective_table(&cube.fact_table))))
 }
 
 /// All group columns in `branch` belong to the same dimension? Return it.
@@ -1409,8 +1438,8 @@ fn single_axis_dimension<'a>(cube: &'a Cube, branch: &Branch) -> Option<&'a Dime
     }
 }
 
-/// Dimensions referenced by any branch, slicer, or security predicate — in
-/// cube declaration order (deterministic join chain).
+/// Non-degenerate dimensions referenced by any branch, slicer, or security
+/// predicate — in cube declaration order (deterministic join chain).
 fn needed_dims<'a>(
     cube: &'a Cube,
     combined: &[Branch],
@@ -1429,8 +1458,13 @@ fn needed_dims<'a>(
     cube.dimensions
         .iter()
         .filter(|d| {
-            let prefix = format!("{}.", d.table);
-            cols.iter().any(|c| c.starts_with(&prefix))
+            if d.is_degenerate(&cube.fact_table) {
+                return false;
+            }
+            let prefix = format!("{}.", d.effective_table(&cube.fact_table));
+            cols.iter()
+                .map(|c| RelTimePart::split_key(c).0)
+                .any(|c| c.starts_with(&prefix))
         })
         .collect()
 }
@@ -1440,14 +1474,21 @@ fn build_base(cube: &Cube, needed: &[&Dimension]) -> RelNode {
         table: cube.fact_table.clone(),
     };
     for d in needed {
+        let Some(join) = &d.join else {
+            continue;
+        };
+        if d.is_degenerate(&cube.fact_table) {
+            continue;
+        }
+        let dim_table = d.effective_table(&cube.fact_table);
         node = RelNode::Join {
             left: Box::new(node),
             right: Box::new(RelNode::Scan {
-                table: d.table.clone(),
+                table: dim_table.to_string(),
             }),
             keys: vec![(
-                format!("{}.{}", cube.fact_table, d.join.fact_column),
-                format!("{}.{}", d.table, d.join.dim_column),
+                format!("{}.{}", cube.fact_table, join.fact_column),
+                format!("{}.{}", dim_table, join.dim_column),
             )],
             kind: JoinKind::Inner,
         };
@@ -1476,38 +1517,26 @@ enum Projection {
 }
 
 fn build_branch(branch: &Branch, parts: &PlanParts, projection: &Projection) -> RelNode {
-    // Members with no facts must still appear on the axis, so when the branch
-    // is driven by exactly one dimension we enumerate from that dimension's
-    // table and join the facts optionally.
     if let Some(axis_dim) = spine_eligible(branch, parts) {
         return build_branch_with_spine(branch, parts, projection, axis_dim);
     }
-    // Otherwise: fact-driven GROUP BY (crossjoins, measures-only, security).
     build_branch_fact_driven(branch, parts, projection)
 }
 
-/// The dimension table that can enumerate this branch's axis members, when the
-/// dimension-spine plan is sound for it.
-///
-/// Requirements:
-/// - the branch's grain is a single dimension `D` (not a crossjoin);
-/// - everything the branch filters on belongs to `D`, so the `WHERE` can sit
-///   above the `LEFT JOIN` without discarding the empty members;
-/// - there is no row-security predicate: its columns are fact- or
-///   other-dimension-scoped, and putting it in `WHERE` would silently turn
-///   the outer join into an inner one (ADR-0001 keeps security where it is —
-///   the fact-driven plan applies it below the aggregation).
 fn spine_eligible<'a>(branch: &Branch, parts: &'a PlanParts) -> Option<&'a Dimension> {
     if parts.security.is_some() {
         return None;
     }
     let dim = single_axis_dimension(parts.cube, branch)?;
-    let prefix = format!("{}.", dim.table);
+    if dim.is_degenerate(&parts.cube.fact_table) {
+        return None;
+    }
+    let prefix = format!("{}.", dim.effective_table(&parts.cube.fact_table));
     let only_dim = |predicates: &[Expr]| {
         predicates
             .iter()
             .flat_map(expr_columns)
-            .all(|c| c.starts_with(&prefix))
+            .all(|c| RelTimePart::split_key(c).0.starts_with(&prefix))
     };
     if !only_dim(&branch.filters) || !only_dim(&parts.slicer) {
         return None;
@@ -1529,8 +1558,6 @@ fn build_branch_fact_driven(
             predicate: f,
         };
     }
-    // ADR-0001: security is the outermost filter, directly below the
-    // aggregation every calculated member is computed from.
     if let Some(sec) = &parts.security {
         node = RelNode::Filter {
             source: Box::new(node),
@@ -1545,38 +1572,26 @@ fn build_branch_fact_driven(
     project_above_aggregate(node, branch, parts, projection)
 }
 
-/// Build a branch whose axis members come from the **dimension table** rather
-/// than from the fact rows.
-///
-/// ```text
-/// Aggregate(group_by = axis cols, measures)
-///   ← Filter(axis + slicer)              -- all on the dimension table
-///     ← LeftJoin
-///         left:  Scan(dimension table)   -- every member: Q1, Q2, Q3
-///         right: Scan(fact table)        -- only purchased: Q1, Q2
-///         on:    dim.<key> = fact.<key>
-/// ```
-///
-/// A plain fact-driven `GROUP BY` cannot produce Q3: no fact row mentions a
-/// quarter with no sales, so the group does not exist and the member is
-/// missing from the axis entirely. eMondrian enumerates the axis from
-/// `time_by_day` and renders the missing cell as empty; so do we.
 fn build_branch_with_spine(
     branch: &Branch,
     parts: &PlanParts,
     projection: &Projection,
     axis_dim: &Dimension,
 ) -> RelNode {
+    let Some(join) = &axis_dim.join else {
+        return build_branch_fact_driven(branch, parts, projection);
+    };
+    let dim_table = axis_dim.effective_table(&parts.cube.fact_table);
     let mut node = RelNode::Join {
         left: Box::new(RelNode::Scan {
-            table: axis_dim.table.clone(),
+            table: dim_table.to_string(),
         }),
         right: Box::new(RelNode::Scan {
             table: parts.cube.fact_table.clone(),
         }),
         keys: vec![(
-            format!("{}.{}", axis_dim.table, axis_dim.join.dim_column),
-            format!("{}.{}", parts.cube.fact_table, axis_dim.join.fact_column),
+            format!("{dim_table}.{}", join.dim_column),
+            format!("{}.{}", parts.cube.fact_table, join.fact_column),
         )],
         kind: JoinKind::Left,
     };
@@ -1711,13 +1726,13 @@ mod tests {
     fn dim(name: &str, table: &str, key: &str) -> Dimension {
         Dimension {
             name: name.to_string(),
-            table: table.to_string(),
+            table: Some(table.to_string()),
             datasource: None,
-            join: rolap_semantic::Join {
+            join: Some(rolap_semantic::Join {
                 fact_column: key.to_string(),
                 dim_column: key.to_string(),
                 relationship: rolap_semantic::Relationship::ManyToOne,
-            },
+            }),
             hierarchies: vec![],
         }
     }
@@ -1875,5 +1890,27 @@ mod tests {
         });
         let p = parts(&cube, Vec::new(), security);
         assert!(spine_eligible(&branch, &p).is_none());
+    }
+
+    #[test]
+    fn degenerate_and_derived_time_levels_lower_without_self_join() {
+        let yaml = include_str!("../../../templates/connections/starrocks_cube.yaml");
+        let model = SemanticModel::load_str(yaml, "starrocks_cube.yaml").unwrap();
+        let mdx = "SELECT {[Measures].[Net Revenue]} ON COLUMNS, {[Order Date].[Year].Members} ON ROWS FROM [StarRocksSales]";
+        let ast = rolap_mdx::parse_mdx(mdx).unwrap();
+        let ir = crate::Resolver::new(&model).resolve(&ast, None).unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            plan.axis_columns[1],
+            vec!["rolap_sales.orders.order_ts@year".to_string()]
+        );
+        assert_eq!(plan.axis_column_meta[1][0].hierarchy, "Order Date");
+        assert_eq!(plan.axis_column_meta[1][0].level_name, "Year");
+        // Fact table scan only — no self-join for degenerate Order Date!
+        assert!(matches!(
+            plan.root,
+            RelNode::Aggregate { ref source, .. }
+            if matches!(source.as_ref(), RelNode::Scan { ref table } if table == "rolap_sales.orders")
+        ));
     }
 }

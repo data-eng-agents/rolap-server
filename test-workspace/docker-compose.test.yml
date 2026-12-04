@@ -79,5 +79,101 @@ services:
       echo 'DuckDB sample database created.' &&
       ls -la /data/sample.duckdb"
 
+  # ── StarRocks single node (FE+BE all-in-1, --profile lakehouse) ──
+  starrocks:
+    profiles: ["lakehouse"]
+    image: ${STARROCKS_IMAGE:-docker.devneeds.ir/starrocks/allin1-ubuntu:3.3-latest}
+    container_name: rolap-test-starrocks
+    environment:
+      TZ: UTC
+    ports:
+      - "8030:8030"
+      - "9030:9030"
+      - "9408:9408"
+    volumes:
+      - starrocks-fe-meta:/data/deploy/starrocks/meta
+      - starrocks-be-storage:/data/deploy/starrocks/storage
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8030/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  # ── RustFS S3 + STS (--profile lakehouse) ────────────────────────
+  rustfs:
+    profiles: ["lakehouse"]
+    image: ${RUSTFS_IMAGE:-docker.devneeds.ir/rustfs/rustfs:latest}
+    container_name: rolap-test-rustfs
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+    ports:
+      - "${RUSTFS_S3_PORT:-9005}:9000"
+      - "${RUSTFS_CONSOLE_PORT:-9006}:9001"
+    volumes:
+      - rustfs-data:/data
+
+  # ── Apache Polaris Iceberg REST (--profile lakehouse) ────────────
+  polaris:
+    profiles: ["lakehouse"]
+    image: ${POLARIS_IMAGE:-docker.devneeds.ir/apache/polaris:1.9.0}
+    container_name: rolap-test-polaris
+    depends_on:
+      - rustfs
+    environment:
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,${POLARIS_ROOT_SECRET:-polaris_dev_secret}
+      polaris.realm-context.realms: POLARIS
+      quarkus.otel.sdk.disabled: "true"
+    ports:
+      - "8181:8181"
+      - "8182:8182"
+
+  # ── DuckDB 2.x Lakehouse client & simulator (--profile lakehouse) ─
+  duckdb-lakehouse:
+    profiles: ["lakehouse"]
+    build:
+      context: ./lakehouse/duckdb
+      args:
+        BASE_IMAGE: ${PYTHON_BASE_IMAGE:-docker.devneeds.ir/library/python:3.12-slim}
+    container_name: rolap-test-duckdb-lakehouse
+    depends_on:
+      - rustfs
+      - polaris
+      - starrocks
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      POLARIS_ROOT_SECRET: ${POLARIS_ROOT_SECRET:-polaris_dev_secret}
+      S3_ENDPOINT: http://rustfs:9000
+      POLARIS_URL: http://polaris:8181
+      POLARIS_HEALTH: http://polaris:8182/q/health
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+      S3_REGION: ${AWS_REGION:-us-east-1}
+      WAREHOUSE_BUCKET: ${WAREHOUSE_BUCKET:-warehouse}
+      ICEBERG_FORMAT_VERSION: ${ICEBERG_FORMAT_VERSION:-3}
+      CATALOG_NAME: ${CATALOG_NAME:-rustfs_catalog}
+      USE_VENDED_CREDS: ${USE_VENDED_CREDS:-true}
+      AUTO_SIMULATE: ${AUTO_SIMULATE:-false}
+      SIM_INTERVAL_SECONDS: ${SIM_INTERVAL_SECONDS:-30}
+      STARROCKS_BOOTSTRAP: ${STARROCKS_BOOTSTRAP:-true}
+      STARROCKS_HOST: starrocks
+    volumes:
+      - ./lakehouse/scripts:/scripts
+    working_dir: /scripts
+    command: ["sh", "/scripts/entrypoint.sh"]
+
 volumes:
   clickhouse-data:
+  starrocks-fe-meta:
+  starrocks-be-storage:
+  rustfs-data:
+

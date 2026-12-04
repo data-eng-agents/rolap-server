@@ -56,6 +56,7 @@ pub fn build_connector_for(
     username: &str,
     password: &str,
     database: &str,
+    options: &BTreeMap<String, String>,
 ) -> anyhow::Result<Arc<dyn DatabaseConnector + Send + Sync>> {
     match kind {
         DatasourceKind::ClickHouse => Ok(Arc::new(
@@ -70,8 +71,34 @@ pub fn build_connector_for(
             StarRocksConnector::connect(endpoint, username, password, database)
                 .map_err(|e| anyhow::anyhow!("starrocks connector: {e}"))?,
         )),
+        DatasourceKind::IcebergRest => {
+            let cfg = rolap_connector::duckdb::build_iceberg_rest_config(
+                endpoint,
+                database,
+                username,
+                password,
+                options,
+                |k| std::env::var(k).ok(),
+            )
+            .map_err(|e| anyhow::anyhow!("iceberg_rest connector: {e}"))?;
+            let duckdb_path = options
+                .get("duckdb_path")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(":memory:");
+            Ok(Arc::new(
+                DuckDBConnector::connect_with_config(
+                    duckdb_path,
+                    username,
+                    password,
+                    database,
+                    cfg,
+                )
+                .map_err(|e| anyhow::anyhow!("iceberg_rest duckdb connector: {e}"))?,
+            ))
+        }
         DatasourceKind::DuckDB
-        | DatasourceKind::IcebergRest
         | DatasourceKind::Delta
         | DatasourceKind::ParquetS3
         | DatasourceKind::DuckLake => Ok(Arc::new(
@@ -182,8 +209,39 @@ fn primary_connector_for(
             };
             Ok((cfg, Arc::new(conn)))
         }
+        "iceberg_rest" | "iceberg-rest" => {
+            let endpoint = std::env::var("ROLAP_ICEBERG_REST_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:8181/api/catalog".to_string());
+            let username =
+                std::env::var("ROLAP_ICEBERG_REST_USER").unwrap_or_else(|_| "root".to_string());
+            let password = std::env::var("ROLAP_ICEBERG_REST_TOKEN").unwrap_or_default();
+            let database = std::env::var("ROLAP_ICEBERG_REST_WAREHOUSE")
+                .unwrap_or_else(|_| "rustfs_catalog".to_string());
+            let options = BTreeMap::new();
+            let conn = build_connector_for(
+                DatasourceKind::IcebergRest,
+                &endpoint,
+                &username,
+                &password,
+                &database,
+                &options,
+            )?;
+            let cfg = DatasourceConfig {
+                name: primary_ds_name,
+                kind: DatasourceKind::IcebergRest,
+                endpoint,
+                database,
+                username,
+                password_ref: std::env::var("ROLAP_ICEBERG_REST_TOKEN")
+                    .ok()
+                    .filter(|p| !p.is_empty())
+                    .map(|_| "env:ROLAP_ICEBERG_REST_TOKEN".to_string()),
+                options,
+            };
+            Ok((cfg, conn))
+        }
         other => anyhow::bail!(
-            "unsupported backend `{other}` (expected clickhouse, doris, starrocks, or duckdb)"
+            "unsupported backend `{other}` (expected clickhouse, doris, starrocks, duckdb, or iceberg_rest)"
         ),
     }
 }
@@ -268,6 +326,39 @@ pub fn app_state_from_settings(settings: &Settings) -> anyhow::Result<AppState> 
                     .is_some_and(|ds| !ds.is_empty() && ds != c.datasource.trim())
             })
         });
+    let mut fed_duckdb_cfg = rolap_connector::DuckDbConfig::from_env();
+    for ext in ["httpfs", "iceberg"] {
+        if !fed_duckdb_cfg
+            .extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(ext))
+        {
+            fed_duckdb_cfg.extensions.push(ext.to_string());
+        }
+    }
+    let mut collect_iceberg_preamble = |kind: DatasourceKind,
+                                        endpoint: &str,
+                                        database: &str,
+                                        username: &str,
+                                        password: &str,
+                                        options: &BTreeMap<String, String>|
+     -> anyhow::Result<()> {
+        if kind == DatasourceKind::IcebergRest {
+            let ice_cfg = rolap_connector::duckdb::build_iceberg_rest_config(
+                endpoint,
+                database,
+                username,
+                password,
+                options,
+                |k| std::env::var(k).ok(),
+            )
+            .map_err(|e| anyhow::anyhow!("iceberg_rest federation attach: {e}"))?;
+            fed_duckdb_cfg.secret_statements.extend(ice_cfg.secret_statements);
+            fed_duckdb_cfg.attach_statements.extend(ice_cfg.attach_statements);
+        }
+        Ok(())
+    };
+
     let mut register_ds_entry = |entry: &DatasourceFileEntry| -> anyhow::Result<()> {
         if entry.kind.is_lakehouse_or_duckdb() {
             need_federation = true;
@@ -279,6 +370,15 @@ pub fn app_state_from_settings(settings: &Settings) -> anyhow::Result<AppState> 
             &entry.username,
             &password,
             &entry.database,
+            &entry.options,
+        )?;
+        collect_iceberg_preamble(
+            entry.kind,
+            &entry.endpoint,
+            &entry.database,
+            &entry.username,
+            &password,
+            &entry.options,
         )?;
         state.register_datasource(
             DatasourceConfig {
@@ -288,7 +388,7 @@ pub fn app_state_from_settings(settings: &Settings) -> anyhow::Result<AppState> 
                 database: entry.database.clone(),
                 username: entry.username.clone(),
                 password_ref: entry.password_ref.clone(),
-                options: BTreeMap::new(),
+                options: entry.options.clone(),
             },
             Some(conn),
         );
@@ -315,6 +415,15 @@ pub fn app_state_from_settings(settings: &Settings) -> anyhow::Result<AppState> 
                     &cfg.username,
                     &password,
                     &cfg.database,
+                    &cfg.options,
+                )?;
+                collect_iceberg_preamble(
+                    cfg.kind,
+                    &cfg.endpoint,
+                    &cfg.database,
+                    &cfg.username,
+                    &password,
+                    &cfg.options,
                 )?;
                 state.register_datasource(cfg, Some(conn));
             }
@@ -353,7 +462,7 @@ pub fn app_state_from_settings(settings: &Settings) -> anyhow::Result<AppState> 
         .filter(|s| !s.is_empty());
     if need_federation || fed_path.is_some() {
         let endpoint = fed_path.unwrap_or_else(|| ":memory:".to_string());
-        let fed_conn = DuckDBConnector::connect(&endpoint, "", "", "")
+        let fed_conn = DuckDBConnector::connect_with_config(&endpoint, "", "", "", fed_duckdb_cfg)
             .map_err(|e| anyhow::anyhow!("duckdb federation connector: {e}"))?;
         state.register_connector("duckdb_federated", Arc::new(fed_conn));
     }
@@ -401,6 +510,7 @@ mod tests {
                     database: "analytics".to_string(),
                     username: "root".to_string(),
                     password_ref: Some("env:ROLAP_NONEXISTENT_PASS".to_string()),
+                    options: BTreeMap::new(),
                 },
                 DatasourceFileEntry {
                     name: "polaris_lake".to_string(),
@@ -409,6 +519,7 @@ mod tests {
                     database: "warehouse".to_string(),
                     username: String::new(),
                     password_ref: None,
+                    options: BTreeMap::new(),
                 },
             ],
             catalogs: vec![CatalogFileEntry {

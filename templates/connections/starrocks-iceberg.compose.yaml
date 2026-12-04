@@ -1,0 +1,84 @@
+# Local Sandbox Compose Template — StarRocks + RustFS + Apache Polaris + DuckDB 2.x
+# Matches the live configuration in `docker/docker-compose.dev.yml` and
+# `test-workspace/docker-compose.test.yml` (`--profile lakehouse`).
+#
+# NOTE: Replace all dev credentials in `.env` before any non-local deployment.
+
+name: rolap-lakehouse-sandbox
+
+services:
+  starrocks:
+    image: docker.devneeds.ir/starrocks/allin1-ubuntu:3.3-latest
+    container_name: rolap-starrocks-sandbox
+    ports:
+      - "8030:8030"   # FE HTTP SQL (/api/v1/catalogs/.../sql)
+      - "9030:9030"   # MySQL wire protocol
+      - "9408:9408"   # Arrow Flight SQL
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8030/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  rustfs:
+    image: docker.devneeds.ir/rustfs/rustfs:latest
+    container_name: rolap-rustfs-sandbox
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+    ports:
+      - "${RUSTFS_S3_PORT:-9005}:9000"   # Mapped to 9005 so ClickHouse native :9000 never collides
+      - "${RUSTFS_CONSOLE_PORT:-9006}:9001"
+    volumes:
+      - rustfs-data:/data
+
+  polaris:
+    image: docker.devneeds.ir/apache/polaris:1.9.0
+    container_name: rolap-polaris-sandbox
+    depends_on:
+      - rustfs
+    environment:
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,${POLARIS_ROOT_SECRET:-polaris_dev_secret}
+      polaris.realm-context.realms: POLARIS
+      quarkus.otel.sdk.disabled: "true"
+    ports:
+      - "8181:8181"
+      - "8182:8182"
+
+  duckdb:
+    build: ../../test-workspace/lakehouse/duckdb
+    container_name: rolap-duckdb-sandbox
+    depends_on:
+      - rustfs
+      - polaris
+      - starrocks
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      POLARIS_ROOT_SECRET: ${POLARIS_ROOT_SECRET:-polaris_dev_secret}
+      S3_ENDPOINT: http://rustfs:9000
+      POLARIS_URL: http://polaris:8181
+      POLARIS_HEALTH: http://polaris:8182/q/health
+      AWS_REGION: us-east-1
+      S3_REGION: us-east-1
+      WAREHOUSE_BUCKET: warehouse
+      ICEBERG_FORMAT_VERSION: ${ICEBERG_FORMAT_VERSION:-3}
+      CATALOG_NAME: rustfs_catalog
+      USE_VENDED_CREDS: ${USE_VENDED_CREDS:-true}
+      AUTO_SIMULATE: ${AUTO_SIMULATE:-false}
+      STARROCKS_BOOTSTRAP: ${STARROCKS_BOOTSTRAP:-true}
+      STARROCKS_HOST: starrocks
+    volumes:
+      - ../../test-workspace/lakehouse/scripts:/scripts
+    working_dir: /scripts
+    command: ["sh", "/scripts/entrypoint.sh"]
+
+volumes:
+  rustfs-data:

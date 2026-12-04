@@ -21,6 +21,7 @@
 
 use rolap_semantic::DatasourceKind;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +56,8 @@ pub struct DatasourceFileEntry {
     pub username: String,
     #[serde(default)]
     pub password_ref: Option<String>,
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
 }
 
 /// One additional XMLA catalog declared in `rolap.toml` (`[[catalogs]]`).
@@ -1315,5 +1318,21 @@ schema = "/etc/rolap/finance.yaml"
         assert_eq!(resolved.audit_retention_days, Some(90));
         assert_eq!(resolved.datasources.len(), 2);
         assert_eq!(resolved.catalogs.len(), 1);
+    }
+
+    #[test]
+    fn starrocks_and_iceberg_rest_connection_templates_parse_cleanly() {
+        let sr_toml = include_str!("../../../templates/connections/starrocks.rolap.toml");
+        let sr = parse_file(sr_toml, Path::new("starrocks.rolap.toml")).expect("starrocks template");
+        assert_eq!(sr.backend.as_deref(), Some("starrocks"));
+        assert_eq!(sr.datasources.len(), 1);
+        assert_eq!(sr.datasources[0].kind, DatasourceKind::StarRocks);
+
+        let ice_toml = include_str!("../../../templates/connections/iceberg-rest.rolap.toml");
+        let ice =
+            parse_file(ice_toml, Path::new("iceberg-rest.rolap.toml")).expect("iceberg template");
+        assert_eq!(ice.backend.as_deref(), Some("duckdb"));
+        assert_eq!(ice.datasources.len(), 1);
+        assert_eq!(ice.datasources[0].kind, DatasourceKind::IcebergRest);
     }
 }

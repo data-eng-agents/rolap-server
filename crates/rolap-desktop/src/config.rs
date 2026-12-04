@@ -8,6 +8,7 @@
 //! Enterprise version: all entries are available; `active` selects by name.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// One database connection entry.
@@ -15,22 +16,25 @@ use std::path::{Path, PathBuf};
 pub struct DatabaseConfig {
     /// Display name / identifier.
     pub name: String,
-    /// Backend type: `clickhouse` (v1), `duckdb` (CI only).
+    /// Backend type: `clickhouse`, `starrocks`, `doris`, `iceberg_rest`, or `duckdb`.
     #[serde(rename = "type")]
     pub db_type: String,
-    /// Hostname or IP.
+    /// Hostname or IP (or catalog host / `:memory:` for DuckDB).
     pub host: String,
-    /// Native protocol port (ClickHouse: 9000).
+    /// Native/HTTP protocol port (ClickHouse: 9000, StarRocks FE: 8030, Polaris REST: 8181).
     pub port: u16,
-    /// Username.
+    /// Username / OAuth client_id.
     pub user: String,
-    /// Password.
+    /// Password / secret token.
     pub password: String,
-    /// Default database.
+    /// Default database or Iceberg warehouse name.
     pub database: String,
     /// Optional schema file path.
     #[serde(default)]
     pub schema: Option<String>,
+    /// Engine-specific connection options (never store raw secret values here; use `*_ref`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
 }
 
 /// Optional control-plane credentials (HTTP Basic).
@@ -271,6 +275,18 @@ impl AssistConfig {
     /// edit *before* saving: `save()` calls this, and a mutation that only fails
     /// at save time has already been applied to `AppState`.
     pub(crate) fn validate(&self) -> Result<(), String> {
+        const SUPPORTED_TYPES: [&str; 5] =
+            ["clickhouse", "starrocks", "doris", "iceberg_rest", "duckdb"];
+        const FORBIDDEN_OPTION_SECRET_KEYS: [&str; 7] = [
+            "password",
+            "secret",
+            "s3_secret_key",
+            "client_secret",
+            "token",
+            "access_token",
+            "aws_secret_access_key",
+        ];
+
         if self.databases.is_empty() {
             return Err("OlapAssist.yaml must define at least one database".to_string());
         }
@@ -278,11 +294,22 @@ impl AssistConfig {
             if db.name.is_empty() {
                 return Err("database entry missing 'name'".to_string());
             }
-            if db.db_type != "clickhouse" && db.db_type != "duckdb" {
+            if !SUPPORTED_TYPES.contains(&db.db_type.as_str()) {
                 return Err(format!(
-                    "database '{}': unsupported type '{}' (v1 supports 'clickhouse' and 'duckdb')",
-                    db.name, db.db_type
+                    "database '{}': unsupported type '{}' (supported: {})",
+                    db.name,
+                    db.db_type,
+                    SUPPORTED_TYPES.join(", ")
                 ));
+            }
+            for (k, v) in &db.options {
+                let key_lc = k.trim().to_ascii_lowercase();
+                if FORBIDDEN_OPTION_SECRET_KEYS.contains(&key_lc.as_str()) && !v.trim().is_empty() {
+                    return Err(format!(
+                        "database '{}': option '{}' must not hold raw secrets (use a '*_ref' env reference instead)",
+                        db.name, k
+                    ));
+                }
             }
         }
         Ok(())
@@ -979,5 +1006,42 @@ databases: []
 
         let text = serde_yaml::to_string(&cfg).unwrap();
         assert!(text.contains("store_password_in_config: true"), "{text}");
+    }
+
+    #[test]
+    fn starrocks_and_iceberg_rest_configs_validate_and_reject_inline_option_secrets() {
+        let sr_yaml = include_str!("../../../templates/connections/starrocks.olapassist.yaml");
+        let sr_cfg: AssistConfig = serde_yaml::from_str(sr_yaml).expect("starrocks template parses");
+        sr_cfg.validate().expect("starrocks connection must validate");
+        assert_eq!(sr_cfg.databases[0].db_type, "starrocks");
+        assert_eq!(
+            sr_cfg.databases[0].options.get("catalog").map(String::as_str),
+            Some("default_catalog")
+        );
+
+        let ice_yaml = r#"
+databases:
+  - name: Polaris Iceberg Lake
+    type: iceberg_rest
+    host: 127.0.0.1
+    port: 8181
+    user: root
+    password: ''
+    database: rustfs_catalog
+    schema: templates/connections/iceberg_cube.yaml
+    options:
+      catalog_uri: http://127.0.0.1:8181/api/catalog
+      catalog_alias: lake
+      s3_endpoint: 127.0.0.1:9005
+      s3_region: us-east-1
+"#;
+        let mut ice_cfg: AssistConfig = serde_yaml::from_str(ice_yaml).unwrap();
+        ice_cfg.validate().expect("iceberg_rest must validate");
+
+        ice_cfg.databases[0]
+            .options
+            .insert("s3_secret_key".to_string(), "raw_secret_value".to_string());
+        let err = ice_cfg.validate().unwrap_err();
+        assert!(err.contains("raw secrets"), "{err}");
     }
 }

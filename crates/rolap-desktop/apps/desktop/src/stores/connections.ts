@@ -1,114 +1,18 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { invoke } from '@/lib/tauri'
+import {
+  DB_TYPES,
+  fromWire,
+  toWire,
+  type Connection,
+  type ConnectionDraft,
+  type ListedDatabase,
+  type SupportedDbType,
+} from '@/lib/connectionPresets'
 
-/**
- * The configured databases, owned by `OlapAssist.yaml`.
- *
- * ## Why this is not localStorage any more
- *
- * This store used to keep its own copy in `localStorage` under
- * `olapassist_connections`, keyed by a generated `id`. Meanwhile the server
- * config had its own list in `OlapAssist.yaml`, keyed by `name`. Nothing kept
- * them in step, so adding a database on this page never reached the server, and
- * the dashboard - which reads `list_databases` / `get_active_database` straight
- * from the YAML - could name a different active database than the badge here.
- *
- * So the YAML is the only source of truth now, and `name` is the identity, which
- * is what the Rust side keys on for `active` and `remove_database`. There is no
- * `id` any more; inventing one here is what produced two lists in the first
- * place.
- *
- * ## Naming
- *
- * `schema_file` is kept as the TypeScript field name even though the wire and
- * YAML name is `schema` (the localStorage era predates the YAML, and renaming it
- * would churn every call site for no gain). The translation happens in exactly
- * one place - `toWire` / `fromWire` below - so the old name cannot leak past the
- * boundary.
- *
- * ## Passwords
- *
- * There is no `password` field, and there is deliberately no way to get one.
- * `list_databases` does not return it and `probe_database` looks the credential
- * up in the shell, so a stored password never crosses into the WebView.
- */
-export interface Connection {
-  /** Primary key, and what the Rust commands address an entry by. */
-  name: string
-  type: string
-  host: string
-  port: number
-  user: string
-  database: string
-  schema_file: string
-  active: boolean
-}
-
-/** What the dialog edits. `password` is write-only: blank means "leave it alone". */
-export interface ConnectionDraft {
-  name: string
-  type: string
-  host: string
-  port: number
-  user: string
-  password: string
-  database: string
-  schema_file: string
-}
-
-/**
- * Backend types `AssistConfig::validate` accepts.
- *
- * This must match `crates/rolap-desktop/src/config.rs`. The page used to offer
- * `doris`, which validation rejects outright - it survived only because the list
- * went to localStorage and nothing ever checked it, and it would have become a
- * config the server cannot load the moment this page was pointed at the YAML.
- * AGENTS.md is explicit that ClickHouse and Doris are not interchangeable.
- */
-export const DB_TYPES = [
-  { value: 'clickhouse', label: 'ClickHouse' },
-] as const
-
-interface ListedDatabase {
-  name: string
-  type: string
-  host: string
-  port: number
-  user: string
-  database: string
-  schema: string | null
-}
-
-function fromWire(db: ListedDatabase, activeName: string | null): Connection {
-  return {
-    name: db.name,
-    type: db.type,
-    host: db.host,
-    port: db.port,
-    user: db.user ?? '',
-    database: db.database,
-    schema_file: db.schema ?? '',
-    active: db.name === activeName,
-  }
-}
-
-/** The exact shape `add_database` / `update_database` deserialize. */
-function toWire(draft: ConnectionDraft) {
-  return {
-    name: draft.name,
-    // `db_type` is renamed to `type` on the wire. Sending `db_type` would
-    // deserialize to an empty type and then fail validation with a message about
-    // the type rather than about the field name.
-    type: draft.type,
-    host: draft.host,
-    port: Number(draft.port),
-    user: draft.user,
-    password: draft.password,
-    database: draft.database,
-    schema: draft.schema_file || null,
-  }
-}
+export { DB_TYPES }
+export type { Connection, ConnectionDraft, ListedDatabase, SupportedDbType }
 
 export const useConnectionsStore = defineStore('connections', () => {
   const connections = ref<Connection[]>([])

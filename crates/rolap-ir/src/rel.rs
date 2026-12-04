@@ -62,11 +62,52 @@ pub enum SortDir {
     Desc,
 }
 
+/// Time-part derivation for derived date/time hierarchy levels
+/// (`rolap_semantic::TimePart`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelTimePart {
+    Year,
+    Quarter,
+    Month,
+    Day,
+}
+
+impl RelTimePart {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Year => "@year",
+            Self::Quarter => "@quarter",
+            Self::Month => "@month",
+            Self::Day => "@day",
+        }
+    }
+
+    pub fn split_key(key: &str) -> (&str, Option<Self>) {
+        if let Some(base) = key.strip_suffix("@year") {
+            (base, Some(Self::Year))
+        } else if let Some(base) = key.strip_suffix("@quarter") {
+            (base, Some(Self::Quarter))
+        } else if let Some(base) = key.strip_suffix("@month") {
+            (base, Some(Self::Month))
+        } else if let Some(base) = key.strip_suffix("@day") {
+            (base, Some(Self::Day))
+        } else {
+            (key, None)
+        }
+    }
+}
+
 /// A scalar expression over columns and literals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     /// Qualified column reference, e.g. `foodmart.sales_fact_1997.unit_sales`.
     Column(String),
+    /// Calendar extraction applied to a date/timestamp expression.
+    TimePart {
+        part: RelTimePart,
+        expr: Box<Expr>,
+    },
     /// String literal.
     Str(String),
     /// Numeric literal (integer or decimal).
@@ -353,6 +394,7 @@ fn render_node(node: &RelNode, depth: usize) -> String {
 fn render_expr(e: &Expr) -> String {
     match e {
         Expr::Column(c) => c.clone(),
+        Expr::TimePart { part, expr } => format!("{part:?}({})", render_expr(expr)),
         Expr::Str(s) => format!("'{s}'"),
         Expr::Num(n) => format!("{n}"),
         Expr::Null => "NULL".to_string(),

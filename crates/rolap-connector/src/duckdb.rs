@@ -31,7 +31,7 @@ use super::{Endpoint, Error};
 static DRIVER_LOAD_LOCK: Mutex<()> = Mutex::new(());
 
 /// DuckDB v2 engine, Lakehouse extension, and resource-guardrail configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DuckDbConfig {
     /// Maximum DuckDB buffer pool memory (e.g. `"4GB"`, `"512MB"`).
     pub memory_limit: Option<String>,
@@ -43,10 +43,31 @@ pub struct DuckDbConfig {
     pub extension_directory: Option<String>,
     /// Extensions to `LOAD` at connection warmup (e.g. `iceberg`, `delta`, `httpfs`, `parquet`, `ducklake`).
     pub extensions: Vec<String>,
+    /// Optional `CREATE [OR REPLACE] SECRET ...` statements executed before `ATTACH`.
+    /// Omitted/redacted in `Debug` output so resolved S3/OAuth credentials never enter logs.
+    pub secret_statements: Vec<String>,
     /// Optional `ATTACH ...` statements for external Lakehouse catalogs.
     pub attach_statements: Vec<String>,
     /// Number of warm worker connections in [`DuckDbPool`] (default 4).
     pub pool_size: usize,
+}
+
+impl std::fmt::Debug for DuckDbConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuckDbConfig")
+            .field("memory_limit", &self.memory_limit)
+            .field("threads", &self.threads)
+            .field("temp_directory", &self.temp_directory)
+            .field("extension_directory", &self.extension_directory)
+            .field("extensions", &self.extensions)
+            .field(
+                "secret_statements",
+                &format!("[{} redacted statement(s)]", self.secret_statements.len()),
+            )
+            .field("attach_statements", &self.attach_statements)
+            .field("pool_size", &self.pool_size)
+            .finish()
+    }
 }
 
 impl Default for DuckDbConfig {
@@ -57,6 +78,7 @@ impl Default for DuckDbConfig {
             temp_directory: None,
             extension_directory: None,
             extensions: Vec::new(),
+            secret_statements: Vec::new(),
             attach_statements: Vec::new(),
             pool_size: 4,
         }
@@ -93,6 +115,7 @@ impl DuckDbConfig {
             temp_directory: env_non_empty("ROLAP_DUCKDB_TEMP_DIR"),
             extension_directory: env_non_empty("ROLAP_DUCKDB_EXTENSION_DIR"),
             extensions,
+            secret_statements: Vec::new(),
             attach_statements: Vec::new(),
             pool_size,
         }
@@ -105,6 +128,7 @@ impl DuckDbConfig {
         self.temp_directory.hash(&mut h);
         self.extension_directory.hash(&mut h);
         self.extensions.hash(&mut h);
+        self.secret_statements.hash(&mut h);
         self.attach_statements.hash(&mut h);
         h.finish()
     }
@@ -233,6 +257,21 @@ pub fn build_preamble_statements(config: &DuckDbConfig) -> Result<Vec<String>, E
         let clean = sanitize_extension_name(ext)?;
         stmts.push(format!("LOAD {clean}"));
     }
+    for secret in &config.secret_statements {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            let upper = trimmed.to_ascii_uppercase();
+            if !upper.starts_with("CREATE SECRET ")
+                && !upper.starts_with("CREATE OR REPLACE SECRET ")
+            {
+                return Err(Error::Connection(
+                    "duckdb secret_statements entries must begin with CREATE [OR REPLACE] SECRET"
+                        .to_string(),
+                ));
+            }
+            stmts.push(trimmed.trim_end_matches(';').to_string());
+        }
+    }
     for attach in &config.attach_statements {
         let trimmed = attach.trim();
         if !trimmed.is_empty() {
@@ -258,6 +297,15 @@ fn sanitize_single_quoted_value(field: &str, val: &str) -> Result<String, Error>
     Ok(trimmed.to_string())
 }
 
+fn escape_sql_literal(field: &str, val: &str) -> Result<String, Error> {
+    if val.contains('\0') || val.contains('\n') || val.contains('\r') {
+        return Err(Error::Connection(format!(
+            "duckdb: control characters rejected in {field}"
+        )));
+    }
+    Ok(val.replace('\'', "''"))
+}
+
 fn sanitize_extension_name(ext: &str) -> Result<String, Error> {
     let trimmed = ext.trim();
     if trimmed.is_empty()
@@ -270,6 +318,175 @@ fn sanitize_extension_name(ext: &str) -> Result<String, Error> {
         )));
     }
     Ok(trimmed.to_string())
+}
+
+/// Build a [`DuckDbConfig`] wired for Apache Iceberg REST (e.g. Apache Polaris)
+/// with DuckDB v2 (`httpfs` + `iceberg`), optional S3/RustFS secrets, and
+/// `ATTACH '<warehouse>' AS <alias> (TYPE iceberg, URI '<uri>', ...)`.
+pub fn build_iceberg_rest_config(
+    endpoint: &str,
+    database: &str,
+    username: &str,
+    password: &str,
+    options: &std::collections::BTreeMap<String, String>,
+    resolve_env: impl Fn(&str) -> Option<String>,
+) -> Result<DuckDbConfig, Error> {
+    let mut cfg = DuckDbConfig::from_env();
+    for ext in ["httpfs", "iceberg"] {
+        if !cfg.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+            cfg.extensions.push(ext.to_string());
+        }
+    }
+
+    let catalog_uri = options
+        .get("catalog_uri")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| endpoint.trim())
+        .trim_end_matches('/');
+    if catalog_uri.is_empty() {
+        return Err(Error::Connection(
+            "iceberg_rest: catalog endpoint URI must not be empty".to_string(),
+        ));
+    }
+
+    let warehouse = options
+        .get("warehouse")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let db = database.trim();
+            (!db.is_empty()).then_some(db)
+        })
+        .ok_or_else(|| {
+            Error::Connection(
+                "iceberg_rest: warehouse/catalog database name must not be empty".to_string(),
+            )
+        })?;
+
+    let alias = options
+        .get("catalog_alias")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lake");
+    let alias_clean = sanitize_extension_name(alias)?;
+
+    let resolve_ref = |key_opt: Option<&String>, default_env: &str| -> Option<String> {
+        let var_name = key_opt
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| r.strip_prefix("env:").unwrap_or(r).trim())
+            .unwrap_or(default_env);
+        resolve_env(var_name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+
+    // Optional S3 / RustFS storage secret when credentials are available in env.
+    let s3_key = resolve_ref(options.get("s3_access_key_ref"), "ROLAP_S3_ACCESS_KEY_ID")
+        .or_else(|| resolve_env("RUSTFS_ACCESS_KEY"));
+    let s3_secret = resolve_ref(options.get("s3_secret_key_ref"), "ROLAP_S3_SECRET_ACCESS_KEY")
+        .or_else(|| resolve_env("RUSTFS_SECRET_KEY"));
+    if let (Some(ak), Some(sk)) = (s3_key, s3_secret) {
+        let raw_s3_ep = options
+            .get("s3_endpoint")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| resolve_env("ROLAP_S3_ENDPOINT"))
+            .unwrap_or_else(|| "127.0.0.1:9005".to_string());
+        let use_ssl = raw_s3_ep.starts_with("https://");
+        let ep_host = raw_s3_ep
+            .strip_prefix("https://")
+            .or_else(|| raw_s3_ep.strip_prefix("http://"))
+            .unwrap_or(&raw_s3_ep)
+            .trim_end_matches('/');
+        let region = options
+            .get("s3_region")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| resolve_env("AWS_REGION"))
+            .unwrap_or_else(|| "us-east-1".to_string());
+        cfg.secret_statements.push(format!(
+            "CREATE OR REPLACE SECRET rolap_{alias_clean}_s3 (TYPE s3, PROVIDER config, KEY_ID '{}', SECRET '{}', REGION '{}', ENDPOINT '{}', URL_STYLE 'path', USE_SSL {})",
+            escape_sql_literal("s3_access_key", &ak)?,
+            escape_sql_literal("s3_secret_key", &sk)?,
+            escape_sql_literal("s3_region", &region)?,
+            escape_sql_literal("s3_endpoint", ep_host)?,
+            if use_ssl { "true" } else { "false" },
+        ));
+    }
+
+    // Iceberg REST catalog auth (OAuth2 client_credentials, bearer token, or anonymous).
+    let auth_type = options
+        .get("auth_type")
+        .map(String::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let user_trimmed = username.trim();
+    let pass_trimmed = password.trim();
+    let secret_name = format!("rolap_{alias_clean}_iceberg");
+    let has_iceberg_secret = if auth_type.eq_ignore_ascii_case("bearer")
+        || (user_trimmed.is_empty() && !pass_trimmed.is_empty())
+    {
+        if pass_trimmed.is_empty() {
+            return Err(Error::Connection(
+                "iceberg_rest: bearer auth_type requires a non-empty token".to_string(),
+            ));
+        }
+        cfg.secret_statements.push(format!(
+            "CREATE OR REPLACE SECRET {secret_name} (TYPE iceberg, TOKEN '{}')",
+            escape_sql_literal("token", pass_trimmed)?,
+        ));
+        true
+    } else if !user_trimmed.is_empty() && !pass_trimmed.is_empty() {
+        let oauth_uri = options
+            .get("oauth2_server_uri")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{catalog_uri}/v1/oauth/tokens"));
+        let scope = options
+            .get("oauth2_scope")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PRINCIPAL_ROLE:ALL");
+        cfg.secret_statements.push(format!(
+            "CREATE OR REPLACE SECRET {secret_name} (TYPE iceberg, CLIENT_ID '{}', CLIENT_SECRET '{}', OAUTH2_SCOPE '{}', OAUTH2_SERVER_URI '{}')",
+            escape_sql_literal("username", user_trimmed)?,
+            escape_sql_literal("password", pass_trimmed)?,
+            escape_sql_literal("oauth2_scope", scope)?,
+            escape_sql_literal("oauth2_server_uri", &oauth_uri)?,
+        ));
+        true
+    } else {
+        false
+    };
+
+    let attach_stmt = if has_iceberg_secret {
+        format!(
+            "ATTACH '{}' AS {alias_clean} (TYPE iceberg, URI '{}', SECRET {secret_name})",
+            escape_sql_literal("warehouse", warehouse)?,
+            escape_sql_literal("catalog_uri", catalog_uri)?,
+        )
+    } else {
+        format!(
+            "ATTACH '{}' AS {alias_clean} (TYPE iceberg, URI '{}', AUTHORIZATION_TYPE 'none')",
+            escape_sql_literal("warehouse", warehouse)?,
+            escape_sql_literal("catalog_uri", catalog_uri)?,
+        )
+    };
+    cfg.attach_statements.push(attach_stmt);
+    Ok(cfg)
 }
 
 /// The DuckDB file path: absolute as given, else resolved against the
@@ -462,11 +679,19 @@ mod tests {
             temp_directory: Some("/tmp/duckdb_spill".to_string()),
             extension_directory: Some("/opt/duckdb_ext".to_string()),
             extensions: vec!["iceberg".to_string(), "httpfs".to_string(), "parquet".to_string()],
+            secret_statements: vec![
+                "CREATE OR REPLACE SECRET my_s3 (TYPE s3, KEY_ID 'ak', SECRET 'sk')".to_string(),
+            ],
             attach_statements: vec![
                 "ATTACH 's3://bucket/warehouse' AS lake (TYPE ICEBERG);".to_string(),
             ],
             pool_size: 2,
         };
+        let debug_text = format!("{cfg:?}");
+        assert!(
+            !debug_text.contains("sk") && debug_text.contains("redacted"),
+            "DuckDbConfig Debug must redact secret_statements: {debug_text}"
+        );
         let stmts = build_preamble_statements(&cfg).unwrap();
         assert_eq!(
             stmts,
@@ -478,6 +703,7 @@ mod tests {
                 "LOAD iceberg",
                 "LOAD httpfs",
                 "LOAD parquet",
+                "CREATE OR REPLACE SECRET my_s3 (TYPE s3, KEY_ID 'ak', SECRET 'sk')",
                 "ATTACH 's3://bucket/warehouse' AS lake (TYPE ICEBERG)",
             ]
         );
@@ -493,6 +719,61 @@ mod tests {
             ..Default::default()
         };
         assert!(build_preamble_statements(&bad_attach).is_err());
+
+        let bad_secret = DuckDbConfig {
+            secret_statements: vec!["DROP TABLE users".to_string()],
+            ..Default::default()
+        };
+        assert!(build_preamble_statements(&bad_secret).is_err());
+    }
+
+    #[test]
+    fn iceberg_rest_config_builds_secrets_before_attach_and_redacts_debug() {
+        let mut opts = std::collections::BTreeMap::new();
+        opts.insert("catalog_alias".to_string(), "lake".to_string());
+        opts.insert("s3_endpoint".to_string(), "http://127.0.0.1:9005".to_string());
+        opts.insert("s3_region".to_string(), "us-east-1".to_string());
+
+        let cfg = build_iceberg_rest_config(
+            "http://127.0.0.1:8181/api/catalog",
+            "rustfs_catalog",
+            "root",
+            "polaris_super_secret",
+            &opts,
+            |k| match k {
+                "ROLAP_S3_ACCESS_KEY_ID" => Some("dev_ak".to_string()),
+                "ROLAP_S3_SECRET_ACCESS_KEY" => Some("dev_sk".to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+
+        assert!(cfg.extensions.iter().any(|e| e == "httpfs"));
+        assert!(cfg.extensions.iter().any(|e| e == "iceberg"));
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("polaris_super_secret"), "{debug}");
+        assert!(!debug.contains("dev_sk"), "{debug}");
+
+        let preamble = build_preamble_statements(&cfg).unwrap();
+        let attach_idx = preamble
+            .iter()
+            .position(|s| s.starts_with("ATTACH 'rustfs_catalog' AS lake"))
+            .expect("attach present");
+        assert!(
+            preamble[..attach_idx]
+                .iter()
+                .any(|s| s.contains("CREATE OR REPLACE SECRET rolap_lake_s3")
+                    && s.contains("ENDPOINT '127.0.0.1:9005'")
+                    && s.contains("USE_SSL false")),
+            "{preamble:?}"
+        );
+        assert!(
+            preamble[..attach_idx]
+                .iter()
+                .any(|s| s.contains("CREATE OR REPLACE SECRET rolap_lake_iceberg")
+                    && s.contains("OAUTH2_SERVER_URI 'http://127.0.0.1:8181/api/catalog/v1/oauth/tokens'")),
+            "{preamble:?}"
+        );
     }
 
     #[test]

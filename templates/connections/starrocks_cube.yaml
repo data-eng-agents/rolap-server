@@ -1,0 +1,96 @@
+# StarRocks Semantic Cube Template (Aligned with `docker/docker-compose.dev.yml`)
+# Routes natively via Path A (`rolap-sql` `starrocks` dialect -> StarRocksConnector).
+# Pairs with `starrocks.rolap.toml` (`datasource: starrocks_prod`) and `03_setup_starrocks.py`.
+
+cube:
+  name: StarRocksSales
+  description: "StarRocks native MPP OLAP sales cube over rolap_sales.{orders,customers,products}."
+  datasource: starrocks_prod
+  fact_table: rolap_sales.orders
+  grain: "one row per order line item"
+  default_measure: Net Revenue
+
+  measures:
+    - name: Net Revenue
+      column: line_total
+      aggregation: sum
+      format_string: "$#,##0.00"
+    - name: Units Sold
+      column: quantity
+      aggregation: sum
+      format_string: "#,##0"
+    - name: Order Count
+      column: order_id
+      aggregation: count_distinct
+      format_string: "#,##0"
+    - name: Avg Order Value
+      calculated: true
+      expression: "[Measures].[Net Revenue] / [Measures].[Order Count]"
+      format_string: "$#,##0.00"
+
+  dimensions:
+    - name: Customer
+      table: rolap_sales.customers
+      join:
+        fact_column: customer_id
+        dim_column: customer_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Geography
+          levels:
+            - name: Country
+              column: country
+            - name: City
+              column: city
+            - name: Segment
+              column: segment
+
+    - name: Product
+      table: rolap_sales.products
+      join:
+        fact_column: product_id
+        dim_column: product_id
+        relationship: many_to_one
+      hierarchies:
+        - name: Catalog
+          levels:
+            - name: Category
+              column: category
+            - name: Sub Category
+              column: sub_category
+            - name: Product Name
+              column: product_name
+
+    # Derived SSAS time hierarchy directly on `orders.order_ts` (no ETL `dim_date` table needed)
+    - name: Order Date
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: order_ts
+              time_part: year
+            - name: Quarter
+              column: order_ts
+              time_part: quarter
+            - name: Month
+              column: order_ts
+              time_part: month
+
+    # Degenerate dimension directly on `orders` columns (no join needed)
+    - name: Order Info
+      hierarchies:
+        - name: Channel
+          levels:
+            - name: Channel
+              column: channel
+            - name: Status
+              column: status
+            - name: Payment Method
+              column: payment_method
+
+  roles:
+    - name: NorthAmericaOnly
+      description: "Row-level security injected in rolap-ir before StarRocks SQL generation (ADR-0001)."
+      row_security:
+        dimension: Customer
+        predicate: "country IN ('USA', 'Canada')"

@@ -16,7 +16,11 @@ const loading = ref(false)
 
 onMounted(async () => {
   setBreadcrumbs([{ label: 'Profile', to: '/profile' }])
-  await store.loadFiles()
+  try {
+    await store.loadFiles()
+  } catch {
+    return
+  }
   if (!store.activePath && store.files.length > 0) {
     try {
       await store.selectFile(store.files[0].path)

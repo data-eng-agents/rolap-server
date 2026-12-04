@@ -83,6 +83,40 @@ Teardown: `docker compose -f docker-compose.test.yml down -v`
 (`-v` also drops the `rolap` user; it is recreated by `04-rolap-user.sql`
 on next start).
 
+### 1b. Bring up Lakehouse (RustFS + Polaris + DuckDB 2.x) + StarRocks single nodes
+
+Both [`../docker/docker-compose.dev.yml`](../docker/docker-compose.dev.yml) (standalone dev backends) and `docker-compose.test.yml --profile lakehouse` bring up:
+- **ClickHouse** (`8123` HTTP, `9000` Native TCP)
+- **StarRocks single-node FE+BE** (`8030` FE HTTP SQL, `9030` MySQL, `9408` Arrow Flight SQL)
+- **RustFS** S3 + STS (`9005:9000` S3 API, `9006:9001` Console — mapped off `9000` to coexist with ClickHouse)
+- **Apache Polaris 1.9.0** (`8181` Iceberg REST + Management API, `8182` Health)
+- **DuckDB 2.x client** (`lakehouse/duckdb/` + `lakehouse/scripts/`): automatically runs `01_bootstrap.py` (creates `warehouse` bucket & `rustfs_catalog`), `01_setup_tables.py` (creates Iceberg v3/v2 `lake.sales.{customers,products,orders}`), and `03_setup_starrocks.py` (creates StarRocks `rolap_sales` + `polaris_iceberg` external catalog).
+
+```powershell
+# Option A: Dev stack (ClickHouse + StarRocks + RustFS + Polaris + DuckDB 2.x)
+docker compose -f ../docker/docker-compose.dev.yml up -d --build
+docker compose -f ../docker/docker-compose.dev.yml logs -f duckdb
+
+# Option B: Unified test cluster with lakehouse profile
+docker compose -f docker-compose.test.yml --profile lakehouse up -d --build
+```
+
+Run live Iceberg DML snapshot simulation or open DuckDB 2.x CLI inside the container:
+
+```powershell
+# Commit 5 simulation cycles (INSERT / UPDATE / DELETE / MERGE -> Puffin/delete files)
+docker compose -f ../docker/docker-compose.dev.yml exec duckdb python /scripts/02_simulate.py --interval 5 --cycles 5
+
+# Inspect Iceberg snapshots in DuckDB 2.x CLI
+docker compose -f ../docker/docker-compose.dev.yml exec -it duckdb duckdb -no-agent
+```
+
+Health checks from host:
+- `curl.exe -sf http://localhost:8030/api/health` (StarRocks FE)
+- `curl.exe -sf http://localhost:8182/q/health` (Apache Polaris)
+- `curl.exe -s -o NUL -w "%{http_code}" http://localhost:9005/` (RustFS S3 responds `< 500`)
+
+
 ## 2. Run the harness
 
 ```powershell

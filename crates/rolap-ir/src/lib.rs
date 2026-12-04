@@ -25,8 +25,8 @@ pub use olap::{
     Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr, ResolverError,
 };
 pub use rel::{
-    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, SlicerMember,
-    SortDir,
+    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, RelTimePart,
+    SlicerMember, SortDir,
 };
 pub use resolver::Resolver;
 pub use router::{route_cube, ExecutionPath, RoutingPolicy};

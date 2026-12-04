@@ -1,0 +1,49 @@
+# OlapAssist.yaml — Iceberg REST + Maintenance (via DuckDB v2) Main Connection Template (Draft)
+# See: plans/ICEBERG-MAINTENANCE-STARROCKS-PLAN.md (Phase 1, Phase 3, Phase 4)
+#
+# Connects to an Apache Iceberg REST Catalog (Apache Polaris, Lakekeeper,
+# Tabular, Unity Catalog Iceberg endpoint, or AWS Glue REST) through DuckDB v2's
+# `iceberg` + `httpfs` extensions inside DuckDbPool.
+
+server:
+  url: http://127.0.0.1:8081
+  credentials:
+    username: ''
+    password: ''
+
+databases:
+  - name: Iceberg Lakehouse (REST)
+    # Target engine type (Phase 1 enables `iceberg_rest` in AssistConfig::validate & Studio DB_TYPES)
+    type: iceberg_rest
+    # REST Catalog host & port (e.g. Polaris :8181, Lakekeeper :8181, or HTTPS gateway :443)
+    host: 127.0.0.1
+    port: 8181
+    # Catalog client / principal id (secret stays in OS keychain or env ref — never plaintext here)
+    user: root
+    password: ''
+    # Default Iceberg namespace / schema inside the attached warehouse
+    database: sales
+    # Semantic cube model served over Path B (DuckDB v2)
+    schema: templates/connections/iceberg_cube.yaml
+    # Typed connection & maintenance policy options (Phase 1 / Phase 3 / Phase 4):
+    options:
+      catalog_uri: "http://127.0.0.1:8181/api/catalog"
+      warehouse: "rustfs_catalog"
+      catalog_alias: "lake"
+      auth_mode: "oauth2"               # oauth2 | bearer | sigv4 | none
+      oauth2_server_uri: "http://127.0.0.1:8181/api/catalog/v1/oauth/tokens"
+      oauth2_scope: "PRINCIPAL_ROLE:ALL"
+      # Object store backing the Iceberg warehouse (RustFS / MinIO / S3 / R2 / GCS)
+      s3_endpoint: "127.0.0.1:9005"     # Mapped to :9005 in dev compose to coexist with ClickHouse :9000
+      s3_region: "us-east-1"
+      s3_url_style: "path"              # path (RustFS/MinIO) | vhost (AWS S3)
+      s3_use_ssl: "false"
+      # DuckDB v2 extensions required for REST catalog & object storage
+      duckdb_extensions: "httpfs,iceberg"
+      # Guarded Maintenance Plane policy (control-plane only; never reachable over /xmla)
+      maintenance_enabled: "false"      # set "true" to enable mutating actions after dry-run preview
+      maintenance_dry_run_required: "true"
+      expire_snapshots_min_hours: "24"
+      expire_snapshots_retain_last: "5"
+      orphan_files_min_hours: "72"
+      compact_target_file_size_mb: "256"

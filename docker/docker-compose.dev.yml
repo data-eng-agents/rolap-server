@@ -1,38 +1,125 @@
-# Local development environment: just the target backend(s), no
-# compatibility-testing containers (see docker-compose.test.yml for that).
+# Local development environment: ClickHouse + StarRocks + Mini Lakehouse (RustFS + Apache Polaris + DuckDB 2.x)
 #
 # Usage:
 #   docker compose -f docker/docker-compose.dev.yml up -d
-
-version: "3.8"
+#   docker compose -f docker/docker-compose.dev.yml exec duckdb duckdb -no-agent
+#   docker compose -f docker/docker-compose.dev.yml exec duckdb python /scripts/02_simulate.py --interval 10 --cycles 5
+#
+# Ports:
+#   ClickHouse : 8123 (HTTP), 9000 (Native TCP)
+#   StarRocks  : 8030 (FE HTTP SQL), 9030 (MySQL), 9408 (Arrow Flight SQL)
+#   RustFS     : 9005->9000 (S3 API + STS), 9006->9001 (Web Console)  [mapped 9005 to avoid ClickHouse :9000 clash]
+#   Polaris    : 8181 (Iceberg REST + Management API), 8182 (Health / Metrics)
 
 services:
   clickhouse:
-    image: docker.arvancloud.ir/clickhouse:latest
+    image: ${CLICKHOUSE_IMAGE:-docker.arvancloud.ir/clickhouse:latest}
     container_name: rolap-dev-clickhouse
     ports:
-      - "8123:8123" # HTTP interface
-      - "9000:9000" # native protocol
+      - "8123:8123"
+      - "9000:9000"
     environment:
-      CLICKHOUSE_DB: rolap_dev
-      CLICKHOUSE_USER: rolap
-      CLICKHOUSE_PASSWORD: rolap
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-rolap_dev}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-rolap}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-rolap}
     volumes:
       - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 5s
+      retries: 15
+    restart: unless-stopped
 
-  # Uncomment once Phase 4 (Doris connector) work starts.
-  # doris-fe:
-  #   image: apache/doris:fe-latest
-  #   container_name: rolap-dev-doris-fe
-  #   ports:
-  #     - "8030:8030"
-  #     - "9030:9030"
-  #
-  # doris-be:
-  #   image: apache/doris:be-latest
-  #   container_name: rolap-dev-doris-be
-  #   depends_on:
-  #     - doris-fe
+  starrocks:
+    image: ${STARROCKS_IMAGE:-docker.devneeds.ir/starrocks/allin1-ubuntu:3.3-latest}
+    container_name: rolap-dev-starrocks
+    environment:
+      TZ: UTC
+    ports:
+      - "8030:8030"   # FE HTTP SQL (/api/v1/catalogs/.../sql) & Web UI
+      - "9030:9030"   # FE MySQL wire protocol
+      - "9408:9408"   # FE Arrow Flight SQL
+    volumes:
+      - starrocks_fe_meta:/data/deploy/starrocks/meta
+      - starrocks_be_storage:/data/deploy/starrocks/storage
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8030/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+
+  rustfs:
+    image: ${RUSTFS_IMAGE:-docker.devneeds.ir/rustfs/rustfs:latest}
+    container_name: rolap-dev-rustfs
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+    ports:
+      - "${RUSTFS_S3_PORT:-9005}:9000"       # S3 API + STS (mapped off :9000 to coexist with ClickHouse)
+      - "${RUSTFS_CONSOLE_PORT:-9006}:9001"  # Web Console
+    volumes:
+      - rustfs_data:/data
+    restart: unless-stopped
+
+  polaris:
+    image: ${POLARIS_IMAGE:-docker.devneeds.ir/apache/polaris:1.9.0}
+    container_name: rolap-dev-polaris
+    depends_on:
+      - rustfs
+    environment:
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,${POLARIS_ROOT_SECRET:-polaris_dev_secret}
+      polaris.realm-context.realms: POLARIS
+      quarkus.otel.sdk.disabled: "true"
+    ports:
+      - "8181:8181"   # Iceberg REST + Management API
+      - "8182:8182"   # Health / Metrics
+    restart: unless-stopped
+
+  duckdb:
+    build:
+      context: ../test-workspace/lakehouse/duckdb
+      args:
+        BASE_IMAGE: ${PYTHON_BASE_IMAGE:-docker.devneeds.ir/library/python:3.12-slim}
+    container_name: rolap-dev-duckdb
+    depends_on:
+      - rustfs
+      - polaris
+      - starrocks
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rolap_dev_ak}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rolap_dev_sk}
+      POLARIS_ROOT_SECRET: ${POLARIS_ROOT_SECRET:-polaris_dev_secret}
+      S3_ENDPOINT: http://rustfs:9000
+      POLARIS_URL: http://polaris:8181
+      POLARIS_HEALTH: http://polaris:8182/q/health
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+      S3_REGION: ${AWS_REGION:-us-east-1}
+      WAREHOUSE_BUCKET: ${WAREHOUSE_BUCKET:-warehouse}
+      ICEBERG_FORMAT_VERSION: ${ICEBERG_FORMAT_VERSION:-3}
+      CATALOG_NAME: ${CATALOG_NAME:-rustfs_catalog}
+      USE_VENDED_CREDS: ${USE_VENDED_CREDS:-true}
+      AUTO_SIMULATE: ${AUTO_SIMULATE:-false}
+      SIM_INTERVAL_SECONDS: ${SIM_INTERVAL_SECONDS:-30}
+      STARROCKS_BOOTSTRAP: ${STARROCKS_BOOTSTRAP:-true}
+      STARROCKS_HOST: starrocks
+    volumes:
+      - ../test-workspace/lakehouse/scripts:/scripts
+    working_dir: /scripts
+    command: ["sh", "/scripts/entrypoint.sh"]
+    restart: unless-stopped
 
 volumes:
   clickhouse_data:
+  starrocks_fe_meta:
+  starrocks_be_storage:
+  rustfs_data:

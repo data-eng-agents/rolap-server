@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp } from '@lucide/vue'
+import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft } from '@lucide/vue'
 import { createColumnHelper, getCoreRowModel, useVueTable } from '@tanstack/vue-table'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useQueryTabsStore, type QueryTab } from '@/stores/queryTabs'
@@ -11,7 +11,9 @@ import { buildCsv } from '@/lib/csv'
 import { formatSql } from '@/lib/sqlFormat'
 import { formatCell } from '@/lib/formatCell'
 import { computeColumnWidths } from '@/lib/computeColumnWidths'
+import type { CubeMeta } from '@/lib/mdxLanguage'
 import Editor from '@/components/QueryEditor.vue'
+import CubeExplorer from '@/components/CubeExplorer.vue'
 import Button from '@/components/ui/button.vue'
 import Input from '@/components/ui/input.vue'
 import Label from '@/components/ui/label.vue'
@@ -21,6 +23,9 @@ import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 const store = useQueryTabsStore()
 const toast = useToast()
 
+const editorRef = ref<InstanceType<typeof Editor> | null>(null)
+const semanticCubes = ref<CubeMeta[]>([])
+const showExplorer = ref(true)
 const historySearch = ref('')
 const rightPane = ref<'history' | 'saved'>('history')
 const saveDialogOpen = ref(false)
@@ -479,6 +484,34 @@ const onEditorChange = (content: string) => {
   if (tab) store.updateTabMdx(tab.id, content)
 }
 
+const onCubesLoaded = (cubes: CubeMeta[]) => {
+  semanticCubes.value = cubes
+}
+
+const insertFromExplorer = (payload: {
+  snippet: string
+  kind: 'measure' | 'level' | 'cube'
+  label: string
+  cubeName: string
+}) => {
+  const tab = activeTab.value
+  if (!tab) {
+    store.createTab(payload.snippet, payload.cubeName)
+    toast.success(`Inserted "${payload.label}" into a new tab`)
+    return
+  }
+  const inserted = editorRef.value?.insertSnippet(payload.snippet) ?? false
+  if (!inserted) {
+    const next = tab.mdx.trim() ? `${tab.mdx}\n${payload.snippet}` : payload.snippet
+    store.updateTabMdx(tab.id, next)
+  }
+}
+
+const openCubeQuery = (payload: { cubeName: string; mdx: string }) => {
+  const tab = store.createTab(payload.mdx, payload.cubeName)
+  toast.success(`Opened "${tab.title}" in a new tab`)
+}
+
 const onKeydown = (e: KeyboardEvent) => {
   // Capture-phase listener, so these run *before* the editor sees the key.
   //
@@ -552,6 +585,14 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- Pane 1b: Semantic Cube Explorer -->
+    <CubeExplorer
+      v-if="showExplorer"
+      @insert="insertFromExplorer"
+      @new-query="openCubeQuery"
+      @cubes-loaded="onCubesLoaded"
+    />
+
     <!-- Pane 2: Editor + Results -->
     <div class="flex flex-1 flex-col min-w-0">
       <!-- Toolbar -->
@@ -583,6 +624,18 @@ onUnmounted(() => {
             <Save class="h-3 w-3" />
             Save
           </button>
+          <button
+            type="button"
+            @click="showExplorer = !showExplorer"
+            :aria-pressed="showExplorer"
+            data-testid="toggle-cube-explorer"
+            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent"
+            :class="showExplorer ? 'bg-accent text-accent-foreground' : 'text-muted-foreground'"
+            title="Toggle Cube Explorer"
+          >
+            <PanelLeft class="h-3 w-3" />
+            Explorer
+          </button>
         </div>
         <div class="flex items-center gap-2">
           <span
@@ -613,11 +666,13 @@ onUnmounted(() => {
 
       <!-- Editor -->
       <div class="min-h-48 flex-1">
-<Editor
-        v-if="activeTab"
-        :model-key="activeTab.id"
-        :content="activeTab.mdx"
-        language="mdx"
+        <Editor
+          v-if="activeTab"
+          ref="editorRef"
+          :model-key="activeTab.id"
+          :content="activeTab.mdx"
+          :cubes="semanticCubes"
+          language="mdx"
           @update:content="onEditorChange"
         />
         <div v-else class="flex h-full items-center justify-center text-sm text-muted-foreground">

@@ -15,6 +15,12 @@ import {
   type Connection,
   type ConnectionDraft,
 } from '@/stores/connections'
+import {
+  dbTypeLabel,
+  defaultPortForType,
+  isKnownDefaultPort,
+  templatePresetFor,
+} from '@/lib/connectionPresets'
 
 const connStore = useConnectionsStore()
 
@@ -34,6 +40,34 @@ function blankDraft(): ConnectionDraft {
     password: '',
     database: 'foodmart',
     schema_file: 'foodmart_cube.yaml',
+    options: {},
+  }
+}
+
+const isSqlHttpEngine = computed(
+  () => form.value.type === 'starrocks' || form.value.type === 'doris',
+)
+const isIcebergRest = computed(() => form.value.type === 'iceberg_rest')
+
+function applyTemplate(preset: 'starrocks' | 'iceberg_rest') {
+  const next = templatePresetFor(preset)
+  form.value = {
+    ...next,
+    options: { ...next.options },
+  }
+}
+
+function onTypeChange() {
+  if (editing.value) return
+  if (isKnownDefaultPort(Number(form.value.port))) {
+    form.value.port = defaultPortForType(form.value.type)
+  }
+}
+
+function setOption(key: string, value: string) {
+  form.value.options = {
+    ...form.value.options,
+    [key]: value,
   }
 }
 
@@ -60,6 +94,7 @@ const openDialog = (conn?: Connection) => {
         password: '',
         database: conn.database,
         schema_file: conn.schema_file,
+        options: { ...(conn.options ?? {}) },
       }
     : blankDraft()
   dialogOpen.value = true
@@ -210,6 +245,7 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
           <div class="min-w-0">
             <div class="flex items-center gap-2">
               <h3 class="font-medium truncate">{{ conn.name }}</h3>
+              <Badge variant="secondary">{{ dbTypeLabel(conn.type) }}</Badge>
               <Badge v-if="conn.active" variant="default">Active</Badge>
             </div>
             <p class="text-sm text-muted-foreground truncate">{{ conn.host }}:{{ conn.port }} / {{ conn.database }}</p>
@@ -234,13 +270,24 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
 
     <Dialog v-model:open="dialogOpen" :title="editing ? 'Edit Connection' : 'Add Connection'">
       <form @submit.prevent="submitForm" class="space-y-4 p-4">
+        <div v-if="!editing" class="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 p-2.5">
+          <span class="text-xs text-muted-foreground">Quick templates</span>
+          <div class="flex items-center gap-2">
+            <Button type="button" variant="outline" size="sm" class="h-7 px-2.5 text-xs" @click="applyTemplate('starrocks')">
+              StarRocks Template
+            </Button>
+            <Button type="button" variant="outline" size="sm" class="h-7 px-2.5 text-xs" @click="applyTemplate('iceberg_rest')">
+              Iceberg REST Template
+            </Button>
+          </div>
+        </div>
         <div class="space-y-2">
           <Label for="name">Name</Label>
           <Input id="name" v-model="form.name" placeholder="Name" />
         </div>
         <div class="space-y-2">
           <Label for="type">Type</Label>
-          <select id="type" v-model="form.type" class="input">
+          <select id="type" v-model="form.type" class="input" @change="onTypeChange">
             <option v-for="t in DB_TYPES" :key="t.value" :value="t.value">
               {{ t.label }}
             </option>
@@ -283,6 +330,95 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
           <Label for="schema_file">Schema file</Label>
           <Input id="schema_file" v-model="form.schema_file" placeholder="Schema file" />
         </div>
+
+        <div v-if="isSqlHttpEngine" class="space-y-3 rounded-md border bg-muted/30 p-3">
+          <p class="text-xs font-medium text-muted-foreground">SQL HTTP Engine Options</p>
+          <div class="grid grid-cols-2 gap-3">
+            <div class="space-y-1.5">
+              <Label for="opt_catalog">Catalog</Label>
+              <Input
+                id="opt_catalog"
+                :model-value="form.options.catalog ?? ''"
+                placeholder="default_catalog"
+                @update:model-value="setOption('catalog', String($event ?? ''))"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="opt_fe_http_port">FE HTTP Port</Label>
+              <Input
+                id="opt_fe_http_port"
+                :model-value="form.options.fe_http_port ?? ''"
+                placeholder="8030"
+                @update:model-value="setOption('fe_http_port', String($event ?? ''))"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div v-if="isIcebergRest" class="space-y-3 rounded-md border bg-muted/30 p-3">
+          <p class="text-xs font-medium text-muted-foreground">
+            Iceberg REST + S3 Options (DuckDB v2)
+          </p>
+          <div class="space-y-1.5">
+            <Label for="opt_catalog_uri">Catalog URI</Label>
+            <Input
+              id="opt_catalog_uri"
+              :model-value="form.options.catalog_uri ?? ''"
+              placeholder="http://127.0.0.1:8181/api/catalog"
+              @update:model-value="setOption('catalog_uri', String($event ?? ''))"
+            />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div class="space-y-1.5">
+              <Label for="opt_catalog_alias">Catalog Alias</Label>
+              <Input
+                id="opt_catalog_alias"
+                :model-value="form.options.catalog_alias ?? ''"
+                placeholder="lake"
+                @update:model-value="setOption('catalog_alias', String($event ?? ''))"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="opt_s3_region">S3 Region</Label>
+              <Input
+                id="opt_s3_region"
+                :model-value="form.options.s3_region ?? ''"
+                placeholder="us-east-1"
+                @update:model-value="setOption('s3_region', String($event ?? ''))"
+              />
+            </div>
+          </div>
+          <div class="space-y-1.5">
+            <Label for="opt_s3_endpoint">S3 Endpoint</Label>
+            <Input
+              id="opt_s3_endpoint"
+              :model-value="form.options.s3_endpoint ?? ''"
+              placeholder="127.0.0.1:9005"
+              @update:model-value="setOption('s3_endpoint', String($event ?? ''))"
+            />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div class="space-y-1.5">
+              <Label for="opt_s3_ak_ref">S3 Access Key Env Ref</Label>
+              <Input
+                id="opt_s3_ak_ref"
+                :model-value="form.options.s3_access_key_ref ?? ''"
+                placeholder="env:RUSTFS_ACCESS_KEY"
+                @update:model-value="setOption('s3_access_key_ref', String($event ?? ''))"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="opt_s3_sk_ref">S3 Secret Key Env Ref</Label>
+              <Input
+                id="opt_s3_sk_ref"
+                :model-value="form.options.s3_secret_key_ref ?? ''"
+                placeholder="env:RUSTFS_SECRET_KEY"
+                @update:model-value="setOption('s3_secret_key_ref', String($event ?? ''))"
+              />
+            </div>
+          </div>
+        </div>
+
         <div class="flex justify-end gap-2 pt-4">
           <Button type="button" @click="dialogOpen = false" variant="outline">Cancel</Button>
           <Button type="submit" :disabled="saving">

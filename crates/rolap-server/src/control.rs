@@ -10,11 +10,14 @@
 //! (Excel, Power Query, any XMLA tool) asked for, because those queries never
 //! pass through the desktop app's own log.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Instant;
 
+use arrow::array::{Array, RecordBatch};
+use arrow::datatypes::DataType;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -24,7 +27,7 @@ use rolap_audit::{
     SystemEvent,
 };
 use rolap_cache::CacheManager;
-use rolap_xmla::routes::AppState;
+use rolap_xmla::routes::{AppState, ExecutionPath};
 use serde_json::{json, Value};
 
 use crate::auth::{self, AuthOutcome};
@@ -67,6 +70,7 @@ pub fn router(state: ControlState) -> Router {
         .route("/cache/invalidate", post(cache_invalidate))
         .route("/catalogs", get(list_catalogs))
         .route("/datasources", get(list_datasources))
+        .route("/semantic/query", post(semantic_query))
         .with_state(state)
 }
 
@@ -92,12 +96,51 @@ fn gate(headers: &HeaderMap) -> GateResult {
 }
 
 /// Build the catalog the server validates against: the same connector the
-/// query path uses, so validation cannot drift from execution.
+/// query path uses plus all registered datasources, so multi-backend L4
+/// validation works across ClickHouse, StarRocks, Doris, Iceberg REST, and DuckDB.
 pub fn catalog_for(app: &AppState) -> Arc<PhysicalCatalog> {
-    Arc::new(PhysicalCatalog::new(
-        app.connector().clone(),
-        std::env::var("ROLAP_CLICKHOUSE_DATABASE").unwrap_or_else(|_| "foodmart".to_string()),
-    ))
+    let summaries = app.datasource_summaries();
+    let allowed: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
+    let default_db = match app.connector().name() {
+        "starrocks" => std::env::var("ROLAP_STARROCKS_DATABASE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .find(|s| s.dialect == "starrocks" && !s.database.is_empty())
+                    .map(|s| s.database.clone())
+            })
+            .unwrap_or_else(|| "rolap_sales".to_string()),
+        "doris" => std::env::var("ROLAP_DORIS_DATABASE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .find(|s| s.dialect == "doris" && !s.database.is_empty())
+                    .map(|s| s.database.clone())
+            })
+            .unwrap_or_else(|| "rolap_sales".to_string()),
+        "duckdb" => std::env::var("ROLAP_DUCKDB_DATABASE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .find(|s| s.is_lakehouse && !s.database.is_empty())
+                    .map(|s| s.database.clone())
+            })
+            .unwrap_or_else(|| "main".to_string()),
+        _ => std::env::var("ROLAP_CLICKHOUSE_DATABASE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "foodmart".to_string()),
+    };
+    Arc::new(
+        PhysicalCatalog::new(app.connector().clone(), default_db)
+            .with_allowed_datasources(allowed),
+    )
 }
 
 /// `POST /schema/validate` — L3/L3b/L4 over unsaved editor content.
@@ -265,6 +308,7 @@ pub const CAPABILITIES: &[&str] = &[
     "cache.manage",
     "catalogs.list",
     "datasources.list",
+    "semantic.query",
 ];
 
 /// Default page size for `GET /logs/queries`; the desktop UI shows this many.
@@ -679,6 +723,602 @@ async fn list_datasources(State(state): State<ControlState>, headers: HeaderMap)
         return *r;
     }
     Json(datasources_payload(&state.app)).into_response()
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+struct SemanticDimensionRef {
+    dimension: String,
+    #[serde(default)]
+    hierarchy: Option<String>,
+    level: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+struct SemanticFilterRef {
+    member: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SemanticQueryRequest {
+    #[serde(default)]
+    catalog: Option<String>,
+    cube: String,
+    #[serde(default)]
+    role: Option<String>,
+    measures: Vec<String>,
+    #[serde(default)]
+    dimensions: Vec<SemanticDimensionRef>,
+    #[serde(default)]
+    filters: Vec<SemanticFilterRef>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    server_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SemanticOutputFormat {
+    Json,
+    Csv,
+    PowerQueryM,
+}
+
+impl SemanticOutputFormat {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::Json),
+            Some(v) if v.eq_ignore_ascii_case("json") => Ok(Self::Json),
+            Some(v) if v.eq_ignore_ascii_case("csv") => Ok(Self::Csv),
+            Some(v) if v.eq_ignore_ascii_case("powerquery_m") => Ok(Self::PowerQueryM),
+            Some(other) => Err(format!(
+                "unsupported format '{other}'; expected json, csv, or powerquery_m"
+            )),
+        }
+    }
+}
+
+fn sanitize_mdx_segment(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim();
+    if unbracketed.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if unbracketed.contains('[')
+        || unbracketed.contains(']')
+        || unbracketed.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{field} contains forbidden bracket or control characters: '{raw}'"
+        ));
+    }
+    Ok(unbracketed.to_string())
+}
+
+fn format_mdx_measure(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("[Measures].")
+        .or_else(|| trimmed.strip_prefix("[measures]."))
+        .unwrap_or(trimmed);
+    let name = sanitize_mdx_segment(stripped, "measure")?;
+    Ok(format!("[Measures].[{name}]"))
+}
+
+fn format_mdx_member_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("filter member must not be empty".to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "filter member '{raw}' must include at least dimension and member (e.g. [Dim].[Val])"
+        ));
+    }
+    let mut formatted = Vec::with_capacity(parts.len());
+    for part in parts {
+        let seg = sanitize_mdx_segment(part, "filter.member")?;
+        formatted.push(format!("[{seg}]"));
+    }
+    Ok(formatted.join("."))
+}
+
+fn build_semantic_mdx(req: &SemanticQueryRequest) -> Result<(String, String), String> {
+    let cube = sanitize_mdx_segment(&req.cube, "cube")?;
+    if req.measures.is_empty() {
+        return Err("measures must contain at least one measure".to_string());
+    }
+    let measures: Vec<String> = req
+        .measures
+        .iter()
+        .map(|m| format_mdx_measure(m))
+        .collect::<Result<Vec<_>, _>>()?;
+    let cols_axis = format!("{{{}}} ON COLUMNS", measures.join(", "));
+
+    let mut axes = vec![cols_axis];
+    if !req.dimensions.is_empty() {
+        let mut dim_sets = Vec::with_capacity(req.dimensions.len());
+        for d in &req.dimensions {
+            let dim = sanitize_mdx_segment(&d.dimension, "dimension")?;
+            let level = sanitize_mdx_segment(&d.level, "level")?;
+            let expr = match d.hierarchy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => {
+                    let hier = sanitize_mdx_segment(h, "hierarchy")?;
+                    format!("[{dim}].[{hier}].[{level}].Members")
+                }
+                None => format!("[{dim}].[{level}].Members"),
+            };
+            dim_sets.push(expr);
+        }
+        let rows_set = if dim_sets.len() == 1 {
+            dim_sets.into_iter().next().unwrap()
+        } else {
+            format!("CrossJoin({})", dim_sets.join(", "))
+        };
+        axes.push(format!("NON EMPTY {rows_set} ON ROWS"));
+    }
+
+    let where_clause = if req.filters.is_empty() {
+        String::new()
+    } else {
+        let members: Vec<String> = req
+            .filters
+            .iter()
+            .map(|f| format_mdx_member_path(&f.member))
+            .collect::<Result<Vec<_>, _>>()?;
+        if members.len() == 1 {
+            format!(" WHERE {}", members[0])
+        } else {
+            format!(" WHERE ({})", members.join(", "))
+        }
+    };
+
+    let mdx = format!("SELECT {} FROM [{cube}]{where_clause}", axes.join(", "));
+    Ok((cube, mdx))
+}
+
+fn escape_powerquery_string(raw: &str) -> String {
+    raw.replace('"', "\"\"")
+}
+
+fn render_powerquery_m(server_url: &str, cube: &str, req: &SemanticQueryRequest) -> String {
+    let base = server_url.trim().trim_end_matches('/');
+    let endpoint = if base.is_empty() {
+        "http://127.0.0.1:8081/semantic/query".to_string()
+    } else {
+        format!("{base}/semantic/query")
+    };
+    let payload = json!({
+        "catalog": req.catalog,
+        "cube": cube,
+        "role": req.role,
+        "measures": req.measures,
+        "dimensions": req.dimensions,
+        "filters": req.filters,
+        "limit": req.limit,
+        "format": "json",
+    });
+    let payload_str = payload.to_string();
+    format!(
+        "let\n\
+         \x20\x20\x20\x20Url = \"{}\",\n\
+         \x20\x20\x20\x20Body = Text.ToBinary(\"{}\"),\n\
+         \x20\x20\x20\x20Response = Json.Document(\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20Web.Contents(\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Url,\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Headers = [#\"Content-Type\" = \"application/json\", #\"Accept\" = \"application/json\"],\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Content = Body\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20]\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20)\n\
+         \x20\x20\x20\x20),\n\
+         \x20\x20\x20\x20ColumnNames = List.Transform(Response[columns], each [name]),\n\
+         \x20\x20\x20\x20ResultTable = Table.FromRows(Response[rows], ColumnNames)\n\
+         in\n\
+         \x20\x20\x20\x20ResultTable\n",
+        escape_powerquery_string(&endpoint),
+        escape_powerquery_string(&payload_str)
+    )
+}
+
+fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Value {
+    if array.is_null(row) {
+        return Value::Null;
+    }
+    match array.data_type() {
+        DataType::Boolean => array
+            .as_any()
+            .downcast_ref::<arrow::array::BooleanArray>()
+            .map(|a| Value::Bool(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::Int8 => array
+            .as_any()
+            .downcast_ref::<arrow::array::Int8Array>()
+            .map(|a| json!(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::Int16 => array
+            .as_any()
+            .downcast_ref::<arrow::array::Int16Array>()
+            .map(|a| json!(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::Int32 => array
+            .as_any()
+            .downcast_ref::<arrow::array::Int32Array>()
+            .map(|a| json!(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::Int64 => array
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .map(|a| json!(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::UInt8 => array
+            .as_any()
+            .downcast_ref::<arrow::array::UInt8Array>()
+            .map(|a| json!(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::UInt16 => array
+            .as_any()
+            .downcast_ref::<arrow::array::UInt16Array>()
+            .map(|a| json!(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::UInt32 => array
+            .as_any()
+            .downcast_ref::<arrow::array::UInt32Array>()
+            .map(|a| json!(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::UInt64 => array
+            .as_any()
+            .downcast_ref::<arrow::array::UInt64Array>()
+            .map(|a| json!(a.value(row)))
+            .unwrap_or(Value::Null),
+        DataType::Float32 => array
+            .as_any()
+            .downcast_ref::<arrow::array::Float32Array>()
+            .and_then(|a| serde_json::Number::from_f64(f64::from(a.value(row))))
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        DataType::Float64 => array
+            .as_any()
+            .downcast_ref::<arrow::array::Float64Array>()
+            .and_then(|a| serde_json::Number::from_f64(a.value(row)))
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .map(|a| Value::String(a.value(row).to_string()))
+            .unwrap_or(Value::Null),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<arrow::array::LargeStringArray>()
+            .map(|a| Value::String(a.value(row).to_string()))
+            .unwrap_or(Value::Null),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+            .map(|a| Value::String(a.value(row).to_string()))
+            .unwrap_or(Value::Null),
+        DataType::Binary => array
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .map(|a| Value::String(String::from_utf8_lossy(a.value(row)).to_string()))
+            .unwrap_or(Value::Null),
+        DataType::LargeBinary => array
+            .as_any()
+            .downcast_ref::<arrow::array::LargeBinaryArray>()
+            .map(|a| Value::String(String::from_utf8_lossy(a.value(row)).to_string()))
+            .unwrap_or(Value::Null),
+        DataType::BinaryView => array
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryViewArray>()
+            .map(|a| Value::String(String::from_utf8_lossy(a.value(row)).to_string()))
+            .unwrap_or(Value::Null),
+        DataType::Dictionary(_, _) => {
+            use arrow::array::DictionaryArray;
+            use arrow::datatypes::{
+                Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt64Type,
+                UInt8Type,
+            };
+            macro_rules! dict_lookup {
+                ($K:ty) => {
+                    if let Some(d) = array.as_any().downcast_ref::<DictionaryArray<$K>>() {
+                        let key = d.keys().value(row) as usize;
+                        let values = d.values();
+                        if key < values.len() {
+                            return arrow_cell_to_json(values.as_ref(), key);
+                        }
+                        return Value::Null;
+                    }
+                };
+            }
+            dict_lookup!(Int8Type);
+            dict_lookup!(Int16Type);
+            dict_lookup!(Int32Type);
+            dict_lookup!(Int64Type);
+            dict_lookup!(UInt8Type);
+            dict_lookup!(UInt16Type);
+            dict_lookup!(UInt32Type);
+            dict_lookup!(UInt64Type);
+            Value::Null
+        }
+        _ => arrow::util::display::array_value_to_string(array, row)
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    }
+}
+
+fn batches_to_table(
+    batches: &[RecordBatch],
+    limit: Option<usize>,
+) -> (Vec<Value>, Vec<Vec<Value>>) {
+    let mut columns: Vec<Value> = Vec::new();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let cap = limit.unwrap_or(usize::MAX);
+
+    for batch in batches {
+        if columns.is_empty() {
+            columns = batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| {
+                    json!({
+                        "name": f.name(),
+                        "type": format!("{:?}", f.data_type()),
+                    })
+                })
+                .collect();
+        }
+        if rows.len() >= cap {
+            break;
+        }
+        for row_idx in 0..batch.num_rows() {
+            if rows.len() >= cap {
+                break;
+            }
+            let mut row = Vec::with_capacity(batch.num_columns());
+            for col_idx in 0..batch.num_columns() {
+                row.push(arrow_cell_to_json(batch.column(col_idx).as_ref(), row_idx));
+            }
+            rows.push(row);
+        }
+    }
+    (columns, rows)
+}
+
+fn csv_escape_field(raw: &str) -> String {
+    if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+fn table_to_csv(columns: &[Value], rows: &[Vec<Value>]) -> String {
+    let mut out = String::new();
+    let headers: Vec<String> = columns
+        .iter()
+        .map(|c| {
+            csv_escape_field(
+                c.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    out.push_str(&headers.join(","));
+    out.push('\n');
+
+    for row in rows {
+        let cells: Vec<String> = row
+            .iter()
+            .map(|v| match v {
+                Value::Null => String::new(),
+                Value::Bool(b) => b.to_string(),
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => csv_escape_field(s),
+                other => csv_escape_field(&other.to_string()),
+            })
+            .collect();
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// `POST /semantic/query` — Power Query / Power BI HTTP bridge.
+///
+/// Translates structured `{ cube, measures, dimensions, filters, limit, format }`
+/// requests into MDX, executes them through `rolap-ir` (enforcing ADR-0001 row
+/// security) -> `rolap-sql` -> `rolap-governor` -> `CentralAuditManager`
+/// `query_log`, and returns JSON tables, RFC 4180 CSV, or a ready-to-paste
+/// Power Query M script.
+async fn semantic_query(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    execute_semantic_query(&state, &body).await
+}
+
+async fn execute_semantic_query(state: &ControlState, body: &str) -> Response {
+    let req: SemanticQueryRequest = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => return bad_request(format!("malformed semantic query payload: {e}")),
+    };
+    let format = match SemanticOutputFormat::parse(req.format.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
+    };
+    let (cube_name, mdx) = match build_semantic_mdx(&req) {
+        Ok(pair) => pair,
+        Err(msg) => return bad_request(msg),
+    };
+
+    let catalog_name = req
+        .catalog
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| state.app.catalogs().primary_name());
+
+    let model = match state.app.model_for_catalog(req.catalog.as_deref()) {
+        Some(m) => m,
+        None => return bad_request(format!("unknown catalog '{catalog_name}'")),
+    };
+    if model.cube(&cube_name).is_none() {
+        return bad_request(format!(
+            "unknown cube '{cube_name}' in catalog '{catalog_name}'"
+        ));
+    }
+
+    if format == SemanticOutputFormat::PowerQueryM {
+        let server_url = req
+            .server_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("http://127.0.0.1:8081");
+        let powerquery_m = render_powerquery_m(server_url, &cube_name, &req);
+        return Json(json!({
+            "catalog": catalog_name,
+            "cube": cube_name,
+            "mdx": mdx,
+            "endpoint": "/semantic/query",
+            "powerquery_m": powerquery_m,
+        }))
+        .into_response();
+    }
+
+    let role = req
+        .role
+        .clone()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            std::env::var("ROLAP_XMLA_ROLE")
+                .ok()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+        });
+
+    let request_id = uuid::Uuid::new_v4();
+    let query_id = request_id.to_string();
+    let started_at = Utc::now();
+    let started = Instant::now();
+
+    let (connector, exec_path) = state.app.resolve_execution_target(&model, Some(&cube_name));
+    let backend = match &exec_path {
+        Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
+        _ => connector.name().to_string(),
+    };
+
+    let _in_flight_guard = state.app.in_flight().register_with_connector(
+        request_id,
+        cube_name.clone(),
+        Some(backend.clone()),
+        &mdx,
+        connector.clone(),
+    );
+
+    let session_map = BTreeMap::new();
+    let outcome = rolap_xmla::execute::run_mdx_with_limits(
+        &model,
+        connector.as_ref(),
+        &mdx,
+        role.as_deref(),
+        &session_map,
+        state.app.limits(),
+        &query_id,
+    )
+    .await;
+    drop(_in_flight_guard);
+
+    rolap_xmla::audit::record(rolap_xmla::audit::ExecuteAudit {
+        sink: state.app.query_log(),
+        user_id: state.app.audit_user(),
+        tenant_id: state.app.audit_tenant(),
+        backend: Some(backend.clone()),
+        request_id,
+        mdx: &mdx,
+        started_at,
+        started,
+        outcome: outcome.as_ref(),
+    })
+    .await;
+
+    match outcome {
+        Ok(result) => {
+            let (columns, rows) = batches_to_table(&result.batches, req.limit);
+            let row_count = rows.len();
+            match format {
+                SemanticOutputFormat::Csv => {
+                    let csv = table_to_csv(&columns, &rows);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+                        .header(rolap_xmla::audit::REQUEST_ID_HEADER, query_id)
+                        .body(axum::body::Body::from(csv))
+                        .unwrap()
+                }
+                SemanticOutputFormat::Json => {
+                    let mut resp = Json(json!({
+                        "request_id": query_id,
+                        "catalog": catalog_name,
+                        "cube": cube_name,
+                        "dialect": backend,
+                        "mdx": mdx,
+                        "sql": result.sql,
+                        "columns": columns,
+                        "rows": rows,
+                        "row_count": row_count,
+                    }))
+                    .into_response();
+                    if let Ok(hdr_val) = request_id.to_string().parse() {
+                        resp.headers_mut()
+                            .insert(rolap_xmla::audit::REQUEST_ID_HEADER, hdr_val);
+                    }
+                    resp
+                }
+                SemanticOutputFormat::PowerQueryM => unreachable!("handled above"),
+            }
+        }
+        Err(err) => {
+            let status = match &err {
+                rolap_xmla::execute::ExecuteError::Parse(_)
+                | rolap_xmla::execute::ExecuteError::Resolve(_)
+                | rolap_xmla::execute::ExecuteError::Lower(_)
+                | rolap_xmla::execute::ExecuteError::Governance(_) => StatusCode::BAD_REQUEST,
+                rolap_xmla::execute::ExecuteError::Compile(_)
+                | rolap_xmla::execute::ExecuteError::Execute(_)
+                | rolap_xmla::execute::ExecuteError::Materialize(_) => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            let mut resp = (
+                status,
+                Json(json!({
+                    "error": err.to_string(),
+                    "request_id": query_id,
+                })),
+            )
+                .into_response();
+            if let Ok(hdr_val) = request_id.to_string().parse() {
+                resp.headers_mut()
+                    .insert(rolap_xmla::audit::REQUEST_ID_HEADER, hdr_val);
+            }
+            resp
+        }
+    }
 }
 
 /// What a `DELETE` is allowed to remove.
@@ -1230,6 +1870,7 @@ mod tests {
                 "cache.manage",
                 "catalogs.list",
                 "datasources.list",
+                "semantic.query",
             ],
             "capabilities must match the routes in `router` exactly"
         );
@@ -1321,5 +1962,225 @@ mod tests {
             .connector_for(req_id)
             .expect("registered connector");
         assert_eq!(found.name(), "doris");
+    }
+
+    #[test]
+    fn build_semantic_mdx_generates_valid_mdx_and_rejects_bracket_injection() {
+        let req = SemanticQueryRequest {
+            catalog: None,
+            cube: "Sales".to_string(),
+            role: None,
+            measures: vec!["Unit Sales".to_string(), "[Measures].[Store Sales]".to_string()],
+            dimensions: vec![
+                SemanticDimensionRef {
+                    dimension: "Time".to_string(),
+                    hierarchy: None,
+                    level: "Year".to_string(),
+                },
+                SemanticDimensionRef {
+                    dimension: "Store".to_string(),
+                    hierarchy: Some("Region".to_string()),
+                    level: "Country".to_string(),
+                },
+            ],
+            filters: vec![SemanticFilterRef {
+                member: "[Store].[Country].[USA]".to_string(),
+            }],
+            limit: Some(100),
+            format: Some("json".to_string()),
+            server_url: None,
+        };
+        let (cube, mdx) = build_semantic_mdx(&req).expect("valid MDX");
+        assert_eq!(cube, "Sales");
+        assert_eq!(
+            mdx,
+            "SELECT {[Measures].[Unit Sales], [Measures].[Store Sales]} ON COLUMNS, NON EMPTY CrossJoin([Time].[Year].Members, [Store].[Region].[Country].Members) ON ROWS FROM [Sales] WHERE [Store].[Country].[USA]"
+        );
+        rolap_mdx::parse_mdx(&mdx).expect("synthesized MDX must parse cleanly");
+
+        let bad_req = SemanticQueryRequest {
+            cube: "Sales]; DROP TABLE x".to_string(),
+            ..req
+        };
+        assert!(build_semantic_mdx(&bad_req).is_err());
+    }
+
+    struct TabularStubConnector {
+        batches: Vec<RecordBatch>,
+    }
+
+    #[async_trait::async_trait]
+    impl rolap_connector::DatabaseConnector for TabularStubConnector {
+        async fn execute(
+            &self,
+            _sql: &str,
+        ) -> Result<Vec<arrow::record_batch::RecordBatch>, rolap_connector::Error> {
+            Ok(self.batches.clone())
+        }
+        fn capabilities(&self) -> rolap_connector::Capabilities {
+            rolap_connector::Capabilities {
+                dialect_id: "clickhouse",
+                ..rolap_connector::Capabilities::default()
+            }
+        }
+        fn name(&self) -> &'static str {
+            "clickhouse"
+        }
+        async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_query_requires_auth_and_renders_m_json_and_csv() {
+        use arrow::array::{Float64Array, StringArray};
+        use arrow::datatypes::{Field, Schema};
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("Time_Year", DataType::Utf8, true),
+            Field::new("Unit_Sales", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(StringArray::from(vec!["1997", "1998"])),
+                Arc::new(Float64Array::from(vec![125.5, 250.0])),
+            ],
+        )
+        .unwrap();
+
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(TabularStubConnector {
+                batches: vec![batch],
+            });
+        let audit = Arc::new(CentralAuditManager::noop());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit,
+            cache: Arc::new(CacheManager::default()),
+        };
+        let app_router = router(state);
+
+        // 1. Fail-closed without Basic Auth when no credentials configured.
+        let unauth_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/semantic/query")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            unauth_resp.status() == StatusCode::UNAUTHORIZED
+                || unauth_resp.status() == StatusCode::SERVICE_UNAVAILABLE
+        );
+        let unauth_bytes = unauth_resp.into_body().collect().await.unwrap().to_bytes();
+        let unauth_json: Value = serde_json::from_slice(&unauth_bytes).unwrap();
+        assert!(unauth_json.get("error").is_some());
+
+        // Rebuild state cleanly to exercise execute_semantic_query across all formats.
+        let model2 = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let arrow_schema2 = Arc::new(Schema::new(vec![
+            Field::new("d0", DataType::Utf8, true),
+            Field::new("m0", DataType::Float64, true),
+        ]));
+        let batch2 = RecordBatch::try_new(
+            arrow_schema2,
+            vec![
+                Arc::new(StringArray::from(vec!["1997", "1998"])),
+                Arc::new(Float64Array::from(vec![125.5, 250.0])),
+            ],
+        )
+        .unwrap();
+        let conn2: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(TabularStubConnector {
+                batches: vec![batch2],
+            });
+        let audit2 = Arc::new(CentralAuditManager::noop());
+        let app2 = AppState::new(Arc::new(model2), conn2).with_query_log(audit2.clone());
+        let state2 = ControlState {
+            catalog: catalog_for(&app2),
+            app: app2,
+            log_dir: std::env::temp_dir(),
+            audit: audit2,
+            cache: Arc::new(CacheManager::default()),
+        };
+
+        // 2. Power Query M generation
+        let m_body = json!({
+            "cube": "Sales",
+            "measures": ["Unit Sales"],
+            "dimensions": [{ "dimension": "Time", "level": "Year" }],
+            "limit": 1,
+            "format": "powerquery_m",
+            "server_url": "http://localhost:8081"
+        })
+        .to_string();
+        let m_resp = execute_semantic_query(&state2, &m_body).await;
+        assert_eq!(m_resp.status(), StatusCode::OK);
+        let m_bytes = m_resp.into_body().collect().await.unwrap().to_bytes();
+        let m_json: Value = serde_json::from_slice(&m_bytes).unwrap();
+        assert_eq!(m_json["cube"], "Sales");
+        assert!(m_json["powerquery_m"]
+            .as_str()
+            .unwrap()
+            .contains("http://localhost:8081/semantic/query"));
+
+        // 3. JSON execution with limit
+        let json_body = json!({
+            "cube": "Sales",
+            "measures": ["Unit Sales"],
+            "dimensions": [{ "dimension": "Time", "level": "Year" }],
+            "limit": 1,
+            "format": "json"
+        })
+        .to_string();
+        let json_resp = execute_semantic_query(&state2, &json_body).await;
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        let json_bytes = json_resp.into_body().collect().await.unwrap().to_bytes();
+        let json_val: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(json_val["cube"], "Sales");
+        assert_eq!(json_val["row_count"], 1);
+        assert_eq!(json_val["rows"][0][0], "1997");
+
+        // 4. CSV execution
+        let csv_body = json!({
+            "cube": "Sales",
+            "measures": ["Unit Sales"],
+            "dimensions": [{ "dimension": "Time", "level": "Year" }],
+            "format": "csv"
+        })
+        .to_string();
+        let csv_resp = execute_semantic_query(&state2, &csv_body).await;
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let csv_bytes = csv_resp.into_body().collect().await.unwrap().to_bytes();
+        let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
+        assert!(csv_text.starts_with("d0,m0\n1997,125.5\n1998,250\n"));
+
+        // 5. Unknown catalog & unknown cube return 400
+        let bad_cube_resp = execute_semantic_query(
+            &state2,
+            &json!({ "cube": "DoesNotExist", "measures": ["Unit Sales"] }).to_string(),
+        )
+        .await;
+        assert_eq!(bad_cube_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

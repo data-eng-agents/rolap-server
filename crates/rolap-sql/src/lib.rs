@@ -21,7 +21,7 @@
 //! exactly (the cellset layer depends on this in Step 3.4).
 
 use rolap_connector::Capabilities;
-use rolap_ir::{AggExpr, BinOp, Expr, RelNode, SortDir};
+use rolap_ir::{AggExpr, BinOp, Expr, RelNode, RelTimePart, SortDir};
 
 pub mod clickhouse;
 pub mod doris;
@@ -290,7 +290,12 @@ fn walk(
             sel.aggregated = true;
             sel.group_by = group_by
                 .iter()
-                .map(|c| (quote_ref_for(dialect, c), quote_alias_for(dialect, c)))
+                .map(|c| {
+                    (
+                        render_group_key_for(dialect, c),
+                        quote_alias_for(dialect, c),
+                    )
+                })
                 .collect();
             let mut aggs = Vec::with_capacity(measures.len());
             let mut agg_exprs = Vec::with_capacity(measures.len());
@@ -461,6 +466,48 @@ fn quote_alias(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+fn render_time_part_for(dialect: Dialect, part: RelTimePart, col_sql: &str) -> String {
+    match (dialect, part) {
+        (Dialect::ClickHouse, RelTimePart::Year) => format!("toYear({col_sql})"),
+        (Dialect::ClickHouse, RelTimePart::Quarter) => {
+            format!("concat('Q', toString(toQuarter({col_sql})))")
+        }
+        (Dialect::ClickHouse, RelTimePart::Month) => {
+            format!("formatDateTime({col_sql}, '%Y-%m')")
+        }
+        (Dialect::ClickHouse, RelTimePart::Day) => {
+            format!("formatDateTime({col_sql}, '%Y-%m-%d')")
+        }
+        (Dialect::DuckDB, RelTimePart::Year) => {
+            format!("CAST(EXTRACT(YEAR FROM {col_sql}) AS INTEGER)")
+        }
+        (Dialect::DuckDB, RelTimePart::Quarter) => {
+            format!("concat('Q', CAST(EXTRACT(QUARTER FROM {col_sql}) AS VARCHAR))")
+        }
+        (Dialect::DuckDB, RelTimePart::Month) => format!("strftime({col_sql}, '%Y-%m')"),
+        (Dialect::DuckDB, RelTimePart::Day) => format!("strftime({col_sql}, '%Y-%m-%d')"),
+        (Dialect::Doris | Dialect::StarRocks, RelTimePart::Year) => format!("YEAR({col_sql})"),
+        (Dialect::Doris | Dialect::StarRocks, RelTimePart::Quarter) => {
+            format!("CONCAT('Q', QUARTER({col_sql}))")
+        }
+        (Dialect::Doris | Dialect::StarRocks, RelTimePart::Month) => {
+            format!("DATE_FORMAT({col_sql}, '%Y-%m')")
+        }
+        (Dialect::Doris | Dialect::StarRocks, RelTimePart::Day) => {
+            format!("DATE_FORMAT({col_sql}, '%Y-%m-%d')")
+        }
+    }
+}
+
+pub(crate) fn render_group_key_for(dialect: Dialect, key: &str) -> String {
+    let (base, part) = RelTimePart::split_key(key);
+    let col_sql = quote_ref_for(dialect, base);
+    match part {
+        Some(p) => render_time_part_for(dialect, p, &col_sql),
+        None => col_sql,
+    }
+}
+
 fn render_expr(e: &Expr) -> String {
     render_expr_for(Dialect::ClickHouse, e)
 }
@@ -468,6 +515,10 @@ fn render_expr(e: &Expr) -> String {
 fn render_expr_for(dialect: Dialect, e: &Expr) -> String {
     match e {
         Expr::Column(c) => quote_ref_for(dialect, c),
+        Expr::TimePart { part, expr } => {
+            let inner = render_expr_for(dialect, expr);
+            render_time_part_for(dialect, *part, &inner)
+        }
         Expr::Str(s) => format!("'{}'", s.replace('\'', "''")),
         Expr::Num(n) => format!("{n}"),
         Expr::Bool(b) => format!("{b}"),
@@ -499,7 +550,7 @@ fn render_project_expr_for(dialect: Dialect, e: &Expr, aggs: &[(String, String)]
     match e {
         Expr::Column(c) => match aggs.iter().find(|(alias, _)| alias == c) {
             Some((_, sql)) => sql.clone(),
-            None => quote_ref_for(dialect, c),
+            None => render_group_key_for(dialect, c),
         },
         Expr::Binary { left, op, right } => {
             let l = render_project_expr_for(dialect, left, aggs);
@@ -926,5 +977,48 @@ mod tests {
             sqlparser::parser::Parser::parse_sql(&dialect, &sql)
                 .unwrap_or_else(|e| panic!("unparsable SQL: {e}\n{sql}"));
         }
+    }
+
+    #[test]
+    fn derived_time_part_levels_compile_across_all_four_dialects() {
+        let plan = RelNode::Aggregate {
+            source: Box::new(RelNode::Filter {
+                source: Box::new(RelNode::Scan {
+                    table: "lake.sales.orders".to_string(),
+                }),
+                predicate: Expr::Binary {
+                    left: Box::new(Expr::TimePart {
+                        part: RelTimePart::Year,
+                        expr: Box::new(Expr::Column("lake.sales.orders.order_ts".to_string())),
+                    }),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Num(2026.0)),
+                },
+            }),
+            group_by: vec![
+                "lake.sales.orders.order_ts@quarter".to_string(),
+                "lake.sales.orders.order_ts@month".to_string(),
+            ],
+            measures: vec![AggExpr {
+                alias: "Gross Sales".to_string(),
+                aggregation: Aggregation::Sum,
+                column: Some("lake.sales.orders.line_total".to_string()),
+            }],
+        };
+
+        let ch = compile(&plan, "clickhouse", &caps_exact()).unwrap();
+        assert!(ch.contains("toYear(\"lake\".\"sales\".\"orders\".\"order_ts\") = 2026"), "{ch}");
+        assert!(ch.contains("formatDateTime(\"lake\".\"sales\".\"orders\".\"order_ts\", '%Y-%m')"), "{ch}");
+
+        let dd = compile(&plan, "duckdb", &caps_exact()).unwrap();
+        assert!(dd.contains("CAST(EXTRACT(YEAR FROM \"lake\".\"sales\".\"orders\".\"order_ts\") AS INTEGER) = 2026"), "{dd}");
+        assert!(dd.contains("strftime(\"lake\".\"sales\".\"orders\".\"order_ts\", '%Y-%m')"), "{dd}");
+
+        let sr = compile(&plan, "starrocks", &caps_exact()).unwrap();
+        assert!(sr.contains("YEAR(`lake`.`sales`.`orders`.`order_ts`) = 2026"), "{sr}");
+        assert!(sr.contains("DATE_FORMAT(`lake`.`sales`.`orders`.`order_ts`, '%Y-%m')"), "{sr}");
+        let mysql = sqlparser::dialect::MySqlDialect {};
+        sqlparser::parser::Parser::parse_sql(&mysql, &sr)
+            .unwrap_or_else(|e| panic!("unparsable starrocks SQL: {e}\n{sr}"));
     }
 }

@@ -33,10 +33,21 @@ fn is_safe_ident(s: &str) -> bool {
         && !s.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
-/// Split `schema.table` into its two parts.
-fn split_table(raw: &str) -> Option<(&str, &str)> {
+/// Split `catalog.schema.table` or `schema.table` into `(catalog, schema, table)`.
+fn split_table_parts(raw: &str) -> Option<(Option<&str>, &str, &str)> {
     let raw = raw.trim();
-    let (schema, table) = raw.split_once('.')?;
+    let mut parts = raw.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(s), Some(t), None, None) => Some((None, s, t)),
+        (Some(c), Some(s), Some(t), None) => Some((Some(c), s, t)),
+        _ => None,
+    }
+}
+
+/// Split `schema.table` (or trailing `schema.table` of `catalog.schema.table`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn split_table(raw: &str) -> Option<(&str, &str)> {
+    let (_, schema, table) = split_table_parts(raw)?;
     Some((schema, table))
 }
 
@@ -44,6 +55,7 @@ fn split_table(raw: &str) -> Option<(&str, &str)> {
 pub struct PhysicalCatalog {
     connector: Arc<dyn DatabaseConnector + Send + Sync>,
     datasource: String,
+    allowed_datasources: Vec<String>,
 }
 
 impl PhysicalCatalog {
@@ -51,23 +63,65 @@ impl PhysicalCatalog {
         Self {
             connector,
             datasource,
+            allowed_datasources: Vec::new(),
         }
+    }
+
+    pub fn with_allowed_datasources(mut self, names: Vec<String>) -> Self {
+        self.allowed_datasources = names;
+        self
     }
 
     pub fn datasource(&self) -> &str {
         &self.datasource
     }
 
-    /// Table names present in `schema`, or `None` when unreachable.
-    async fn tables(&self, schema: &str) -> Result<BTreeSet<String>, String> {
-        if !is_safe_ident(schema) {
+    fn allows_datasource(&self, ds: &str) -> bool {
+        ds == self.datasource || self.allowed_datasources.iter().any(|n| n == ds)
+    }
+
+    /// Lightweight reachability check before per-table introspection.
+    async fn probe(&self) -> Result<(), String> {
+        match self.connector.name() {
+            "starrocks" | "doris" | "duckdb" => self
+                .connector
+                .execute("SELECT 1")
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            _ => self.tables(None, &self.datasource).await.map(|_| ()),
+        }
+    }
+
+    /// Table names present in `(catalog, schema)`, or `Err` when unreachable.
+    async fn tables(
+        &self,
+        catalog: Option<&str>,
+        schema: &str,
+    ) -> Result<BTreeSet<String>, String> {
+        if catalog.is_some_and(|c| !is_safe_ident(c)) || !is_safe_ident(schema) {
             return Err(format!("unsafe schema identifier: {schema}"));
         }
-        // No FORMAT clause: this goes over the ClickHouse *native* protocol,
-        // which has its own typed serialization. Appending
-        // `FORMAT TabSeparated` makes the driver return untyped text, so the
-        // column no longer downcasts to Utf8 and every lookup comes back empty.
-        let sql = format!("SELECT name FROM system.tables WHERE database = '{schema}'");
+        let sql = match self.connector.name() {
+            "starrocks" | "doris" => match catalog {
+                Some(cat) if cat != "default_catalog" => format!(
+                    "SELECT table_name FROM {cat}.information_schema.tables WHERE table_schema = '{schema}'"
+                ),
+                _ => format!(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = '{schema}'"
+                ),
+            },
+            "duckdb" => match catalog {
+                Some(cat) => format!(
+                    "SELECT table_name FROM duckdb_tables() WHERE database_name = '{cat}' AND schema_name = '{schema}'"
+                ),
+                None => format!(
+                    "SELECT table_name FROM duckdb_tables() WHERE schema_name = '{schema}'"
+                ),
+            },
+            // ClickHouse native protocol: no FORMAT clause so Arrow types decode cleanly.
+            _ => format!("SELECT name FROM system.tables WHERE database = '{schema}'"),
+        };
         let batches = self
             .connector
             .execute(&sql)
@@ -76,15 +130,40 @@ impl PhysicalCatalog {
         collect_first_string_column(&batches)
     }
 
-    /// Column names present for `schema.table`, or `None` when unreachable.
-    async fn columns(&self, schema: &str, table: &str) -> Result<BTreeSet<String>, String> {
-        if !is_safe_ident(schema) || !is_safe_ident(table) {
+    /// Column names present for `(catalog, schema, table)`, or `Err` when unreachable.
+    async fn columns(
+        &self,
+        catalog: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> Result<BTreeSet<String>, String> {
+        if catalog.is_some_and(|c| !is_safe_ident(c))
+            || !is_safe_ident(schema)
+            || !is_safe_ident(table)
+        {
             return Err(format!("unsafe table identifier: {schema}.{table}"));
         }
-        // See `tables`: no FORMAT clause on the native protocol.
-        let sql = format!(
-            "SELECT name FROM system.columns WHERE database = '{schema}' AND table = '{table}'"
-        );
+        let sql = match self.connector.name() {
+            "starrocks" | "doris" => match catalog {
+                Some(cat) if cat != "default_catalog" => format!(
+                    "SELECT column_name FROM {cat}.information_schema.columns WHERE table_schema = '{schema}' AND table_name = '{table}'"
+                ),
+                _ => format!(
+                    "SELECT column_name FROM information_schema.columns WHERE table_schema = '{schema}' AND table_name = '{table}'"
+                ),
+            },
+            "duckdb" => match catalog {
+                Some(cat) => format!(
+                    "SELECT column_name FROM duckdb_columns() WHERE database_name = '{cat}' AND schema_name = '{schema}' AND table_name = '{table}'"
+                ),
+                None => format!(
+                    "SELECT column_name FROM duckdb_columns() WHERE schema_name = '{schema}' AND table_name = '{table}'"
+                ),
+            },
+            _ => format!(
+                "SELECT name FROM system.columns WHERE database = '{schema}' AND table = '{table}'"
+            ),
+        };
         let batches = self
             .connector
             .execute(&sql)
@@ -343,13 +422,12 @@ async fn check_l4(
     let mut errors: Vec<Value> = Vec::new();
     let mut degraded = false;
 
-    // The cube names a datasource; the server has exactly one. A mismatch
-    // means we would be validating against the wrong database.
-    let mut wanted_tables: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut wanted_cols: Vec<(String, String, String, usize)> = Vec::new();
+    // The cube names a datasource; validate against primary or configured datasources.
+    let mut wanted_tables: BTreeSet<(Option<String>, String, String)> = BTreeSet::new();
+    let mut wanted_cols: Vec<(Option<String>, String, String, String, usize)> = Vec::new();
 
     for cube in model.cubes() {
-        if !cube.datasource.trim().is_empty() && cube.datasource != catalog.datasource() {
+        if !cube.datasource.trim().is_empty() && !catalog.allows_datasource(&cube.datasource) {
             errors.push(err_at(
                 line_for(source, Some(&cube.name)),
                 format!(
@@ -361,21 +439,26 @@ async fn check_l4(
                 "error",
             ));
         }
-        if let Some((s, t)) = split_table(&cube.fact_table) {
-            wanted_tables.insert((s.to_string(), t.to_string()));
+        if let Some((cat, s, t)) = split_table_parts(&cube.fact_table) {
+            wanted_tables.insert((cat.map(str::to_string), s.to_string(), t.to_string()));
         }
         for d in cube.dimensions() {
-            if let Some((s, t)) = split_table(&d.table) {
-                wanted_tables.insert((s.to_string(), t.to_string()));
-                wanted_cols.push((
-                    s.to_string(),
-                    t.to_string(),
-                    d.join.dim_column.clone(),
-                    line_for(source, Some(&d.name)),
-                ));
+            let dim_table = d.effective_table(&cube.fact_table);
+            if let Some((cat, s, t)) = split_table_parts(dim_table) {
+                wanted_tables.insert((cat.map(str::to_string), s.to_string(), t.to_string()));
+                if let Some(join) = &d.join {
+                    wanted_cols.push((
+                        cat.map(str::to_string),
+                        s.to_string(),
+                        t.to_string(),
+                        join.dim_column.clone(),
+                        line_for(source, Some(&d.name)),
+                    ));
+                }
                 for h in &d.hierarchies {
                     for l in &h.levels {
                         wanted_cols.push((
+                            cat.map(str::to_string),
                             s.to_string(),
                             t.to_string(),
                             l.column.clone(),
@@ -384,12 +467,15 @@ async fn check_l4(
                     }
                 }
             }
-            // The fact-side of the join lives on the fact table.
-            if let Some((s, t)) = split_table(&cube.fact_table) {
+            // The fact-side of the join lives on the fact table when a join is declared.
+            if let (Some(join), Some((cat, s, t))) =
+                (&d.join, split_table_parts(&cube.fact_table))
+            {
                 wanted_cols.push((
+                    cat.map(str::to_string),
                     s.to_string(),
                     t.to_string(),
-                    d.join.fact_column.clone(),
+                    join.fact_column.clone(),
                     line_for(source, Some(&d.name)),
                 ));
             }
@@ -398,9 +484,11 @@ async fn check_l4(
             if m.calculated {
                 continue;
             }
-            if let (Some(col), Some((s, t))) = (m.column.as_deref(), split_table(&cube.fact_table))
+            if let (Some(col), Some((cat, s, t))) =
+                (m.column.as_deref(), split_table_parts(&cube.fact_table))
             {
                 wanted_cols.push((
+                    cat.map(str::to_string),
                     s.to_string(),
                     t.to_string(),
                     col.to_string(),
@@ -411,44 +499,46 @@ async fn check_l4(
     }
 
     // Reachability probe: if the catalog cannot be read at all, degrade.
-    match catalog.tables(catalog.datasource()).await {
-        Ok(_) => {}
-        Err(e) => {
-            return (
-                check(
-                    "L4",
-                    "Physical schema",
-                    vec![err_at(
-                        1,
-                        format!(
-                            "datasource \"{}\" unreachable — physical check skipped: {e}",
-                            catalog.datasource()
-                        ),
-                        "warning",
-                    )],
-                ),
-                true,
-            );
-        }
+    if let Err(e) = catalog.probe().await {
+        return (
+            check(
+                "L4",
+                "Physical schema",
+                vec![err_at(
+                    1,
+                    format!(
+                        "datasource \"{}\" unreachable — physical check skipped: {e}",
+                        catalog.datasource()
+                    ),
+                    "warning",
+                )],
+            ),
+            true,
+        );
     }
 
-    for (schema, table) in &wanted_tables {
-        if !is_safe_ident(schema) || !is_safe_ident(table) {
+    for (cat, schema, table) in &wanted_tables {
+        let display_name = match cat {
+            Some(c) => format!("{c}.{schema}.{table}"),
+            None => format!("{schema}.{table}"),
+        };
+        if cat.as_deref().is_some_and(|c| !is_safe_ident(c))
+            || !is_safe_ident(schema)
+            || !is_safe_ident(table)
+        {
             errors.push(err_at(
                 1,
-                format!("unsafe table identifier: {schema}.{table}"),
+                format!("unsafe table identifier: {display_name}"),
                 "error",
             ));
             continue;
         }
-        // `system.tables.name` holds the BARE table name for a given database,
-        // so existence is checked per schema against unqualified names.
-        match catalog.tables(schema).await {
+        match catalog.tables(cat.as_deref(), schema).await {
             Ok(names) => {
                 if !names.contains(table) {
                     errors.push(err_at(
                         1,
-                        format!("table \"{schema}.{table}\" does not exist"),
+                        format!("table \"{display_name}\" does not exist"),
                         "error",
                     ));
                 }
@@ -478,7 +568,11 @@ async fn check_l4(
         }
     }
 
-    for (schema, table, column, line) in &wanted_cols {
+    for (cat, schema, table, column, line) in &wanted_cols {
+        let display_name = match cat {
+            Some(c) => format!("{c}.{schema}.{table}"),
+            None => format!("{schema}.{table}"),
+        };
         if !is_safe_ident(column) {
             errors.push(err_at(
                 *line,
@@ -487,12 +581,12 @@ async fn check_l4(
             ));
             continue;
         }
-        match catalog.columns(schema, table).await {
+        match catalog.columns(cat.as_deref(), schema, table).await {
             Ok(cols) => {
                 if !cols.contains(column) {
                     errors.push(err_at(
                         *line,
-                        format!("column \"{column}\" does not exist in {schema}.{table}"),
+                        format!("column \"{column}\" does not exist in {display_name}"),
                         "error",
                     ));
                 }
@@ -501,7 +595,7 @@ async fn check_l4(
                 degraded = true;
                 errors.push(err_at(
                     *line,
-                    format!("could not read columns for {schema}.{table}: {e}"),
+                    format!("could not read columns for {display_name}: {e}"),
                     "warning",
                 ));
                 break;
@@ -551,8 +645,13 @@ mod tests {
     #[test]
     fn split_table_handles_qualified_and_bare_names() {
         assert_eq!(split_table("sales.fact"), Some(("sales", "fact")));
+        assert_eq!(
+            split_table_parts("lake.sales.orders"),
+            Some((Some("lake"), "sales", "orders"))
+        );
         assert_eq!(split_table("fact"), None);
         assert_eq!(split_table(""), None);
+        assert_eq!(split_table_parts("a.b.c.d"), None);
     }
 
     #[test]
@@ -613,5 +712,101 @@ mod tests {
             entity_from_path("cube Sales > measure 'A' vs 'B'"),
             Some("B")
         );
+    }
+
+    struct MockCatalogConnector {
+        dialect: &'static str,
+        queries: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DatabaseConnector for MockCatalogConnector {
+        async fn execute(
+            &self,
+            sql: &str,
+        ) -> Result<Vec<arrow::record_batch::RecordBatch>, rolap_connector::Error> {
+            use arrow::array::StringArray;
+            use arrow::datatypes::{DataType, Field, Schema};
+            use arrow::record_batch::RecordBatch;
+            self.queries.lock().unwrap().push(sql.to_string());
+            let values: Vec<&str> = if sql.contains("information_schema.tables")
+                || sql.contains("duckdb_tables()")
+            {
+                vec!["orders", "customers", "products"]
+            } else if sql.contains("information_schema.columns")
+                || sql.contains("duckdb_columns()")
+            {
+                vec![
+                    "order_id",
+                    "customer_id",
+                    "product_id",
+                    "order_ts",
+                    "quantity",
+                    "line_total",
+                    "status",
+                    "channel",
+                    "payment_method",
+                    "country",
+                    "city",
+                    "segment",
+                    "category",
+                    "sub_category",
+                    "product_name",
+                ]
+            } else {
+                vec!["1"]
+            };
+            let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
+            let arr = Arc::new(StringArray::from(values));
+            Ok(vec![RecordBatch::try_new(schema, vec![arr]).unwrap()])
+        }
+
+        fn capabilities(&self) -> rolap_connector::Capabilities {
+            rolap_connector::Capabilities {
+                dialect_id: self.dialect,
+                ..Default::default()
+            }
+        }
+
+        fn name(&self) -> &'static str {
+            self.dialect
+        }
+
+        async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn l4_validates_starrocks_and_iceberg_templates_including_degenerate_dims() {
+        let sr_yaml = include_str!("../../../templates/connections/starrocks_cube.yaml");
+        let sr_conn = Arc::new(MockCatalogConnector {
+            dialect: "starrocks",
+            queries: std::sync::Mutex::new(Vec::new()),
+        });
+        let sr_cat = PhysicalCatalog::new(sr_conn.clone(), "starrocks_prod".to_string());
+        let sr_rep = validate_content(sr_yaml, "starrocks_cube.yaml", &sr_cat).await;
+        assert_eq!(sr_rep["ok"], true, "{sr_rep}");
+        assert!(sr_conn
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.contains("information_schema.columns") && q.contains("order_ts")));
+
+        let ice_yaml = include_str!("../../../templates/connections/iceberg_cube.yaml");
+        let ice_conn = Arc::new(MockCatalogConnector {
+            dialect: "duckdb",
+            queries: std::sync::Mutex::new(Vec::new()),
+        });
+        let ice_cat = PhysicalCatalog::new(ice_conn.clone(), "iceberg_lake".to_string());
+        let ice_rep = validate_content(ice_yaml, "iceberg_cube.yaml", &ice_cat).await;
+        assert_eq!(ice_rep["ok"], true, "{ice_rep}");
+        assert!(ice_conn
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.contains("duckdb_tables()") && q.contains("database_name = 'lake'")));
     }
 }

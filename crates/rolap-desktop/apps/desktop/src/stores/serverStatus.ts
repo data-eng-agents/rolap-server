@@ -14,30 +14,73 @@
  */
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { invoke } from '@/lib/tauri'
+import { invoke, isTauriRuntime } from '@/lib/tauri'
 import type { ServerStatus } from '@/lib/serverStatus'
 
 export type { ServerStatus, ServerFault } from '@/lib/serverStatus'
 export { statusTone } from '@/lib/serverStatus'
 
+function browserPreviewStatus(): ServerStatus {
+  return {
+    state: 'unconfigured',
+    profile: 'browser',
+    url: '',
+    version: '',
+    api_version: 0,
+    capabilities: [],
+    label: 'browser preview · desktop IPC unavailable',
+    fault: null,
+    checked_at_unix: Math.floor(Date.now() / 1000),
+  }
+}
+
 export const useServerStatusStore = defineStore('serverStatus', () => {
   const status = ref<ServerStatus | null>(null)
   const loading = ref(false)
+  let inflight: Promise<ServerStatus> | null = null
 
   /** The cached verdict, or one call to get it. Never spends a round trip twice. */
   async function ensure() {
     if (status.value) return status.value
+    if (inflight) return await inflight
     return await refresh()
   }
 
   async function refresh() {
-    loading.value = true
-    try {
-      status.value = await invoke<ServerStatus>('server_status', { refresh: true })
+    if (inflight) return await inflight
+    if (!isTauriRuntime()) {
+      status.value = browserPreviewStatus()
       return status.value
-    } finally {
-      loading.value = false
     }
+    loading.value = true
+    inflight = (async () => {
+      try {
+        status.value = await invoke<ServerStatus>('server_status', { refresh: true })
+        return status.value
+      } catch (err) {
+        const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
+        status.value = {
+          state: 'failed',
+          profile: 'default',
+          url: '',
+          version: '',
+          api_version: 0,
+          capabilities: [],
+          label: 'server status unavailable',
+          fault: {
+            code: 'server.status_probe_failed',
+            message,
+            remediation: 'Check Settings -> Server and retry.',
+          },
+          checked_at_unix: Math.floor(Date.now() / 1000),
+        }
+        return status.value
+      } finally {
+        loading.value = false
+        inflight = null
+      }
+    })()
+    return await inflight
   }
 
   return { status, loading, ensure, refresh }

@@ -83,11 +83,36 @@ pub enum Relationship {
     OneToOne,
 }
 
-/// One level of a hierarchy (e.g. `Year` → column `year`).
+/// Calendar grain extraction for a derived time-hierarchy level living on a
+/// DATE / TIMESTAMP column (e.g. `orders.order_ts` without a separate dim_date).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimePart {
+    Year,
+    Quarter,
+    Month,
+    Day,
+}
+
+impl TimePart {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Year => "year",
+            Self::Quarter => "quarter",
+            Self::Month => "month",
+            Self::Day => "day",
+        }
+    }
+}
+
+/// One level of a hierarchy (e.g. `Year` → column `year`, optionally derived
+/// via `time_part`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Level {
     pub name: String,
     pub column: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_part: Option<TimePart>,
 }
 
 /// Named hierarchy of levels within a dimension (e.g. `Calendar`).
@@ -117,20 +142,42 @@ pub fn all_member_caption(dimension: &str) -> String {
     format!("All {dimension}s")
 }
 
-/// A dimension: table + join + hierarchies (with optional physical datasource
-/// override for DuckDB v2 cross-source federation).
+/// A dimension: optional table + optional join + hierarchies (with optional
+/// physical datasource override for DuckDB v2 cross-source federation).
+///
+/// When `table` or `join` is omitted (`None`), the dimension is degenerate
+/// (attributes live directly on `cube.fact_table`, requiring no SQL join).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dimension {
     pub name: String,
-    pub table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datasource: Option<String>,
-    pub join: Join,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<Join>,
     #[serde(default)]
     pub hierarchies: Vec<Hierarchy>,
 }
 
 impl Dimension {
+    /// Physical table holding this dimension's attributes (`table` when
+    /// explicitly set and non-empty, otherwise `fact_table` for degenerate
+    /// dimensions).
+    pub fn effective_table<'a>(&'a self, fact_table: &'a str) -> &'a str {
+        self.table
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fact_table.trim())
+    }
+
+    /// True when the dimension lives directly on the cube's fact table and
+    /// requires no separate SQL join.
+    pub fn is_degenerate(&self, fact_table: &str) -> bool {
+        self.join.is_none() || self.effective_table(fact_table) == fact_table.trim()
+    }
+
     /// The levels of one hierarchy, or of the dimension's only hierarchy
     /// when `hierarchy` is `None` (v1 assumes one hierarchy per dimension).
     /// Ambiguous or unknown hierarchies yield `None` rather than a guess.
@@ -510,19 +557,36 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
 
     for d in &cube.dimensions {
         let dw = at(&format!("dimension '{}'", d.name));
-        if d.table.trim().is_empty() {
+        if d.table.as_deref().is_some_and(|t| t.trim().is_empty()) {
             errors.push(ValidationError::new(
                 "required-dim-table",
                 dw.clone(),
-                "dimension must declare a table",
+                "dimension table cannot be blank when specified (omit `table` for degenerate dimensions)",
             ));
         }
-        if d.join.fact_column.trim().is_empty() || d.join.dim_column.trim().is_empty() {
-            errors.push(ValidationError::new(
-                "required-join-columns",
-                dw.clone(),
-                "join must declare fact_column and dim_column",
-            ));
+        let dim_table = d.effective_table(&cube.fact_table);
+        match &d.join {
+            Some(j) => {
+                if j.fact_column.trim().is_empty() || j.dim_column.trim().is_empty() {
+                    errors.push(ValidationError::new(
+                        "required-join-columns",
+                        dw.clone(),
+                        "join must declare fact_column and dim_column",
+                    ));
+                }
+            }
+            None => {
+                if !dim_table.is_empty() && dim_table != cube.fact_table.trim() {
+                    errors.push(ValidationError::new(
+                        "required-join-columns",
+                        dw.clone(),
+                        format!(
+                            "dimension on table '{}' differs from fact_table '{}' and must declare a join",
+                            dim_table, cube.fact_table
+                        ),
+                    ));
+                }
+            }
         }
         let mut seen_h = std::collections::HashSet::new();
         for h in &d.hierarchies {
@@ -623,23 +687,25 @@ mod tests {
             ],
             dimensions: vec![Dimension {
                 name: "Product".to_string(),
-                table: "sales.dim_product".to_string(),
+                table: Some("sales.dim_product".to_string()),
                 datasource: None,
-                join: Join {
+                join: Some(Join {
                     fact_column: "product_id".to_string(),
                     dim_column: "id".to_string(),
                     relationship: Relationship::ManyToOne,
-                },
+                }),
                 hierarchies: vec![Hierarchy {
                     name: "Product".to_string(),
                     levels: vec![
                         Level {
                             name: "Category".to_string(),
                             column: "category".to_string(),
+                            time_part: None,
                         },
                         Level {
                             name: "Product Name".to_string(),
                             column: "name".to_string(),
+                            time_part: None,
                         },
                     ],
                 }],
@@ -662,7 +728,7 @@ mod tests {
         assert_eq!(cube.measures.len(), 2);
         assert!(cube.measures[1].calculated);
         assert_eq!(
-            cube.dimensions[0].join.relationship,
+            cube.dimensions[0].join.as_ref().unwrap().relationship,
             Relationship::ManyToOne
         );
         assert_eq!(cube.dimensions[0].hierarchies[0].levels.len(), 2);
@@ -787,5 +853,29 @@ mod tests {
             dim.member_values(levels, "[Product].[Beverages].[Cola]"),
             vec!["Beverages", "Cola"]
         );
+    }
+
+    #[test]
+    fn starrocks_and_iceberg_cube_templates_validate_with_degenerate_and_date_levels() {
+        let sr = include_str!("../../../templates/connections/starrocks_cube.yaml");
+        let sr_model = SemanticModel::load_str(sr, "starrocks_cube.yaml")
+            .expect("starrocks_cube.yaml template must validate");
+        let sr_cube = sr_model.cube("StarRocksSales").unwrap();
+        let order_date = sr_cube.dimension("Order Date").unwrap();
+        assert!(order_date.is_degenerate(&sr_cube.fact_table));
+        assert_eq!(order_date.effective_table(&sr_cube.fact_table), "rolap_sales.orders");
+        assert_eq!(
+            order_date.hierarchies[0].levels[0].time_part,
+            Some(TimePart::Year)
+        );
+
+        let ice = include_str!("../../../templates/connections/iceberg_cube.yaml");
+        let ice_model = SemanticModel::load_str(ice, "iceberg_cube.yaml")
+            .expect("iceberg_cube.yaml template must validate");
+        let ice_cube = ice_model.cube("IcebergLakehouseSales").unwrap();
+        assert!(ice_cube
+            .dimension("Order Info")
+            .unwrap()
+            .is_degenerate(&ice_cube.fact_table));
     }
 }

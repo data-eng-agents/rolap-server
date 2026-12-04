@@ -434,6 +434,21 @@ impl AppState {
         &self.connector
     }
 
+    /// Resolve a live connector by logical datasource name, falling back to the primary connector.
+    pub fn connector_for_datasource(
+        &self,
+        datasource: Option<&str>,
+    ) -> Arc<dyn DatabaseConnector + Send + Sync> {
+        let Some(name) = datasource.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.connector.clone();
+        };
+        let connectors = self.connectors.read().unwrap_or_else(|p| p.into_inner());
+        connectors
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.connector.clone())
+    }
+
     /// Resolve the backend connector and Path A/B routing plan for a cube.
     pub fn resolve_execution_target(
         &self,

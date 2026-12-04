@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   AlertCircle,
   Box,
@@ -14,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Wand2,
   X,
 } from '@lucide/vue'
 import {
@@ -25,6 +27,8 @@ import {
 import type { CubeMeta } from '@/lib/mdxLanguage'
 import { invoke, isTauriRuntime } from '@/lib/tauri'
 import { useSchemaStore } from '@/stores/schema'
+
+const router = useRouter()
 
 const props = defineProps<{
   activeSchemaPath?: string | null
@@ -251,16 +255,27 @@ defineExpose({ refresh: loadCubes })
           {{ cubes.length }}
         </span>
       </div>
-      <button
-        type="button"
-        @click="loadCubes"
-        :disabled="loading"
-        class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
-        title="Refresh semantic cubes"
-        aria-label="Refresh semantic cubes"
-      >
-        <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
-      </button>
+      <div class="flex items-center gap-0.5">
+        <button
+          type="button"
+          @click="router.push({ path: '/schema', query: { wizard: '1' } })"
+          class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          title="Open Cube Creation Wizard"
+          aria-label="Open Cube Creation Wizard"
+        >
+          <Wand2 class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          @click="loadCubes"
+          :disabled="loading"
+          class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+          title="Refresh semantic cubes"
+          aria-label="Refresh semantic cubes"
+        >
+          <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+        </button>
+      </div>
     </div>
 
     <!-- Search -->
@@ -335,9 +350,16 @@ defineExpose({ refresh: loadCubes })
       <!-- Empty semantic layer -->
       <div
         v-else-if="cubes.length === 0"
-        class="px-3 py-6 text-center text-xs text-muted-foreground"
+        class="flex flex-col items-center gap-2 px-3 py-6 text-center text-xs text-muted-foreground"
       >
-        No cubes defined in schema files
+        <p>No cubes defined in schema files</p>
+        <button
+          type="button"
+          @click="router.push({ path: '/schema', query: { wizard: '1' } })"
+          class="inline-flex items-center gap-1 rounded border border-input bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+        >
+          <Wand2 class="h-3 w-3 text-primary" /> Open Cube Wizard
+        </button>
       </div>
 
       <!-- Empty search match -->

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   FileText, Save, RefreshCw, CheckCircle, History, Plus, Search,
-  AlertTriangle, XCircle, Upload, Copy, Box, SquareDimensions, GitBranch, Database,
+  AlertTriangle, XCircle, Upload, Copy, Box, SquareDimensions, GitBranch, Database, Wand2,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -13,12 +14,16 @@ import { invoke } from '@/lib/tauri'
 import Editor from '@/components/QueryEditor.vue'
 import SchemaPicker from '@/components/SchemaPicker.vue'
 import SchemaPanel from '@/components/SchemaPanel.vue'
+import CubeWizard from '@/components/CubeWizard.vue'
 import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
+const route = useRoute()
 const store = useSchemaStore()
 const toast = useToast()
 const { setBreadcrumbs } = useBreadcrumbs()
+
+const wizardOpen = ref(false)
 
 const search = ref('')
 const searchInput = ref<InstanceType<typeof Input> | null>(null)
@@ -236,6 +241,21 @@ const doNewFile = async () => {
   }
 }
 
+const onWizardCreated = async (payload: {
+  path: string
+  cubeName: string
+  deployed: boolean
+  content: string
+}) => {
+  editorContent.value = activeFile.value?.content || payload.content
+  await loadModel(store.activePath ?? payload.path)
+  toast.success(
+    payload.deployed
+      ? `Cube '${payload.cubeName}' created and deployed`
+      : `Cube '${payload.cubeName}' created at ${payload.path}`,
+  )
+}
+
 const doRestore = async (archivePath: string) => {
   try {
     await store.restore(archivePath)
@@ -297,6 +317,10 @@ onMounted(async () => {
   // gave no indication of which registered schema was active - the page just
   // showed a file in a list.
   syncBreadcrumbs()
+
+  if (route.query.wizard === '1') {
+    wizardOpen.value = true
+  }
 })
 
 /**
@@ -351,6 +375,15 @@ onUnmounted(() => {
         <p class="text-sm text-muted-foreground">Model · Validate · Archive · Deploy</p>
       </div>
       <div class="flex items-center gap-2">
+        <Button
+          @click="wizardOpen = true"
+          data-testid="open-cube-wizard"
+          variant="outline"
+          size="sm"
+          class="whitespace-nowrap shrink-0"
+        >
+          <Wand2 class="mr-1 h-3.5 w-3.5" /> Cube Wizard
+        </Button>
         <Button @click="doNewFile" size="sm">
           <Plus class="mr-1 h-3.5 w-3.5" /> New
         </Button>
@@ -419,9 +452,18 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <div v-else-if="!modelLoading" class="mt-3 pt-3 border-t text-xs text-muted-foreground flex items-center gap-1.5">
-        <Database class="h-3.5 w-3.5" />
-        No cubes declared in this file yet.
+      <div v-else-if="!modelLoading" class="mt-3 pt-3 border-t text-xs text-muted-foreground flex items-center justify-between gap-2">
+        <span class="flex items-center gap-1.5">
+          <Database class="h-3.5 w-3.5" />
+          No cubes declared in this file yet.
+        </span>
+        <button
+          type="button"
+          class="font-medium text-primary hover:underline whitespace-nowrap shrink-0"
+          @click="wizardOpen = true"
+        >
+          Launch Cube Wizard
+        </button>
       </div>
     </Card>
 
@@ -550,5 +592,6 @@ onUnmounted(() => {
         </div>
       </Card>
     </div>
+    <CubeWizard v-model:open="wizardOpen" @created="onWizardCreated" />
   </div>
 </template>

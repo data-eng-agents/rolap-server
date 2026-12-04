@@ -1565,6 +1565,909 @@ pub async fn xmla_discover(
     .map_err(|e| cmd_err("xmla_discover", e))
 }
 
+/// Lists datasources registered on the running `rolap-server` without secrets.
+#[tauri::command]
+pub async fn list_datasources(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    control_get(&state, "/datasources").await
+}
+
+fn is_safe_ident_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !s.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn split_schema_parts(raw: &str) -> Result<(Option<String>, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("schema must not be empty".to_string());
+    }
+    let mut parts = trimmed.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(s), None, None) if is_safe_ident_part(s) => Ok((None, s.to_string())),
+        (Some(c), Some(s), None) if is_safe_ident_part(c) && is_safe_ident_part(s) => {
+            Ok((Some(c.to_string()), s.to_string()))
+        }
+        _ => Err(format!("invalid schema identifier '{trimmed}'")),
+    }
+}
+
+fn lookup_configured_database(state: &AppState, name: &str) -> Result<Option<DatabaseConfig>, String> {
+    let config = state
+        .assist_config
+        .lock()
+        .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+    Ok(config.databases.iter().find(|d| d.name == name).cloned())
+}
+
+fn val_as_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn val_as_u64(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+async fn clickhouse_http_json(
+    db: &DatabaseConfig,
+    sql: &str,
+    command: &str,
+) -> Result<(Vec<(String, String)>, Vec<Vec<serde_json::Value>>), String> {
+    let host = db.host.trim();
+    if host.is_empty() {
+        return Err(cmd_err(command, "ClickHouse host is required"));
+    }
+    let hp = http_port(db.port);
+    let url = format!("http://{host}:{hp}/");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| cmd_err(command, e))?;
+
+    let query = format!("{sql} FORMAT JSON");
+    let mut req = client.post(&url).body(query);
+    if !db.user.trim().is_empty() {
+        req = req.basic_auth(
+            db.user.trim(),
+            if db.password.is_empty() {
+                None
+            } else {
+                Some(db.password.as_str())
+            },
+        );
+    }
+    if !db.database.trim().is_empty() {
+        req = req.query(&[("database", db.database.trim())]);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| cmd_err(command, format!("ClickHouse did not answer: {e}")))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| cmd_err(command, format!("ClickHouse response read failed: {e}")))?;
+    if !status.is_success() {
+        return Err(cmd_err(
+            command,
+            format!("ClickHouse answered HTTP {status}: {}", truncate(&body, 220)),
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| cmd_err(command, format!("invalid ClickHouse JSON: {e}")))?;
+    let meta: Vec<(String, String)> = parsed
+        .get("meta")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|c| {
+                    let name = c
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let ty = c
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("String")
+                        .to_string();
+                    (name, ty)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let rows: Vec<Vec<serde_json::Value>> = parsed
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|row| match row {
+                    serde_json::Value::Object(map) => meta
+                        .iter()
+                        .map(|(col, _)| map.get(col).cloned().unwrap_or(serde_json::Value::Null))
+                        .collect(),
+                    serde_json::Value::Array(vals) => vals.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok((meta, rows))
+}
+
+async fn http_sql_query(
+    db: &DatabaseConfig,
+    sql: &str,
+    command: &str,
+) -> Result<(Vec<(String, String)>, Vec<Vec<serde_json::Value>>), String> {
+    let host = db.host.trim();
+    if host.is_empty() {
+        return Err(cmd_err(command, "host is required"));
+    }
+    let port = db
+        .options
+        .get("fe_http_port")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(db.port);
+    let catalog = db
+        .options
+        .get("catalog")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default_catalog");
+    let target_db = if db.database.trim().is_empty() {
+        "information_schema"
+    } else {
+        db.database.trim()
+    };
+    let base = if host.starts_with("http://") || host.starts_with("https://") {
+        host.trim_end_matches('/').to_string()
+    } else {
+        format!("http://{host}:{port}")
+    };
+    let is_doris = db.db_type.trim().eq_ignore_ascii_case("doris");
+    let url = if is_doris {
+        format!("{base}/api/query/default_cluster/{target_db}")
+    } else {
+        format!("{base}/api/v1/catalogs/{catalog}/databases/{target_db}/sql")
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| cmd_err(command, e))?;
+    let mut req = client.post(&url).json(&serde_json::json!({ "stmt": sql }));
+    if !db.user.trim().is_empty() {
+        req = req.basic_auth(
+            db.user.trim(),
+            if db.password.is_empty() {
+                None
+            } else {
+                Some(db.password.as_str())
+            },
+        );
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| cmd_err(command, format!("{} did not answer: {e}", db.db_type)))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| cmd_err(command, format!("{} response read failed: {e}", db.db_type)))?;
+    if !status.is_success() {
+        return Err(cmd_err(
+            command,
+            format!(
+                "{} answered HTTP {status}: {}",
+                db.db_type,
+                truncate(&body, 220)
+            ),
+        ));
+    }
+
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut meta: Vec<(String, String)> = Vec::new();
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let root = val.get("data").filter(|d| d.is_object()).unwrap_or(&val);
+        if let Some(err_msg) = root
+            .get("error")
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("msg").and_then(|v| v.as_str()).filter(|m| !m.eq_ignore_ascii_case("success")))
+        {
+            if !err_msg.is_empty() {
+                return Err(cmd_err(command, format!("{}: {err_msg}", db.db_type)));
+            }
+        }
+        if let Some(m) = root.get("meta").and_then(|v| v.as_array()) {
+            meta = m
+                .iter()
+                .map(|c| {
+                    (
+                        c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        c.get("type").and_then(|v| v.as_str()).unwrap_or("string").to_string(),
+                    )
+                })
+                .collect();
+        }
+        if let Some(d) = root.get("data").and_then(|v| v.as_array()) {
+            for r in d {
+                if let Some(arr) = r.as_array() {
+                    rows.push(arr.clone());
+                }
+            }
+        }
+        return Ok((meta, rows));
+    }
+
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let obj: serde_json::Value = serde_json::from_str(line)
+            .map_err(|e| cmd_err(command, format!("invalid {} response line: {e}", db.db_type)))?;
+        if let Some(err_msg) = obj
+            .get("error")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("exception").and_then(|v| v.as_str()))
+        {
+            return Err(cmd_err(command, format!("{}: {err_msg}", db.db_type)));
+        }
+        if let Some(m) = obj.get("meta").and_then(|v| v.as_array()) {
+            meta = m
+                .iter()
+                .map(|c| {
+                    (
+                        c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        c.get("type").and_then(|v| v.as_str()).unwrap_or("string").to_string(),
+                    )
+                })
+                .collect();
+        }
+        if let Some(arr) = obj.get("data").and_then(|v| v.as_array()) {
+            if arr.first().is_some_and(|v| v.is_array()) {
+                for r in arr {
+                    if let Some(cells) = r.as_array() {
+                        rows.push(cells.clone());
+                    }
+                }
+            } else if !arr.is_empty() {
+                rows.push(arr.clone());
+            }
+        }
+    }
+
+    Ok((meta, rows))
+}
+
+async fn iceberg_rest_session(
+    db: &DatabaseConfig,
+    command: &str,
+) -> Result<(reqwest::Client, String, Option<String>, Option<String>), String> {
+    let base = db
+        .options
+        .get("catalog_uri")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| {
+            let host = db.host.trim();
+            if host.starts_with("http://") || host.starts_with("https://") {
+                host.trim_end_matches('/').to_string()
+            } else {
+                format!("http://{host}:{}/api/catalog", db.port)
+            }
+        });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| cmd_err(command, e))?;
+
+    let mut bearer_token = None;
+    if !db.user.trim().is_empty() && !db.password.trim().is_empty() {
+        let token_url = format!("{base}/v1/oauth/tokens");
+        let resp = client
+            .post(&token_url)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", db.user.trim()),
+                ("client_secret", db.password.trim()),
+                (
+                    "scope",
+                    db.options
+                        .get("oauth2_scope")
+                        .map(String::as_str)
+                        .unwrap_or("PRINCIPAL_ROLE:ALL"),
+                ),
+            ])
+            .send()
+            .await
+            .map_err(|e| cmd_err(command, format!("Iceberg REST OAuth failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(cmd_err(
+                command,
+                format!("Iceberg REST OAuth HTTP {status}: {}", truncate(&detail, 200)),
+            ));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| cmd_err(command, format!("invalid OAuth response: {e}")))?;
+        bearer_token = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+    } else if !db.password.trim().is_empty() {
+        bearer_token = Some(db.password.trim().to_string());
+    }
+
+    let warehouse = db
+        .options
+        .get("warehouse")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| db.database.trim());
+
+    let mut cfg_req = client.get(format!("{base}/v1/config"));
+    if !warehouse.is_empty() {
+        cfg_req = cfg_req.query(&[("warehouse", warehouse)]);
+    }
+    if let Some(tok) = bearer_token.as_deref() {
+        cfg_req = cfg_req.bearer_auth(tok);
+    }
+    let mut prefix: Option<String> = None;
+    if let Ok(resp) = cfg_req.send().await {
+        if resp.status().is_success() {
+            if let Ok(cfg) = resp.json::<serde_json::Value>().await {
+                prefix = cfg
+                    .get("defaults")
+                    .and_then(|d| d.get("prefix"))
+                    .and_then(|p| p.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+
+    Ok((client, base, prefix, bearer_token))
+}
+
+fn iceberg_prefix_base(base: &str, prefix: Option<&str>) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => format!("{base}/v1/{}", p.trim_matches('/')),
+        _ => format!("{base}/v1"),
+    }
+}
+
+fn iceberg_type_label(ty: &serde_json::Value) -> String {
+    match ty {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(map) => map
+            .get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("complex")
+            .to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Inspect available raw schemas & tables from either a configured `OlapAssist.yaml`
+/// connection or a live `rolap-server` datasource.
+#[tauri::command]
+pub async fn introspect_source_tables(
+    state: State<'_, AppState>,
+    source_name: String,
+    schema: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let source = source_name.trim().to_string();
+    if source.is_empty() {
+        return Err(cmd_err("introspect_source_tables", "source_name is required"));
+    }
+    let schema_filter = schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(db) = lookup_configured_database(&state, &source)? {
+        let engine = db.db_type.trim().to_ascii_lowercase();
+        match engine.as_str() {
+            "clickhouse" => {
+                let sql = match schema_filter.as_deref() {
+                    Some(sch) => {
+                        let (_, sch_part) = split_schema_parts(sch)?;
+                        format!(
+                            "SELECT database, name, engine, total_rows FROM system.tables \
+                             WHERE database = '{sch_part}' ORDER BY database, name LIMIT 500"
+                        )
+                    }
+                    None => "SELECT database, name, engine, total_rows FROM system.tables \
+                             WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
+                             ORDER BY database, name LIMIT 500"
+                        .to_string(),
+                };
+                let (_, rows) =
+                    clickhouse_http_json(&db, &sql, "introspect_source_tables").await?;
+                let mut schema_set = std::collections::BTreeSet::new();
+                let tables: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let sch = r.first().map(val_as_string).unwrap_or_default();
+                        let name = r.get(1).map(val_as_string).unwrap_or_default();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        if !sch.is_empty() {
+                            schema_set.insert(sch.clone());
+                        }
+                        Some(serde_json::json!({
+                            "schema": sch,
+                            "name": name,
+                            "full_name": if sch.is_empty() { name.clone() } else { format!("{sch}.{name}") },
+                            "table_type": r.get(2).map(val_as_string).filter(|s| !s.is_empty()),
+                            "row_count": r.get(3).and_then(val_as_u64),
+                        }))
+                    })
+                    .collect();
+                let schemas: Vec<String> = schema_set.into_iter().collect();
+                return Ok(serde_json::json!({
+                    "source": db.name,
+                    "engine": "clickhouse",
+                    "schemas": schemas,
+                    "tables": tables,
+                }));
+            }
+            "starrocks" | "doris" => {
+                let sql = match schema_filter.as_deref() {
+                    Some(sch) => {
+                        let (cat_opt, sch_part) = split_schema_parts(sch)?;
+                        match cat_opt {
+                            Some(cat) if cat != "default_catalog" => format!(
+                                "SELECT CONCAT('{cat}.', table_schema) AS table_schema, table_name, table_type, table_rows \
+                                 FROM {cat}.information_schema.tables WHERE table_schema = '{sch_part}' \
+                                 ORDER BY table_schema, table_name LIMIT 500"
+                            ),
+                            _ => format!(
+                                "SELECT table_schema, table_name, table_type, table_rows \
+                                 FROM information_schema.tables WHERE table_schema = '{sch_part}' \
+                                 ORDER BY table_schema, table_name LIMIT 500"
+                            ),
+                        }
+                    }
+                    None => "SELECT table_schema, table_name, table_type, table_rows \
+                             FROM information_schema.tables \
+                             WHERE table_schema NOT IN ('information_schema', 'mysql', '_statistics_') \
+                             ORDER BY table_schema, table_name LIMIT 500"
+                        .to_string(),
+                };
+                let (_, rows) = http_sql_query(&db, &sql, "introspect_source_tables").await?;
+                let mut schema_set = std::collections::BTreeSet::new();
+                let tables: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let sch = r.first().map(val_as_string).unwrap_or_default();
+                        let name = r.get(1).map(val_as_string).unwrap_or_default();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        if !sch.is_empty() {
+                            schema_set.insert(sch.clone());
+                        }
+                        Some(serde_json::json!({
+                            "schema": sch,
+                            "name": name,
+                            "full_name": if sch.is_empty() { name.clone() } else { format!("{sch}.{name}") },
+                            "table_type": r.get(2).map(val_as_string).filter(|s| !s.is_empty()),
+                            "row_count": r.get(3).and_then(val_as_u64),
+                        }))
+                    })
+                    .collect();
+                let schemas: Vec<String> = schema_set.into_iter().collect();
+                return Ok(serde_json::json!({
+                    "source": db.name,
+                    "engine": engine,
+                    "schemas": schemas,
+                    "tables": tables,
+                }));
+            }
+            "iceberg_rest" => {
+                let (client, base, prefix, bearer) =
+                    iceberg_rest_session(&db, "introspect_source_tables").await?;
+                let api = iceberg_prefix_base(&base, prefix.as_deref());
+                let mut ns_req = client.get(format!("{api}/namespaces"));
+                if let Some(tok) = bearer.as_deref() {
+                    ns_req = ns_req.bearer_auth(tok);
+                }
+                let ns_resp = ns_req
+                    .send()
+                    .await
+                    .map_err(|e| cmd_err("introspect_source_tables", format!("Iceberg namespaces failed: {e}")))?;
+                if !ns_resp.status().is_success() {
+                    let st = ns_resp.status();
+                    let detail = ns_resp.text().await.unwrap_or_default();
+                    return Err(cmd_err(
+                        "introspect_source_tables",
+                        format!("Iceberg REST namespaces HTTP {st}: {}", truncate(&detail, 200)),
+                    ));
+                }
+                let ns_json: serde_json::Value = ns_resp
+                    .json()
+                    .await
+                    .map_err(|e| cmd_err("introspect_source_tables", format!("invalid namespaces JSON: {e}")))?;
+                let ns_list = ns_json
+                    .get("namespaces")
+                    .and_then(|n| n.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+
+                let mut schemas: Vec<String> = Vec::new();
+                let mut tables: Vec<serde_json::Value> = Vec::new();
+
+                for entry in ns_list {
+                    let parts: Vec<String> = entry
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    let ns_label = parts.join(".");
+                    if let Some(filter) = schema_filter.as_deref() {
+                        if ns_label != filter {
+                            continue;
+                        }
+                    }
+                    schemas.push(ns_label.clone());
+                    let ns_encoded = parts.join("%1F");
+                    let mut tbl_req = client.get(format!("{api}/namespaces/{ns_encoded}/tables"));
+                    if let Some(tok) = bearer.as_deref() {
+                        tbl_req = tbl_req.bearer_auth(tok);
+                    }
+                    if let Ok(resp) = tbl_req.send().await {
+                        if resp.status().is_success() {
+                            if let Ok(tbl_json) = resp.json::<serde_json::Value>().await {
+                                if let Some(ids) =
+                                    tbl_json.get("identifiers").and_then(|v| v.as_array())
+                                {
+                                    for id in ids {
+                                        if let Some(name) =
+                                            id.get("name").and_then(|v| v.as_str())
+                                        {
+                                            tables.push(serde_json::json!({
+                                                "schema": ns_label,
+                                                "name": name,
+                                                "full_name": format!("{ns_label}.{name}"),
+                                                "table_type": "ICEBERG",
+                                                "row_count": serde_json::Value::Null,
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                return Ok(serde_json::json!({
+                    "source": db.name,
+                    "engine": "iceberg_rest",
+                    "schemas": schemas,
+                    "tables": tables,
+                }));
+            }
+            _ => {
+                // DuckDB or server-managed source delegates to control-plane `/catalog/tables`.
+            }
+        }
+    }
+
+    let mut pairs = vec![("datasource".to_string(), source)];
+    if let Some(sch) = schema_filter {
+        pairs.push(("schema".to_string(), sch));
+    }
+    let path = with_query("/catalog/tables", &pairs);
+    control_get(&state, &path).await
+}
+
+/// Inspect raw columns + types for a selected table.
+#[tauri::command]
+pub async fn introspect_table_columns(
+    state: State<'_, AppState>,
+    source_name: String,
+    schema: String,
+    table: String,
+) -> Result<serde_json::Value, String> {
+    let source = source_name.trim().to_string();
+    let table_trim = table.trim().to_string();
+    if source.is_empty() || !is_safe_ident_part(&table_trim) {
+        return Err(cmd_err(
+            "introspect_table_columns",
+            format!("invalid source or table '{table_trim}'"),
+        ));
+    }
+    let (cat_opt, sch_part) = split_schema_parts(&schema)?;
+
+    if let Some(db) = lookup_configured_database(&state, &source)? {
+        let engine = db.db_type.trim().to_ascii_lowercase();
+        match engine.as_str() {
+            "clickhouse" => {
+                let sql = format!(
+                    "SELECT name, type, '', is_in_primary_key = 1 OR is_in_sorting_key = 1 \
+                     FROM system.columns WHERE database = '{sch_part}' AND table = '{table_trim}' \
+                     ORDER BY position"
+                );
+                let (_, rows) =
+                    clickhouse_http_json(&db, &sql, "introspect_table_columns").await?;
+                let columns: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = r.first().map(val_as_string).unwrap_or_default();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let data_type = r
+                            .get(1)
+                            .map(val_as_string)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "String".to_string());
+                        let is_key = r
+                            .get(3)
+                            .and_then(|v| v.as_bool().or_else(|| val_as_u64(v).map(|n| n != 0)))
+                            .unwrap_or(false);
+                        Some(serde_json::json!({
+                            "name": name,
+                            "data_type": data_type,
+                            "nullable": data_type.starts_with("Nullable("),
+                            "is_key": is_key,
+                        }))
+                    })
+                    .collect();
+                return Ok(serde_json::json!({
+                    "source": db.name,
+                    "schema": schema.trim(),
+                    "table": table_trim,
+                    "full_name": format!("{}.{table_trim}", schema.trim()),
+                    "columns": columns,
+                }));
+            }
+            "starrocks" | "doris" => {
+                let sql = match cat_opt.as_deref() {
+                    Some(cat) if cat != "default_catalog" => format!(
+                        "SELECT column_name, data_type, is_nullable, column_key \
+                         FROM {cat}.information_schema.columns \
+                         WHERE table_schema = '{sch_part}' AND table_name = '{table_trim}' \
+                         ORDER BY ordinal_position"
+                    ),
+                    _ => format!(
+                        "SELECT column_name, data_type, is_nullable, column_key \
+                         FROM information_schema.columns \
+                         WHERE table_schema = '{sch_part}' AND table_name = '{table_trim}' \
+                         ORDER BY ordinal_position"
+                    ),
+                };
+                let (_, rows) = http_sql_query(&db, &sql, "introspect_table_columns").await?;
+                let columns: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = r.first().map(val_as_string).unwrap_or_default();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let data_type = r
+                            .get(1)
+                            .map(val_as_string)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "varchar".to_string());
+                        let nullable = r
+                            .get(2)
+                            .map(val_as_string)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("yes") || s.eq_ignore_ascii_case("true"));
+                        let is_key = !r
+                            .get(3)
+                            .map(val_as_string)
+                            .unwrap_or_default()
+                            .trim()
+                            .is_empty();
+                        Some(serde_json::json!({
+                            "name": name,
+                            "data_type": data_type,
+                            "nullable": nullable,
+                            "is_key": is_key,
+                        }))
+                    })
+                    .collect();
+                return Ok(serde_json::json!({
+                    "source": db.name,
+                    "schema": schema.trim(),
+                    "table": table_trim,
+                    "full_name": format!("{}.{table_trim}", schema.trim()),
+                    "columns": columns,
+                }));
+            }
+            "iceberg_rest" => {
+                let (client, base, prefix, bearer) =
+                    iceberg_rest_session(&db, "introspect_table_columns").await?;
+                let api = iceberg_prefix_base(&base, prefix.as_deref());
+                let ns_encoded = schema.trim().replace('.', "%1F");
+                let mut req =
+                    client.get(format!("{api}/namespaces/{ns_encoded}/tables/{table_trim}"));
+                if let Some(tok) = bearer.as_deref() {
+                    req = req.bearer_auth(tok);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| cmd_err("introspect_table_columns", format!("Iceberg loadTable failed: {e}")))?;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let detail = resp.text().await.unwrap_or_default();
+                    return Err(cmd_err(
+                        "introspect_table_columns",
+                        format!("Iceberg REST table HTTP {st}: {}", truncate(&detail, 200)),
+                    ));
+                }
+                let tbl: serde_json::Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| cmd_err("introspect_table_columns", format!("invalid table metadata: {e}")))?;
+                let meta = tbl.get("metadata").unwrap_or(&tbl);
+                let current_id = meta.get("current-schema-id").and_then(|v| v.as_i64());
+                let schemas_arr = meta
+                    .get("schemas")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let active_schema = schemas_arr
+                    .iter()
+                    .find(|s| s.get("schema-id").and_then(|id| id.as_i64()) == current_id)
+                    .or_else(|| schemas_arr.last());
+                let fields = active_schema
+                    .and_then(|s| s.get("fields"))
+                    .and_then(|f| f.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let columns: Vec<serde_json::Value> = fields
+                    .iter()
+                    .filter_map(|f| {
+                        let name = f.get("name").and_then(|v| v.as_str())?;
+                        let data_type = f
+                            .get("type")
+                            .map(iceberg_type_label)
+                            .unwrap_or_else(|| "string".to_string());
+                        let required = f.get("required").and_then(|v| v.as_bool()).unwrap_or(false);
+                        Some(serde_json::json!({
+                            "name": name,
+                            "data_type": data_type,
+                            "nullable": !required,
+                            "is_key": false,
+                        }))
+                    })
+                    .collect();
+                return Ok(serde_json::json!({
+                    "source": db.name,
+                    "schema": schema.trim(),
+                    "table": table_trim,
+                    "full_name": format!("{}.{table_trim}", schema.trim()),
+                    "columns": columns,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let path = with_query(
+        "/catalog/columns",
+        &[
+            ("datasource".to_string(), source),
+            ("schema".to_string(), schema.trim().to_string()),
+            ("table".to_string(), table_trim),
+        ],
+    );
+    control_get(&state, &path).await
+}
+
+/// Fetch a bounded sample of rows (`LIMIT 1..=25`) from a raw source table.
+#[tauri::command]
+pub async fn preview_source_table(
+    state: State<'_, AppState>,
+    source_name: String,
+    schema: String,
+    table: String,
+    limit: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let source = source_name.trim().to_string();
+    let table_trim = table.trim().to_string();
+    let cap = limit.unwrap_or(5).clamp(1, 25);
+    if source.is_empty() || !is_safe_ident_part(&table_trim) {
+        return Err(cmd_err(
+            "preview_source_table",
+            format!("invalid source or table '{table_trim}'"),
+        ));
+    }
+    let (cat_opt, sch_part) = split_schema_parts(&schema)?;
+    let qualified = match cat_opt.as_deref() {
+        Some(cat) => format!("{cat}.{sch_part}.{table_trim}"),
+        None => format!("{sch_part}.{table_trim}"),
+    };
+
+    if let Some(db) = lookup_configured_database(&state, &source)? {
+        let engine = db.db_type.trim().to_ascii_lowercase();
+        match engine.as_str() {
+            "clickhouse" => {
+                let sql = format!("SELECT * FROM {qualified} LIMIT {cap}");
+                let (meta, rows) = clickhouse_http_json(&db, &sql, "preview_source_table").await?;
+                let columns: Vec<serde_json::Value> = meta
+                    .into_iter()
+                    .map(|(name, ty)| serde_json::json!({ "name": name, "type": ty }))
+                    .collect();
+                let row_count = rows.len();
+                return Ok(serde_json::json!({
+                    "source": db.name,
+                    "schema": schema.trim(),
+                    "table": table_trim,
+                    "full_name": qualified,
+                    "columns": columns,
+                    "rows": rows,
+                    "row_count": row_count,
+                }));
+            }
+            "starrocks" | "doris" => {
+                let sql = format!("SELECT * FROM {qualified} LIMIT {cap}");
+                let (meta, rows) = http_sql_query(&db, &sql, "preview_source_table").await?;
+                let columns: Vec<serde_json::Value> = meta
+                    .into_iter()
+                    .map(|(name, ty)| serde_json::json!({ "name": name, "type": ty }))
+                    .collect();
+                let row_count = rows.len();
+                return Ok(serde_json::json!({
+                    "source": db.name,
+                    "schema": schema.trim(),
+                    "table": table_trim,
+                    "full_name": qualified,
+                    "columns": columns,
+                    "rows": rows,
+                    "row_count": row_count,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let path = with_query(
+        "/catalog/preview",
+        &[
+            ("datasource".to_string(), source),
+            ("schema".to_string(), schema.trim().to_string()),
+            ("table".to_string(), table_trim),
+            ("limit".to_string(), cap.to_string()),
+        ],
+    );
+    control_get(&state, &path).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -551,6 +551,58 @@ get_server_settings: {
     ],
   },
 
+  // --- raw catalog introspection (Cube Wizard) ------------------------------
+  list_datasources: {
+    datasources: [
+      { name: 'clickhouse_prod', dialect: 'clickhouse', database: 'foodmart', is_lakehouse: false },
+      { name: 'duckdb_iceberg', dialect: 'duckdb', database: 'rustfs_catalog.sales', is_lakehouse: true },
+    ],
+    count: 2,
+  },
+  introspect_source_tables: {
+    source: 'ClickHouse Dev',
+    engine: 'clickhouse',
+    schemas: ['foodmart'],
+    tables: [
+      { schema: 'foodmart', name: 'sales_fact_1997', full_name: 'foodmart.sales_fact_1997', table_type: 'MergeTree', row_count: 86837 },
+      { schema: 'foodmart', name: 'product', full_name: 'foodmart.product', table_type: 'MergeTree', row_count: 1560 },
+      { schema: 'foodmart', name: 'store', full_name: 'foodmart.store', table_type: 'MergeTree', row_count: 24 },
+      { schema: 'foodmart', name: 'time_by_day', full_name: 'foodmart.time_by_day', table_type: 'MergeTree', row_count: 730 },
+    ],
+  },
+  introspect_table_columns: {
+    source: 'ClickHouse Dev',
+    schema: 'foodmart',
+    table: 'sales_fact_1997',
+    full_name: 'foodmart.sales_fact_1997',
+    columns: [
+      { name: 'product_id', data_type: 'Int32', nullable: false, is_key: true },
+      { name: 'time_id', data_type: 'Int32', nullable: false, is_key: true },
+      { name: 'store_id', data_type: 'Int32', nullable: false, is_key: true },
+      { name: 'store_sales', data_type: 'Decimal(10, 4)', nullable: false, is_key: false },
+      { name: 'store_cost', data_type: 'Decimal(10, 4)', nullable: false, is_key: false },
+      { name: 'unit_sales', data_type: 'Decimal(10, 4)', nullable: false, is_key: false },
+    ],
+  },
+  preview_source_table: {
+    source: 'ClickHouse Dev',
+    schema: 'foodmart',
+    table: 'sales_fact_1997',
+    full_name: 'foodmart.sales_fact_1997',
+    columns: [
+      { name: 'product_id', type: 'Int32' },
+      { name: 'time_id', type: 'Int32' },
+      { name: 'store_id', type: 'Int32' },
+      { name: 'store_sales', type: 'Decimal(10, 4)' },
+      { name: 'unit_sales', type: 'Decimal(10, 4)' },
+    ],
+    rows: [
+      [337, 371, 2, 14.2, 4],
+      [1512, 371, 2, 6.45, 3],
+    ],
+    row_count: 2,
+  },
+
   // Recorded even though no test asserts on its value: the logging wrapper
   // calls this command for every IPC failure, and journey tests assert on the
   // resulting call rather than on a returned payload.

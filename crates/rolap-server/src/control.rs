@@ -70,6 +70,9 @@ pub fn router(state: ControlState) -> Router {
         .route("/cache/invalidate", post(cache_invalidate))
         .route("/catalogs", get(list_catalogs))
         .route("/datasources", get(list_datasources))
+        .route("/catalog/tables", get(list_catalog_tables))
+        .route("/catalog/columns", get(list_catalog_columns))
+        .route("/catalog/preview", get(preview_catalog_table))
         .route("/semantic/query", post(semantic_query))
         .with_state(state)
 }
@@ -308,6 +311,7 @@ pub const CAPABILITIES: &[&str] = &[
     "cache.manage",
     "catalogs.list",
     "datasources.list",
+    "catalog.introspect",
     "semantic.query",
 ];
 
@@ -723,6 +727,359 @@ async fn list_datasources(State(state): State<ControlState>, headers: HeaderMap)
         return *r;
     }
     Json(datasources_payload(&state.app)).into_response()
+}
+
+fn is_safe_catalog_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !s.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn split_catalog_schema(raw: &str) -> Result<(Option<&str>, &str), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("schema must not be empty".to_string());
+    }
+    let mut parts = trimmed.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(schema), None, None) if is_safe_catalog_part(schema) => Ok((None, schema)),
+        (Some(catalog), Some(schema), None)
+            if is_safe_catalog_part(catalog) && is_safe_catalog_part(schema) =>
+        {
+            Ok((Some(catalog), schema))
+        }
+        _ => Err(format!("invalid schema identifier: '{trimmed}'")),
+    }
+}
+
+fn quote_ident_path(parts: &[&str]) -> String {
+    parts.join(".")
+}
+
+fn json_cell_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn json_cell_to_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// `GET /catalog/tables?datasource=&schema=` — inspect raw tables on a connected datasource.
+async fn list_catalog_tables(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let datasource = params
+        .get("datasource")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let schema_filter = params
+        .get("schema")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let parsed_schema = match schema_filter {
+        Some(raw) => match split_catalog_schema(raw) {
+            Ok(parts) => Some(parts),
+            Err(msg) => return bad_request(msg),
+        },
+        None => None,
+    };
+
+    let connector = state.app.connector_for_datasource(datasource);
+    let engine = connector.name().to_string();
+
+    let sql = match engine.as_str() {
+        "starrocks" | "doris" => match parsed_schema {
+            Some((Some(cat), sch)) if cat != "default_catalog" => format!(
+                "SELECT CONCAT('{cat}.', table_schema) AS schema_name, table_name, table_type, table_rows \
+                 FROM {cat}.information_schema.tables \
+                 WHERE table_schema = '{sch}' \
+                 ORDER BY table_schema, table_name LIMIT 500"
+            ),
+            Some((_, sch)) => format!(
+                "SELECT table_schema AS schema_name, table_name, table_type, table_rows \
+                 FROM information_schema.tables \
+                 WHERE table_schema = '{sch}' \
+                 ORDER BY table_schema, table_name LIMIT 500"
+            ),
+            None => "SELECT table_schema AS schema_name, table_name, table_type, table_rows \
+                     FROM information_schema.tables \
+                     WHERE table_schema NOT IN ('information_schema', 'mysql', '_statistics_') \
+                     ORDER BY table_schema, table_name LIMIT 500"
+                .to_string(),
+        },
+        "duckdb" => {
+            let filter_clause = match parsed_schema {
+                Some((Some(cat), sch)) => {
+                    format!(" AND database_name = '{cat}' AND schema_name = '{sch}'")
+                }
+                Some((None, sch)) => format!(" AND schema_name = '{sch}'"),
+                None => String::new(),
+            };
+            format!(
+                "SELECT CASE WHEN database_name IS NOT NULL AND database_name != 'memory' \
+                 THEN database_name || '.' || schema_name ELSE schema_name END AS schema_name, \
+                 table_name, CASE WHEN temporary THEN 'TEMPORARY' ELSE 'BASE TABLE' END AS table_type, \
+                 estimated_size \
+                 FROM duckdb_tables() \
+                 WHERE schema_name NOT IN ('information_schema', 'pg_catalog'){filter_clause} \
+                 ORDER BY schema_name, table_name LIMIT 500"
+            )
+        }
+        _ => match parsed_schema {
+            Some((_, sch)) => format!(
+                "SELECT database AS schema_name, name AS table_name, engine AS table_type, total_rows \
+                 FROM system.tables \
+                 WHERE database = '{sch}' \
+                 ORDER BY database, name LIMIT 500"
+            ),
+            None => "SELECT database AS schema_name, name AS table_name, engine AS table_type, total_rows \
+                     FROM system.tables \
+                     WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
+                     ORDER BY database, name LIMIT 500"
+                .to_string(),
+        },
+    };
+
+    match connector.execute(&sql).await {
+        Ok(batches) => {
+            let (_, rows) = batches_to_table(&batches, Some(500));
+            let mut schema_set = std::collections::BTreeSet::new();
+            let tables: Vec<Value> = rows
+                .into_iter()
+                .filter_map(|row| {
+                    let sch = row.first().map(json_cell_to_string).unwrap_or_default();
+                    let name = row.get(1).map(json_cell_to_string).unwrap_or_default();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    if !sch.is_empty() {
+                        schema_set.insert(sch.clone());
+                    }
+                    let full_name = if sch.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{sch}.{name}")
+                    };
+                    let table_type = row
+                        .get(2)
+                        .map(json_cell_to_string)
+                        .filter(|s| !s.is_empty());
+                    let row_count = row.get(3).and_then(json_cell_to_u64);
+                    Some(json!({
+                        "schema": sch,
+                        "name": name,
+                        "full_name": full_name,
+                        "table_type": table_type,
+                        "row_count": row_count,
+                    }))
+                })
+                .collect();
+            let schemas: Vec<String> = schema_set.into_iter().collect();
+            Json(json!({
+                "source": datasource.unwrap_or(&engine),
+                "engine": engine,
+                "schemas": schemas,
+                "tables": tables,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("failed to list tables: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /catalog/columns?datasource=&schema=&table=` — inspect columns for a raw table.
+async fn list_catalog_columns(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let datasource = params
+        .get("datasource")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let schema_raw = params.get("schema").map(String::as_str).unwrap_or("");
+    let table_raw = params.get("table").map(String::as_str).unwrap_or("").trim();
+
+    let (cat_opt, sch) = match split_catalog_schema(schema_raw) {
+        Ok(parts) => parts,
+        Err(msg) => return bad_request(msg),
+    };
+    if !is_safe_catalog_part(table_raw) {
+        return bad_request(format!("invalid table identifier: '{table_raw}'"));
+    }
+
+    let connector = state.app.connector_for_datasource(datasource);
+    let engine = connector.name().to_string();
+
+    let sql = match engine.as_str() {
+        "starrocks" | "doris" => match cat_opt {
+            Some(cat) if cat != "default_catalog" => format!(
+                "SELECT column_name, data_type, is_nullable, column_key \
+                 FROM {cat}.information_schema.columns \
+                 WHERE table_schema = '{sch}' AND table_name = '{table_raw}' \
+                 ORDER BY ordinal_position"
+            ),
+            _ => format!(
+                "SELECT column_name, data_type, is_nullable, column_key \
+                 FROM information_schema.columns \
+                 WHERE table_schema = '{sch}' AND table_name = '{table_raw}' \
+                 ORDER BY ordinal_position"
+            ),
+        },
+        "duckdb" => match cat_opt {
+            Some(cat) => format!(
+                "SELECT column_name, data_type, is_nullable, '' AS column_key \
+                 FROM duckdb_columns() \
+                 WHERE database_name = '{cat}' AND schema_name = '{sch}' AND table_name = '{table_raw}' \
+                 ORDER BY column_index"
+            ),
+            None => format!(
+                "SELECT column_name, data_type, is_nullable, '' AS column_key \
+                 FROM duckdb_columns() \
+                 WHERE schema_name = '{sch}' AND table_name = '{table_raw}' \
+                 ORDER BY column_index"
+            ),
+        },
+        _ => format!(
+            "SELECT name AS column_name, type AS data_type, '' AS is_nullable, \
+             CASE WHEN is_in_primary_key = 1 OR is_in_sorting_key = 1 THEN 'PRI' ELSE '' END AS column_key \
+             FROM system.columns \
+             WHERE database = '{sch}' AND table = '{table_raw}' \
+             ORDER BY position"
+        ),
+    };
+
+    match connector.execute(&sql).await {
+        Ok(batches) => {
+            let (_, rows) = batches_to_table(&batches, Some(500));
+            let columns: Vec<Value> = rows
+                .into_iter()
+                .filter_map(|row| {
+                    let name = row.first().map(json_cell_to_string).unwrap_or_default();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let data_type = row
+                        .get(1)
+                        .map(json_cell_to_string)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let nullable_str = row.get(2).map(json_cell_to_string).unwrap_or_default();
+                    let nullable = nullable_str.eq_ignore_ascii_case("yes")
+                        || nullable_str.eq_ignore_ascii_case("true")
+                        || data_type.starts_with("Nullable(");
+                    let key_str = row.get(3).map(json_cell_to_string).unwrap_or_default();
+                    let is_key = !key_str.trim().is_empty();
+                    Some(json!({
+                        "name": name,
+                        "data_type": data_type,
+                        "nullable": nullable,
+                        "is_key": is_key,
+                    }))
+                })
+                .collect();
+            let full_name = format!("{}.{table_raw}", schema_raw.trim());
+            Json(json!({
+                "source": datasource.unwrap_or(&engine),
+                "schema": schema_raw.trim(),
+                "table": table_raw,
+                "full_name": full_name,
+                "columns": columns,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("failed to inspect columns: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /catalog/preview?datasource=&schema=&table=&limit=` — fetch a bounded sample of rows.
+async fn preview_catalog_table(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let datasource = params
+        .get("datasource")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let schema_raw = params.get("schema").map(String::as_str).unwrap_or("");
+    let table_raw = params.get("table").map(String::as_str).unwrap_or("").trim();
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(5)
+        .clamp(1, 25);
+
+    let (cat_opt, sch) = match split_catalog_schema(schema_raw) {
+        Ok(parts) => parts,
+        Err(msg) => return bad_request(msg),
+    };
+    if !is_safe_catalog_part(table_raw) {
+        return bad_request(format!("invalid table identifier: '{table_raw}'"));
+    }
+
+    let qualified = match cat_opt {
+        Some(cat) => quote_ident_path(&[cat, sch, table_raw]),
+        None => quote_ident_path(&[sch, table_raw]),
+    };
+
+    let connector = state.app.connector_for_datasource(datasource);
+    let sql = format!("SELECT * FROM {qualified} LIMIT {limit}");
+    match connector.execute(&sql).await {
+        Ok(batches) => {
+            let (columns, rows) = batches_to_table(&batches, Some(limit));
+            let row_count = rows.len();
+            Json(json!({
+                "source": datasource.unwrap_or(connector.name()),
+                "schema": schema_raw.trim(),
+                "table": table_raw,
+                "full_name": qualified,
+                "columns": columns,
+                "rows": rows,
+                "row_count": row_count,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("failed to preview table {qualified}: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -1870,6 +2227,7 @@ mod tests {
                 "cache.manage",
                 "catalogs.list",
                 "datasources.list",
+                "catalog.introspect",
                 "semantic.query",
             ],
             "capabilities must match the routes in `router` exactly"

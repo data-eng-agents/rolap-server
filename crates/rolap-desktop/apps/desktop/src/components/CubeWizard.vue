@@ -8,6 +8,7 @@ import {
   Box,
   Check,
   CheckCircle,
+  Code2,
   Columns3,
   Copy,
   Database,
@@ -42,6 +43,7 @@ import {
   humanizeIdentifier,
   inferTimePart,
   parseManualColumns,
+  parseSqlSelectToDraft,
   suggestCubeName,
   suggestJoinColumns,
   suggestLevelsFromColumns,
@@ -55,7 +57,9 @@ import {
   type WizardCubeDraft,
   type WizardDimensionDraft,
 } from '@/lib/cubeWizard'
+import { dispatchClientEvent } from '@/lib/eventDispatcher'
 import { invoke, isTauriRuntime } from '@/lib/tauri'
+import { useLogger } from '@/composables/useLogger'
 import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
 
 const props = defineProps<{
@@ -70,6 +74,7 @@ const emit = defineEmits<{
 
 const toast = useToast()
 const schemaStore = useSchemaStore()
+const wizardLog = useLogger('CubeWizard')
 
 // --- Left Pane: Sources, Tables, Columns, Sample Preview -------------------
 const sources = ref<SourceSummary[]>([])
@@ -103,6 +108,12 @@ const manualColumnsInput = ref(
   'order_id:BIGINT\ncustomer_id:BIGINT\nproduct_id:BIGINT\norder_ts:TIMESTAMP\nline_total:DECIMAL(12,2)',
 )
 
+const showSqlImport = ref(false)
+const sqlImportText = ref(
+  'SELECT\n  p.category,\n  f.sales_channel,\n  SUM(f.net_amount) AS revenue,\n  COUNT(DISTINCT f.order_id) AS orders\nFROM sales.orders f\nLEFT JOIN sales.dim_product p ON f.product_id = p.id\nGROUP BY p.category, f.sales_channel',
+)
+const sqlImportWarnings = ref<string[]>([])
+
 // --- Right Pane: 4-Step Cube Designer -------------------------------------
 type WizardStep = 1 | 2 | 3 | 4
 const currentStep = ref<WizardStep>(1)
@@ -124,6 +135,45 @@ const draft = reactive<WizardCubeDraft>({
   measures: [],
   dimensions: [],
 })
+
+const importSqlSelect = () => {
+  try {
+    const res = parseSqlSelectToDraft(sqlImportText.value, {
+      datasource: selectedSource.value || draft.datasource || 'default',
+    })
+    draft.name = res.draft.name
+    draft.description = res.draft.description
+    draft.datasource = res.draft.datasource
+    draft.factTable = res.draft.factTable
+    draft.grain = res.draft.grain
+    draft.defaultMeasure = res.draft.defaultMeasure
+    if (!filePathEdited.value) {
+      draft.filePath = res.draft.filePath
+    }
+    draft.measures = res.draft.measures
+    draft.dimensions = res.draft.dimensions
+    sqlImportWarnings.value = res.warnings
+    showSqlImport.value = false
+    currentStep.value = 2
+    dispatchClientEvent({
+      eventType: 'sql_view_imported',
+      category: 'wizard',
+      target: draft.name,
+      detail: `Imported SQL SELECT over ${draft.factTable}: ${draft.measures.length} measures, ${draft.dimensions.length} dimensions`,
+    })
+    toast.success(`Imported '${draft.name}' from SQL SELECT`)
+  } catch (e: any) {
+    const msg = typeof e === 'string' ? e : e?.message || 'Failed to parse SQL SELECT'
+    dispatchClientEvent({
+      eventType: 'sql_view_imported',
+      status: 'error',
+      category: 'wizard',
+      target: 'sql_import',
+      detail: msg,
+    })
+    toast.error(msg)
+  }
+}
 
 const uid = (prefix: string) =>
   `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
@@ -303,6 +353,12 @@ const loadTables = async (sourceName: string) => {
   tablesLoading.value = true
   selectedTable.value = null
   schemasList.value = []
+  const startedAt = Date.now()
+  wizardLog.emit('metadata:load-started', {
+    source: sourceName,
+    target: 'tables',
+    schema: schemaFilter.value || undefined,
+  })
   try {
     const res = await invoke<{
       source?: string
@@ -315,12 +371,24 @@ const loadTables = async (sourceName: string) => {
     })
     schemasList.value = res.schemas ?? []
     tables.value = res.tables ?? []
+    wizardLog.emit('metadata:loaded', {
+      source: sourceName,
+      target: 'tables',
+      itemCount: tables.value.length,
+      elapsedMs: Date.now() - startedAt,
+    })
     if (tables.value.length > 0) {
       await inspectTable(tables.value[0])
     }
   } catch (e: any) {
     tables.value = []
-    tablesError.value = typeof e === 'string' ? e : e?.message || 'Could not list source tables'
+    const errMsg = typeof e === 'string' && e ? e : e?.message || 'Could not list source tables'
+    tablesError.value = errMsg
+    wizardLog.emit(
+      'metadata:load-failed',
+      { source: sourceName, target: 'tables', message: errMsg },
+      { skipClientDispatcher: true },
+    )
   } finally {
     tablesLoading.value = false
   }
@@ -769,16 +837,77 @@ watch(
               Browse live database tables, columns, and sample rows while defining measures, dimensions, and joins for a new semantic cube.
             </DialogDescription>
           </div>
-          <DialogClose as-child>
+          <div class="flex items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="toggle-sql-import"
+              class="h-7 px-2.5 text-xs whitespace-nowrap shrink-0"
+              @click="showSqlImport = !showSqlImport"
+            >
+              <Code2 class="mr-1 h-3.5 w-3.5" />
+              Import SQL SELECT
+            </Button>
+            <DialogClose as-child>
+              <button
+                type="button"
+                class="rounded p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                aria-label="Close Cube Wizard"
+              >
+                <X class="h-4 w-4" />
+              </button>
+            </DialogClose>
+          </div>
+        </header>
+
+        <!-- Optional SQL SELECT Importer Banner -->
+        <div
+          v-if="showSqlImport"
+          data-testid="sql-import-panel"
+          class="shrink-0 space-y-2 border-b border-border bg-surface px-5 py-3"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-foreground">
+              Import Cube from SQL SELECT (fact + JOIN + SUM/COUNT/AVG/MIN/MAX)
+            </span>
             <button
               type="button"
-              class="rounded p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              aria-label="Close Cube Wizard"
+              class="text-xs text-muted-foreground hover:text-foreground"
+              @click="showSqlImport = false"
             >
-              <X class="h-4 w-4" />
+              Close
             </button>
-          </DialogClose>
-        </header>
+          </div>
+          <textarea
+            v-model="sqlImportText"
+            rows="4"
+            data-testid="sql-import-textarea"
+            aria-label="SQL SELECT definition"
+            class="w-full rounded-md border border-input bg-background p-2 font-mono text-xs text-foreground outline-none focus:ring-1 focus:ring-ring"
+          />
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] text-muted-foreground">
+              Extracts fact table, dimension joins, levels, and aggregated measures cleanly into Steps 1–4.
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="run-sql-import"
+              class="h-7 text-xs whitespace-nowrap shrink-0"
+              @click="importSqlSelect"
+            >
+              Parse SQL into Cube Draft
+            </Button>
+          </div>
+        </div>
+        <div
+          v-else-if="sqlImportWarnings.length > 0"
+          class="shrink-0 flex items-center justify-between gap-2 border-b border-warning/30 bg-warning/10 px-5 py-1.5 text-xs text-warning"
+        >
+          <span>{{ sqlImportWarnings.join(' · ') }}</span>
+          <button type="button" class="underline" @click="sqlImportWarnings = []">Dismiss</button>
+        </div>
 
         <!-- Split Workspace -->
         <div class="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-12">
@@ -1435,6 +1564,59 @@ watch(
                         class="h-7 font-mono text-xs"
                       />
                     </div>
+
+                    <!-- OLAP Shorthand Controls -->
+                    <div class="grid grid-cols-2 gap-2 rounded bg-surface p-2 sm:grid-cols-6">
+                      <label class="space-y-0.5">
+                        <span class="text-[10px] text-muted-foreground">Folder</span>
+                        <Input
+                          v-model="m.folder"
+                          placeholder="e.g. Revenue"
+                          class="h-6 text-[11px]"
+                        />
+                      </label>
+                      <label class="space-y-0.5">
+                        <span class="text-[10px] text-muted-foreground">Offset</span>
+                        <Input
+                          v-model="m.offset"
+                          placeholder="-1 year"
+                          class="h-6 font-mono text-[11px]"
+                        />
+                      </label>
+                      <label class="space-y-0.5">
+                        <span class="text-[10px] text-muted-foreground">Offset Key</span>
+                        <Input
+                          v-model="m.offsetKey"
+                          placeholder="py_date_id"
+                          class="h-6 font-mono text-[11px]"
+                        />
+                      </label>
+                      <label class="space-y-0.5">
+                        <span class="text-[10px] text-muted-foreground">Semi-Additive</span>
+                        <select
+                          v-model="m.semiAdditive"
+                          class="h-6 w-full rounded-md border border-input bg-background px-1.5 text-[11px] text-foreground outline-none"
+                        >
+                          <option value="">None</option>
+                          <option value="last_non_empty">last_non_empty</option>
+                          <option value="last_period_day">last_period_day</option>
+                          <option value="first_non_empty">first_non_empty</option>
+                        </select>
+                      </label>
+                      <label class="space-y-0.5">
+                        <span class="text-[10px] text-muted-foreground">Exclude Dims</span>
+                        <Input
+                          :model-value="(m.excludeDimensions ?? []).join(', ')"
+                          @update:model-value="(v) => { m.excludeDimensions = String(v).split(',').map((s) => s.trim()).filter(Boolean) }"
+                          placeholder="Dim, Dim.Lvl"
+                          class="h-6 font-mono text-[11px]"
+                        />
+                      </label>
+                      <label class="flex items-end pb-1 gap-1.5 text-[11px] text-muted-foreground">
+                        <input type="checkbox" v-model="m.hidden" class="accent-primary" />
+                        Hidden helper
+                      </label>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1483,6 +1665,17 @@ watch(
                         <input type="checkbox" v-model="dim.degenerate" class="accent-primary" />
                         Degenerate (no join)
                       </label>
+                      <label class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <input type="checkbox" v-model="dim.isCalendar" class="accent-primary" />
+                        Calendar
+                      </label>
+                      <Input
+                        v-if="dim.isCalendar"
+                        v-model="dim.pyDayColumn"
+                        placeholder="py_day_column"
+                        class="h-7 w-28 font-mono text-[11px]"
+                        title="Optional prior-year 1:1 calendar key column"
+                      />
                       <button
                         type="button"
                         @click="removeDimension(dim.id)"

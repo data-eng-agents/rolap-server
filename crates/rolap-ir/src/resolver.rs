@@ -11,7 +11,9 @@
 
 use std::collections::HashSet;
 
-use rolap_mdx::ast::{FromClause, SelectStatement, SetExpression, TupleMember, WithItem};
+use rolap_mdx::ast::{
+    FromClause, MdxStatement, SelectStatement, SetExpression, TupleMember, WithItem,
+};
 use rolap_mdx::error::Span;
 use rolap_semantic::rbac::Access;
 use rolap_semantic::{Cube, SemanticModel};
@@ -30,6 +32,27 @@ impl<'a> Resolver<'a> {
         Self { model }
     }
 
+    /// Resolve either a `SELECT` or `DRILLTHROUGH [MAXROWS N] SELECT ...`
+    /// statement for `role`, preserving the `ADR-0001` outermost security
+    /// filter invariant on both paths.
+    pub fn resolve_statement(
+        &self,
+        stmt: &MdxStatement,
+        role: Option<&str>,
+    ) -> Result<OlapIr, ResolverError> {
+        match stmt {
+            MdxStatement::Select(select) => self.resolve(select, role),
+            MdxStatement::Drillthrough(dt) => {
+                let (cube, inner) = self.resolve_select_unfiltered(&dt.select, role)?;
+                let tree = OlapIr::Drillthrough {
+                    source: Box::new(inner),
+                    max_rows: dt.max_rows,
+                };
+                self.wrap_security(cube, &dt.select, tree, role)
+            }
+        }
+    }
+
     /// Resolve a parsed query for `role` (`None` = unspecified → no filter;
     /// Phase 3 auth always supplies a role).
     ///
@@ -41,6 +64,15 @@ impl<'a> Resolver<'a> {
         ast: &SelectStatement,
         role: Option<&str>,
     ) -> Result<OlapIr, ResolverError> {
+        let (cube, tree) = self.resolve_select_unfiltered(ast, role)?;
+        self.wrap_security(cube, ast, tree, role)
+    }
+
+    fn resolve_select_unfiltered<'c>(
+        &'c self,
+        ast: &'c SelectStatement,
+        role: Option<&str>,
+    ) -> Result<(&'c Cube, OlapIr), ResolverError> {
         let cube = self.resolve_cube(ast)?;
         let calc_names = collect_calculated(&ast.with_clause);
 
@@ -87,6 +119,16 @@ impl<'a> Resolver<'a> {
             };
         }
 
+        Ok((cube, tree))
+    }
+
+    fn wrap_security(
+        &self,
+        cube: &Cube,
+        ast: &SelectStatement,
+        tree: OlapIr,
+        role: Option<&str>,
+    ) -> Result<OlapIr, ResolverError> {
         match role {
             None => Ok(tree),
             Some(r) => match cube.access(r) {

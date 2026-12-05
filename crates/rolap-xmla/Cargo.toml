@@ -8,6 +8,7 @@ description = "XMLA/SOAP compatibility layer: axum HTTP endpoint, Discover/Execu
 [dependencies]
 thiserror = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

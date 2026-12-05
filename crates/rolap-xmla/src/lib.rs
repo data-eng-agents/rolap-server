@@ -15,5 +15,8 @@ pub mod sqlheader;
 
 pub use cellset::{materialize, Axis, Cellset, CellsetError, Member};
 pub use discover::{rowset, DiscoverError, SUPPORTED};
-pub use execute::{encode_result, run_mdx, ExecuteError, QueryResult};
+pub use execute::{
+    batches_to_tabular, encode_result, encode_tabular_rowset, run_drillthrough_with_limits,
+    run_mdx, ExecuteError, QueryResult, TabularResult,
+};
 pub use routes::{router, AppState};

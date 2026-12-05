@@ -1,0 +1,32 @@
+[package]
+name = "rolap-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Governed Model Context Protocol (MCP) server exposing read-only semantic cube tools (list_cubes, describe_cube, query_cube, drillthrough_cube) with ADR-0001 RLS enforcement and Central Event Dispatcher auditing."
+
+[[bin]]
+name = "rolap-mcp-stdio"
+path = "src/bin/rolap_mcp_stdio.rs"
+
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { workspace = true }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+rolap-semantic = { path = "../rolap-semantic" }
+rolap-mdx = { path = "../rolap-mdx" }
+rolap-ir = { path = "../rolap-ir" }
+rolap-sql = { path = "../rolap-sql" }
+rolap-connector = { path = "../rolap-connector" }
+rolap-governor = { path = "../rolap-governor" }
+rolap-xmla = { path = "../rolap-xmla" }
+rolap-audit = { path = "../rolap-audit", default-features = false }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+arrow = { workspace = true }

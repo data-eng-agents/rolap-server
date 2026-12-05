@@ -115,6 +115,10 @@ pub fn run() {
             commands::audit::cancel_running_query,
             commands::audit::get_cache_stats,
             commands::audit::invalidate_cache,
+            commands::audit::semantic_drillthrough,
+            commands::audit::create_pivot_report,
+            commands::audit::get_pivot_report,
+            commands::audit::list_pivot_reports,
             commands::server_logs::list_server_log_files,
             commands::server_logs::read_server_logs,
         ])

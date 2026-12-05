@@ -25,27 +25,67 @@ export interface CubeTreeNode {
   children: CubeTreeNode[]
 }
 
+export interface CubeExplorerOptions {
+  includeHidden?: boolean
+}
+
+function buildMeasureNode(cube: CubeMeta, cubeKey: string, m: CubeMeta['measures'][number], mi: number): CubeTreeNode {
+  const subtitleParts: string[] = []
+  if (m.aggregation) subtitleParts.push(m.aggregation)
+  if (m.column) subtitleParts.push(m.column)
+  if (m.offset) subtitleParts.push(m.offset)
+  if (m.semi_additive) subtitleParts.push(m.semi_additive)
+  if (m.hidden) subtitleParts.push('hidden')
+  return {
+    id: `${cubeKey}:m:${mi}:${m.name}`,
+    kind: 'measure',
+    label: m.name,
+    subtitle: subtitleParts.join(' · ') || undefined,
+    mdxSnippet: formatMeasureMdx(m.name),
+    cubeName: cube.name,
+    children: [],
+  }
+}
+
 /**
  * Project semantic cube definitions into a hierarchical Cube Explorer tree:
- * Cube -> [Measures section -> Measures, Dimensions section -> Dimensions -> Hierarchies -> Levels].
+ * Cube -> [Measures section (-> Folder subsections) -> Measures, Dimensions section -> Dimensions -> Hierarchies -> Levels].
  */
-export function buildCubeExplorerTree(cubes: CubeMeta[]): CubeTreeNode[] {
+export function buildCubeExplorerTree(
+  cubes: CubeMeta[],
+  options: CubeExplorerOptions = {},
+): CubeTreeNode[] {
+  const includeHidden = options.includeHidden === true
   return cubes.map((cube, ci) => {
     const cubeKey = `cube:${ci}:${cube.name}`
-    const measureNodes: CubeTreeNode[] = (cube.measures ?? []).map((m, mi) => {
-      const subtitleParts: string[] = []
-      if (m.aggregation) subtitleParts.push(m.aggregation)
-      if (m.column) subtitleParts.push(m.column)
-      return {
-        id: `${cubeKey}:m:${mi}:${m.name}`,
-        kind: 'measure',
-        label: m.name,
-        subtitle: subtitleParts.join(' · ') || undefined,
-        mdxSnippet: formatMeasureMdx(m.name),
-        cubeName: cube.name,
-        children: [],
+    const rawMeasures = cube.measures ?? []
+    const visibleMeasures = includeHidden
+      ? rawMeasures
+      : rawMeasures.filter((m) => !m.hidden)
+
+    const folderBuckets = new Map<string, CubeTreeNode[]>()
+    const rootMeasures: CubeTreeNode[] = []
+    visibleMeasures.forEach((m, mi) => {
+      const node = buildMeasureNode(cube, cubeKey, m, mi)
+      const folder = m.folder?.trim()
+      if (folder) {
+        const list = folderBuckets.get(folder) ?? []
+        list.push(node)
+        folderBuckets.set(folder, list)
+      } else {
+        rootMeasures.push(node)
       }
     })
+
+    const folderNodes: CubeTreeNode[] = Array.from(folderBuckets.entries()).map(([folder, children]) => ({
+      id: `${cubeKey}:folder:${folder}`,
+      kind: 'section',
+      label: folder,
+      subtitle: String(children.length),
+      cubeName: cube.name,
+      children,
+    }))
+    const measureNodes: CubeTreeNode[] = [...folderNodes, ...rootMeasures]
 
     const dimensionNodes: CubeTreeNode[] = (cube.dimensions ?? []).map((d, di) => {
       const dimKey = `${cubeKey}:d:${di}:${d.name}`
@@ -76,13 +116,15 @@ export function buildCubeExplorerTree(cubes: CubeMeta[]): CubeTreeNode[] {
         }
       })
 
-      const dimSubtitle = isDegenerate
-        ? 'degenerate'
-        : d.table
-          ? d.table
-          : d.ref
-            ? `ref ${d.ref}`
-            : undefined
+      const dimSubtitle = d.is_calendar
+        ? `${isDegenerate ? 'degenerate' : d.table || 'dim'} · calendar`
+        : isDegenerate
+          ? 'degenerate'
+          : d.table
+            ? d.table
+            : d.ref
+              ? `ref ${d.ref}`
+              : undefined
 
       return {
         id: dimKey,
@@ -94,12 +136,17 @@ export function buildCubeExplorerTree(cubes: CubeMeta[]): CubeTreeNode[] {
       }
     })
 
+    const hiddenCount = rawMeasures.length - visibleMeasures.length
+    const measuresSubtitle = hiddenCount > 0
+      ? `${visibleMeasures.length} (+${hiddenCount} hidden)`
+      : String(visibleMeasures.length)
+
     const sections: CubeTreeNode[] = [
       {
         id: `${cubeKey}:sec:measures`,
         kind: 'section',
         label: 'Measures',
-        subtitle: String(measureNodes.length),
+        subtitle: measuresSubtitle,
         cubeName: cube.name,
         children: measureNodes,
       },

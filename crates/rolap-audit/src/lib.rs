@@ -20,7 +20,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod dispatcher;
 pub mod manager;
+pub use dispatcher::{redact_basic_secrets, DispatcherStats, EventDispatcher};
 pub use manager::{
     AuditSummary, CentralAuditManager, EventFilter, EventLogSink, EventPage, EventStatus,
     EventType, NoopEventSink, RetentionReport, SystemEvent,

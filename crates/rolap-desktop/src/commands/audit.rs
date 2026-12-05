@@ -188,6 +188,41 @@ pub async fn invalidate_cache(
     control_post(&state, "/cache/invalidate", payload).await
 }
 
+/// Execute a governed `DRILLTHROUGH` query via `POST /semantic/drillthrough`.
+#[tauri::command]
+pub async fn semantic_drillthrough(
+    state: State<'_, AppState>,
+    payload: Value,
+) -> Result<Value, String> {
+    control_post(&state, "/semantic/drillthrough", payload).await
+}
+
+/// Persist a shareable pivot layout definition via `POST /pivot/reports`.
+#[tauri::command]
+pub async fn create_pivot_report(
+    state: State<'_, AppState>,
+    payload: Value,
+) -> Result<Value, String> {
+    control_post(&state, "/pivot/reports", payload).await
+}
+
+/// Retrieve a shared pivot layout definition by canonical UUID via `GET /pivot/reports/{id}`.
+#[tauri::command]
+pub async fn get_pivot_report(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Value, String> {
+    let uuid = normalize_uuid(&id).map_err(|e| cmd_err("get_pivot_report", e))?;
+    let path = format!("/pivot/reports/{uuid}");
+    control_get(&state, &path).await
+}
+
+/// List saved/shared pivot report definitions via `GET /pivot/reports`.
+#[tauri::command]
+pub async fn list_pivot_reports(state: State<'_, AppState>) -> Result<Value, String> {
+    control_get(&state, "/pivot/reports").await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,23 +10,27 @@ entitlements, at their entry points.
 
 ## Tiers
 
-| Tier | Who it's for | Gated? |
-|---|---|---|
-| **Community** (free) | Single-node deployments, evaluation, small teams | No — unrestricted core engine |
-| **Professional** | Small production deployments | Yes |
-| **Business** | Multi-team production | Yes |
-| **Enterprise** | Regulated / air-gapped / large-scale | Yes |
+Implemented per [`ADR-0025`](adr/0025-tiered-licensing-and-eval-ladder.md) as a five-stage adoption ladder while keeping the core query engine open and un-gated:
+
+| Tier | Pricing | Who it's for | Core Query Engine | Unlocks / Governance Scope | Gated? |
+|---|---|---|---|---|---|
+| **Community** | **Free forever** (Apache 2.0) | Single-node deployments, local `OlapAssist Studio`, evaluation, small teams | Unrestricted (`/xmla`, MDX, ClickHouse, StarRocks, Doris, DuckDB + Iceberg REST, Browser Pivot + `.xlsx`/`.odc` export) | Unlimited cubes, queries & rows on single node | No — unrestricted core engine |
+| **Server Eval** | **Free (90-day trial, ≤10 users)** | Team pilots on shared server | Unrestricted | Full team sharing features (Pivot Share Links, role-based previews, Central Event Dispatcher telemetry, retention) | Time-boxed trial token |
+| **Professional** | **$400/mo flat** or **$20/user/mo** | Small production BI & AI teams | Unrestricted | Multi-user Browser Pivot sharing, Role-Based Access Control (dynamic RLS), Governed MCP (`rolap-mcp`), PG-Wire BI endpoint (`rolap-pgwire`), `.xlsx`/`.odc` bundles | Yes |
+| **Business** | **$30/user/mo** | Multi-team production departments | Unrestricted | SSO (OIDC / SAML / Active Directory), Postgres HA multi-node audit & shared L3 cache, scheduled Iceberg maintenance durable tasks, usage dashboards | Yes |
+| **Enterprise** | **Custom** (~$25k–$75k+/yr) | Regulated / air-gapped / large-scale | Unrestricted | Air-gapped offline Ed25519 licensing, custom SLA, VPC / cluster deployment, OTLP SIEM forwarding, compliance audit exports | Yes |
 
 **Community includes the full, unrestricted core query engine**: XMLA, MDX,
-Arrow pipeline, ClickHouse and Doris connectors, single-node deployment.
-Deliberately generous — the query engine and both target-database connectors
-are never paywalled. Paid tiers unlock *operational* controls: HA, SSO,
-advanced row-level security, audit logging.
+Arrow pipeline, ClickHouse, StarRocks, Doris, and DuckDB+Iceberg REST connectors,
+Browser Pivot + `.xlsx`/`.odc` export, and single-node deployment.
+Deliberately generous — the query engine and all target-database connectors
+are never paywalled. Paid tiers unlock *team governance and operational* controls:
+multi-user RBAC/RLS, Governed MCP/PG-wire team endpoints, HA, SSO, durable
+maintenance automation, and compliance audit exports.
 
-Exact pricing is a business decision outside this repo's scope; see the
-commercial architecture discussion for the range under consideration
-(roughly Professional ~$300–500/mo, Business ~$1,000–2,000/mo, Enterprise
-~$25k–75k+/yr) — treat these as placeholders, not commitments.
+Note: exact pricing figures act as initial commercial guardrails (subject to
+commercial packaging), while **Community openness and zero query-path paywalling**
+are architectural invariants.
 
 ## Mechanism
 

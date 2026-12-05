@@ -1572,12 +1572,17 @@ fn measures(out: &mut String, cube: &Cube, catalog: &str) {
         };
         field(out, "MEASURE_AGGREGATOR", agg);
         field(out, "DATA_TYPE", "5");
-        field(out, "MEASURE_IS_VISIBLE", "true");
+        let is_visible = if m.hidden { "false" } else { "true" };
+        field(out, "MEASURE_IS_VISIBLE", is_visible);
         field(out, "MEASUREGROUP_NAME", &cube.name);
-        field(out, "MEASURE_DISPLAY_FOLDER", "");
+        field(
+            out,
+            "MEASURE_DISPLAY_FOLDER",
+            m.folder.as_deref().unwrap_or(""),
+        );
         field_opt(out, "DEFAULT_FORMAT_STRING", m.format_string.as_deref());
         field(out, "CUBE_SOURCE", "1");
-        field(out, "MEASURE_VISIBILITY", "1");
+        field(out, "MEASURE_VISIBILITY", if m.hidden { "2" } else { "1" });
         out.push_str("</row>\n");
     }
 }

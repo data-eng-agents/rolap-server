@@ -90,3 +90,35 @@ test('defaultExpandedCubeIds opens the first cube and its Measures/Dimensions gr
   assert.equal(ids.has(tree[0].children[0].id), true)
   assert.equal(ids.has(tree[0].children[1].id), true)
 })
+
+test('buildCubeExplorerTree groups measures into folders and respects includeHidden option', () => {
+  const foldered: CubeMeta[] = [
+    {
+      name: 'Finance',
+      datasource: 'clickhouse_prod',
+      fact_table: 'fin.gl',
+      measures: [
+        { name: 'Net Sales', column: 'sales', aggregation: 'sum', folder: 'Revenue' },
+        { name: 'Base CostHelper', column: 'cost', aggregation: 'sum', folder: 'Costs', hidden: true },
+        { name: 'Gross Margin', column: 'margin', aggregation: 'sum', offset: '-1 year', semi_additive: 'last_non_empty' },
+      ],
+      dimensions: [],
+    },
+  ]
+
+  const hiddenOmitted = buildCubeExplorerTree(foldered)
+  const measuresSec = hiddenOmitted[0].children[0]
+  assert.equal(measuresSec.subtitle, '2 (+1 hidden)')
+  assert.equal(measuresSec.children[0].kind, 'section')
+  assert.equal(measuresSec.children[0].label, 'Revenue')
+  assert.equal(measuresSec.children[0].children[0].label, 'Net Sales')
+  assert.equal(measuresSec.children[1].label, 'Gross Margin')
+
+  const withHidden = buildCubeExplorerTree(foldered, { includeHidden: true })
+  const measuresAll = withHidden[0].children[0]
+  assert.equal(measuresAll.subtitle, '3')
+  const costsFolder = measuresAll.children.find((n) => n.label === 'Costs')
+  assert.ok(costsFolder)
+  assert.equal(costsFolder.children[0].label, 'Base CostHelper')
+  assert.ok(costsFolder.children[0].subtitle?.includes('hidden'))
+})

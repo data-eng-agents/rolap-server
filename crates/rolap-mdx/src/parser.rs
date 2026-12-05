@@ -587,6 +587,19 @@ pub fn parser() -> impl Parser<'static, ParserInput, SelectStatement, ParserExtr
         )
 }
 
+/// Top-level MDX statement parser covering both `SELECT ...` and
+/// `DRILLTHROUGH [MAXROWS N] SELECT ...`.
+pub fn statement_parser(
+) -> impl Parser<'static, ParserInput, MdxStatement, ParserExtra> + Clone {
+    let drillthrough = kw(TokenKind::Drillthrough)
+        .ignore_then(kw(TokenKind::MaxRows).ignore_then(integer_u32()).or_not())
+        .then(parser())
+        .map(|(max_rows, select)| {
+            MdxStatement::Drillthrough(DrillthroughStatement { max_rows, select })
+        });
+    drillthrough.or(parser().map(MdxStatement::Select))
+}
+
 /// Shared tail of a WITH MEMBER item: `name AS expr [, FORMAT_STRING ...]
 /// [, SOLVE_ORDER ...]`. Used for the first item (after WITH MEMBER) and
 /// any comma-separated followers. WITH SET items are rejected outright:
@@ -714,5 +727,29 @@ mod tests {
             "NON EMPTY Hierarchize(AddCalculatedMembers({DrilldownLevel({[Product].[All \
              Products]})})) DIMENSION PROPERTIES PARENT_UNIQUE_NAME ON COLUMNS"
         );
+    }
+
+    #[test]
+    fn drillthrough_statement_parses_with_and_without_maxrows() {
+        let with_max = crate::parse_mdx_statement(
+            "DRILLTHROUGH MAXROWS 250 SELECT {[Measures].[Sales Amount]} ON COLUMNS FROM [Sales] WHERE ([Product].[Category].[Drink])",
+        )
+        .expect("parse drillthrough with MAXROWS");
+        match with_max {
+            crate::MdxStatement::Drillthrough(dt) => {
+                assert_eq!(dt.max_rows, Some(250));
+                assert!(dt.to_string().starts_with("DRILLTHROUGH MAXROWS 250 SELECT"));
+            }
+            other => panic!("expected Drillthrough, got {other:?}"),
+        }
+
+        let no_max = crate::parse_mdx_statement(
+            "DRILLTHROUGH SELECT {[Measures].[Sales Amount]} ON COLUMNS FROM [Sales]",
+        )
+        .expect("parse drillthrough without MAXROWS");
+        assert!(matches!(
+            no_max,
+            crate::MdxStatement::Drillthrough(crate::DrillthroughStatement { max_rows: None, .. })
+        ));
     }
 }

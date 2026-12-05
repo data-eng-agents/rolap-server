@@ -44,6 +44,8 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 uuid = { version = "1", features = ["v4", "serde"] }
 rolap-logging = { path = "../rolap-logging" }
+rolap-mcp = { path = "../rolap-mcp" }
+rolap-pgwire = { path = "../rolap-pgwire" }
 
 [dev-dependencies]
 # Self-signed certificate generation for the TLS loader tests. Test-only: it

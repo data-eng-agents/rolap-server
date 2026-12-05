@@ -201,6 +201,25 @@ pub struct SlicerMember {
     pub level_number: u32,
 }
 
+/// Declarative shorthand metadata carried from `rolap_semantic::Measure`
+/// through `RelPlan` for query explanation, window/CTE expansion, and audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasureShorthandMeta {
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_dimensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semi_additive: Option<String>,
+}
+
 /// A fully lowered relational plan plus its metadata: which cube, which
 /// axes (qualified output columns in axis order), and measures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -265,6 +284,13 @@ pub struct RelPlan {
     pub measure_formats: Vec<Option<String>>,
     /// Fact table (for EXPLAIN/debug).
     pub fact_table: String,
+    /// True when the plan came from a `DRILLTHROUGH` statement.
+    #[serde(default)]
+    pub is_drillthrough: bool,
+    /// Declarative shorthand metadata (`offset`, `exclude_dimensions`,
+    /// `semi_additive`, `folder`, `hidden`) attached to referenced measures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measure_shorthands: Vec<MeasureShorthandMeta>,
 }
 
 impl RelPlan {

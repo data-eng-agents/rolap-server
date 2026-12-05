@@ -19,6 +19,8 @@ export interface CubeDimensionMeta {
   name: string
   table?: string | null
   ref?: string | null
+  is_calendar?: boolean
+  py_day_column?: string | null
   join?: { fact_column?: string; dim_column?: string; relationship?: string } | null
   hierarchies: CubeHierarchyMeta[]
 }
@@ -28,6 +30,12 @@ export interface CubeMeasureMeta {
   column?: string | null
   aggregation?: string | null
   expression?: string | null
+  folder?: string | null
+  hidden?: boolean
+  offset?: string | null
+  offset_key?: string | null
+  exclude_dimensions?: string[]
+  semi_additive?: string | null
 }
 
 export interface CubeMeta {
@@ -43,6 +51,8 @@ export interface CubeMeta {
 
 export const MDX_KEYWORDS = [
   'SELECT',
+  'DRILLTHROUGH',
+  'MAXROWS',
   'FROM',
   'WHERE',
   'ON',
@@ -141,7 +151,11 @@ export function buildStarterMdxForCube(cube: CubeMeta): string {
 }
 
 /** Gather autocomplete entries for Monaco from active semantic cubes. */
-export function buildSemanticCompletionItems(cubes: CubeMeta[]): SemanticCompletionItem[] {
+export function buildSemanticCompletionItems(
+  cubes: CubeMeta[],
+  options: { includeHidden?: boolean } = {},
+): SemanticCompletionItem[] {
+  const includeHidden = options.includeHidden === true
   const items: SemanticCompletionItem[] = []
   const seen = new Set<string>()
 
@@ -179,13 +193,15 @@ export function buildSemanticCompletionItems(cubes: CubeMeta[]): SemanticComplet
     })
 
     for (const measure of cube.measures ?? []) {
+      if (measure.hidden && !includeHidden) continue
       const ref = formatMeasureMdx(measure.name)
       const agg = measure.aggregation ? `${measure.aggregation}` : 'measure'
       const col = measure.column ? ` · ${measure.column}` : ''
+      const folder = measure.folder ? ` · ${measure.folder}` : ''
       pushUnique({
         label: ref,
         insertText: ref,
-        detail: `${cube.name} · ${agg}${col}`,
+        detail: `${cube.name} · ${agg}${col}${folder}`,
         kind: 'measure',
       })
     }
@@ -265,7 +281,7 @@ export function registerMdxLanguage(
         [/'([^']|'')*'/, 'string'],
         [/"([^"]|"")*"/, 'string'],
         [/\d+(\.\d+)?/, 'number'],
-        [/\.[a-zA-Z_][\w]*/, 'attribute.name'],
+        [/\.[a-zA-Z_][\w]*/, 'keyword'],
         [
           /[a-zA-Z_][\w]*/,
           {

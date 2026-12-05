@@ -39,6 +39,10 @@ pub enum TokenKind {
     As,
     #[token("AXIS", |_| (), ignore(case))]
     Axis,
+    #[token("DRILLTHROUGH", |_| (), ignore(case))]
+    Drillthrough,
+    #[token("MAXROWS", |_| (), ignore(case))]
+    MaxRows,
 
     // Functions
     #[token("MEMBERS", |_| (), ignore(case))]
@@ -207,6 +211,8 @@ impl TokenKind {
             TokenKind::Sections => Some("SECTIONS"),
             TokenKind::Set => Some("SET"),
             TokenKind::Axis => Some("AXIS"),
+            TokenKind::Drillthrough => Some("DRILLTHROUGH"),
+            TokenKind::MaxRows => Some("MAXROWS"),
             TokenKind::Members => Some("MEMBERS"),
             TokenKind::Children => Some("CHILDREN"),
             TokenKind::CrossJoin => Some("CROSSJOIN"),

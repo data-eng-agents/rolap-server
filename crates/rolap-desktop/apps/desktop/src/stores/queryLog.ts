@@ -41,6 +41,7 @@ export const useQueryLogStore = defineStore('queryLog', () => {
   const eventsPageSize = ref(50)
   const eventsSearch = ref('')
   const eventsStatus = ref<'' | EventStatusName>('')
+  const eventsType = ref('')
   const eventsLoading = ref(false)
   const eventsError = ref<string | null>(null)
   const eventsPurging = ref(false)
@@ -132,6 +133,7 @@ export const useQueryLogStore = defineStore('queryLog', () => {
       const res = await invoke<SystemEventPageWire>('list_system_events', {
         filter: {
           search: eventsSearch.value,
+          eventType: eventsType.value,
           status: eventsStatus.value,
           page: targetPage,
           pageSize: eventsPageSize.value,
@@ -159,6 +161,11 @@ export const useQueryLogStore = defineStore('queryLog', () => {
 
   const setEventsStatus = async (value: '' | EventStatusName) => {
     eventsStatus.value = value
+    await loadEvents(0)
+  }
+
+  const setEventsType = async (value: string) => {
+    eventsType.value = value
     await loadEvents(0)
   }
 
@@ -238,6 +245,7 @@ export const useQueryLogStore = defineStore('queryLog', () => {
     eventsPageSize,
     eventsSearch,
     eventsStatus,
+    eventsType,
     eventsLoading,
     eventsError,
     eventsPurging,
@@ -245,6 +253,7 @@ export const useQueryLogStore = defineStore('queryLog', () => {
     nextEvents,
     prevEvents,
     setEventsStatus,
+    setEventsType,
     setEventsSearch,
     purgeEvents,
     // Summary & Active queries

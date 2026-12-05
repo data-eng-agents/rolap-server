@@ -37,6 +37,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "ADDR:PORT")]
     bind: Option<String>,
 
+    /// Optional PostgreSQL v3 Wire BI listener address, e.g. 127.0.0.1:5433
+    #[arg(long, global = true, value_name = "ADDR:PORT")]
+    pgwire_bind: Option<String>,
+
     /// Port only; binds loopback (the pre-ROLAP_BIND way)
     #[arg(long, global = true, value_name = "PORT")]
     port: Option<String>,
@@ -86,6 +90,7 @@ impl Cli {
     fn overrides(&self) -> CliOverrides {
         CliOverrides {
             bind: self.bind.clone(),
+            pgwire_bind: self.pgwire_bind.clone(),
             port: self.port.clone(),
             tls_cert: self.tls_cert.clone(),
             tls_key: self.tls_key.clone(),

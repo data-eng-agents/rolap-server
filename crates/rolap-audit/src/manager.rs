@@ -30,6 +30,14 @@ pub enum EventType {
     QueryCancelled,
     AuditPurged,
     CacheInvalidated,
+    DrillthroughExecuted,
+    PivotReportShared,
+    PivotReportExported,
+    SqlViewImported,
+    McpToolCalled,
+    PgWireQueryExecuted,
+    LakehouseMaintenance,
+    ConnectionProbed,
     Custom(String),
 }
 
@@ -45,6 +53,14 @@ impl EventType {
             EventType::QueryCancelled => "query_cancelled",
             EventType::AuditPurged => "audit_purged",
             EventType::CacheInvalidated => "cache_invalidated",
+            EventType::DrillthroughExecuted => "drillthrough_executed",
+            EventType::PivotReportShared => "pivot_report_shared",
+            EventType::PivotReportExported => "pivot_report_exported",
+            EventType::SqlViewImported => "sql_view_imported",
+            EventType::McpToolCalled => "mcp_tool_called",
+            EventType::PgWireQueryExecuted => "pg_wire_query_executed",
+            EventType::LakehouseMaintenance => "lakehouse_maintenance",
+            EventType::ConnectionProbed => "connection_probed",
             EventType::Custom(s) => s.as_str(),
         }
     }
@@ -60,6 +76,14 @@ impl EventType {
             "query_cancelled" => EventType::QueryCancelled,
             "audit_purged" => EventType::AuditPurged,
             "cache_invalidated" => EventType::CacheInvalidated,
+            "drillthrough_executed" => EventType::DrillthroughExecuted,
+            "pivot_report_shared" => EventType::PivotReportShared,
+            "pivot_report_exported" => EventType::PivotReportExported,
+            "sql_view_imported" => EventType::SqlViewImported,
+            "mcp_tool_called" => EventType::McpToolCalled,
+            "pg_wire_query_executed" => EventType::PgWireQueryExecuted,
+            "lakehouse_maintenance" => EventType::LakehouseMaintenance,
+            "connection_probed" => EventType::ConnectionProbed,
             other => EventType::Custom(other.to_string()),
         }
     }

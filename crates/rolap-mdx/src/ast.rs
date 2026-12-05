@@ -20,6 +20,20 @@ pub struct SelectStatement {
     pub select: SelectBody,
 }
 
+/// Top-level `DRILLTHROUGH [MAXROWS N] SELECT ...` statement (ADR-0023).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrillthroughStatement {
+    pub max_rows: Option<u32>,
+    pub select: SelectStatement,
+}
+
+/// Either an MDX `SELECT` statement or a `DRILLTHROUGH` statement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MdxStatement {
+    Select(SelectStatement),
+    Drillthrough(DrillthroughStatement),
+}
+
 /// Optional WITH clause for calculated members/sets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WithClause {
@@ -264,6 +278,25 @@ impl fmt::Display for SelectStatement {
             write!(f, "{with} ")?;
         }
         write!(f, "{}", self.select)
+    }
+}
+
+impl fmt::Display for DrillthroughStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DRILLTHROUGH ")?;
+        if let Some(n) = self.max_rows {
+            write!(f, "MAXROWS {n} ")?;
+        }
+        write!(f, "{}", self.select)
+    }
+}
+
+impl fmt::Display for MdxStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MdxStatement::Select(s) => write!(f, "{s}"),
+            MdxStatement::Drillthrough(d) => write!(f, "{d}"),
+        }
     }
 }
 

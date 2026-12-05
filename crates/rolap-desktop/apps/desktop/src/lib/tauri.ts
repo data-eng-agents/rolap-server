@@ -1,4 +1,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
+import { dispatchClientEvent, clientEventDispatcher } from './eventDispatcher.ts'
+import { workspaceEvents } from './events.ts'
+import { formatLogForBridge, logger } from './logger.ts'
 
 export const TAURI_UNAVAILABLE_MESSAGE =
   'Desktop IPC bridge is unavailable (running in browser preview outside Tauri).'
@@ -14,17 +17,28 @@ export function isTauriRuntime(): boolean {
   return typeof internals?.invoke === 'function'
 }
 
+clientEventDispatcher.setBridgeSink((ev) => {
+  if (!isTauriRuntime() || (ev.status === 'ok' && ev.category === 'ipc')) return
+  if (ev.eventType === 'ipc_error' || ev.eventType === 'frontend_error') return
+  void tauriInvoke('log_frontend_event', {
+    context: `${ev.category}:${ev.eventType}`,
+    message: `[${ev.eventId}] ${ev.target}${ev.detail ? ` · ${ev.detail}` : ''}`,
+    stack: ev.requestId ? `request_id=${ev.requestId}` : null,
+  }).catch(() => {})
+})
+
+logger.setHostSink((record) => {
+  if (!isTauriRuntime()) return
+  const payload = formatLogForBridge(record)
+  void tauriInvoke('log_frontend_event', payload).catch(() => {})
+}, 'warn')
+
 /**
  * A single entry point for Tauri calls, so no failure is ever visible only as a
  * toast.
  *
- * On rejection the error is forwarded to the `log_frontend_event` command,
- * which writes it to the same JSON-lines log the backend uses. The original
- * error is always rethrown so callers behave exactly as before.
- *
- * The log call is fire-and-forget and deliberately cannot mask the real error:
- * a failure to log is swallowed, because losing the log entry is strictly
- * better than replacing a useful error message with a logging error.
+ * On rejection the error is forwarded to both the `ClientEventDispatcher`,
+ * `StructuredLogger`, and the `log_frontend_event` command (`app.log.*`).
  */
 export async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauriRuntime()) {
@@ -34,6 +48,27 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
     return await tauriInvoke<T>(command, args)
   } catch (err) {
     const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
+    logger.trackError(command, err, {
+      module: 'ipc',
+      skipBus: true,
+      skipHostSink: true,
+    })
+    workspaceEvents.emit(
+      'app:error',
+      {
+        context: command,
+        message,
+        stack: (err as Error)?.stack ?? null,
+      },
+      { source: 'ipc', skipClientDispatcher: true },
+    )
+    dispatchClientEvent({
+      eventType: 'ipc_error',
+      status: 'error',
+      category: 'ipc',
+      target: command,
+      detail: message,
+    })
     if (isTauriRuntime()) {
       try {
         await tauriInvoke('log_frontend_event', {
@@ -51,8 +86,29 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
 
 /** Report a frontend-only error (no Tauri command involved). */
 export function reportFrontendError(context: string, err: unknown): void {
-  if (!isTauriRuntime()) return
   const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
+  logger.trackError(context, err, {
+    module: 'frontend',
+    skipBus: true,
+    skipHostSink: true,
+  })
+  workspaceEvents.emit(
+    'app:error',
+    {
+      context,
+      message,
+      stack: (err as Error)?.stack ?? null,
+    },
+    { source: 'frontend', skipClientDispatcher: true },
+  )
+  dispatchClientEvent({
+    eventType: 'frontend_error',
+    status: 'error',
+    category: 'ui',
+    target: context,
+    detail: message,
+  })
+  if (!isTauriRuntime()) return
   void tauriInvoke('log_frontend_event', {
     context,
     message,

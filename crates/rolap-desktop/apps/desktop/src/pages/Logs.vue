@@ -14,11 +14,17 @@ import { useQueryLogStore } from '@/stores/queryLog'
 import { QUERY_STATUS_OPTIONS, queryStatusLabel, type QueryStatusName } from '@/lib/queryLog'
 import {
   EVENT_STATUS_OPTIONS,
+  EVENT_TYPE_OPTIONS,
   eventStatusLabel,
   eventTypeLabel,
   parseLogRouteQuery,
   type EventStatusName,
 } from '@/lib/auditManager'
+import {
+  clientEventDispatcher,
+  filterClientEvents,
+  type ClientEventRecord,
+} from '@/lib/eventDispatcher'
 import { useToast } from '@/composables/useToast'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
@@ -32,6 +38,8 @@ const expandedEvents = ref<Set<string>>(new Set())
 const copied = ref<string | null>(null)
 const dirInput = ref('')
 const savingDir = ref(false)
+const clientEvents = ref<ClientEventRecord[]>(clientEventDispatcher.recent(50))
+let unsubClientEvents: (() => void) | null = null
 
 /** Which view of the Centralized Log & Audit Manager is showing. */
 const tab = ref<'app' | 'queries' | 'events'>('app')
@@ -123,6 +131,12 @@ const eventTotalPages = computed(() => {
   if (!p || p.pageSize <= 0) return 1
   return Math.max(1, Math.ceil(p.total / p.pageSize))
 })
+const filteredClientEvents = computed(() =>
+  filterClientEvents(clientEvents.value, {
+    search: queryStore.eventsSearch,
+    eventType: queryStore.eventsType,
+  }),
+)
 
 const iconFor = (level: string) => {
   if (level === 'error') return XCircle
@@ -307,6 +321,9 @@ const applyRouteCorrelation = async () => {
 }
 
 onMounted(async () => {
+  unsubClientEvents = clientEventDispatcher.subscribe(() => {
+    clientEvents.value = clientEventDispatcher.recent(50)
+  })
   // Local first: the page's own log must render even when the server is down.
   await store.load(0)
   try {
@@ -325,7 +342,11 @@ onMounted(async () => {
   syncBreadcrumbs()
 })
 
-onUnmounted(() => store.stopLive())
+onUnmounted(() => {
+  store.stopLive()
+  unsubClientEvents?.()
+  unsubClientEvents = null
+})
 
 const { setBreadcrumbs } = useBreadcrumbs()
 
@@ -916,6 +937,19 @@ watch(
             />
           </div>
           <div>
+            <label class="text-xs font-medium mb-1 block" for="event-type">Event type</label>
+            <select
+              id="event-type"
+              :value="queryStore.eventsType"
+              class="h-8 rounded border bg-background px-2 text-xs"
+              @change="queryStore.setEventsType(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="option in EVENT_TYPE_OPTIONS" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+          </div>
+          <div>
             <label class="text-xs font-medium mb-1 block" for="event-status">Status</label>
             <select
               id="event-status"
@@ -932,13 +966,42 @@ watch(
             <Button
               variant="destructive"
               size="sm"
-              class="h-8 px-2 text-xs"
+              class="h-8 px-2 text-xs whitespace-nowrap shrink-0"
               :disabled="eventTotal === 0 || queryStore.eventsPurging"
               title="Purge events"
               @click="openPurge('events')"
             >
               <Trash2 class="mr-1 h-3.5 w-3.5" /> Purge events
             </Button>
+          </div>
+        </div>
+      </Card>
+
+      <Card v-if="filteredClientEvents.length > 0" class="p-3">
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <div class="text-xs font-semibold">Studio client event dispatcher ({{ filteredClientEvents.length }})</div>
+          <Button
+            variant="ghost"
+            size="sm"
+            class="h-6 px-2 text-[11px] whitespace-nowrap"
+            @click="clientEventDispatcher.clear(); clientEvents = []"
+          >
+            Clear local buffer
+          </Button>
+        </div>
+        <div class="space-y-1 max-h-36 overflow-auto text-[11px]">
+          <div
+            v-for="cev in filteredClientEvents.slice(0, 12)"
+            :key="cev.eventId"
+            class="flex items-center justify-between gap-3 rounded border border-border bg-muted/20 px-2 py-1"
+          >
+            <div class="min-w-0 flex items-center gap-2 truncate">
+              <span class="font-mono uppercase text-[10px]" :class="statusClass(cev.status)">{{ cev.status }}</span>
+              <span class="font-mono">{{ cev.eventType }}</span>
+              <span class="text-muted-foreground truncate">{{ cev.target }}</span>
+              <span v-if="cev.detail" class="text-muted-foreground truncate">· {{ cev.detail }}</span>
+            </div>
+            <span class="font-mono text-[10px] text-muted-foreground tabular-nums shrink-0">{{ timeOf(cev.createdAt) }}</span>
           </div>
         </div>
       </Card>

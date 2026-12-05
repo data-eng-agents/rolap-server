@@ -334,4 +334,23 @@ test.describe('J8 errors and logs', () => {
 
     await assertJourneyInvariants(page)
   })
+
+  test('J8.16 System events tab filters by event_type and shows Studio client events', async ({ page }) => {
+    await startJourney(page, withFixture('populated', {}))
+    await openPage(page, '/#/logs', 'read_logs')
+
+    await page.getByRole('tab', { name: 'System events' }).click()
+    await expect(page.getByRole('cell', { name: 'server started' })).toBeVisible()
+
+    // Filter by an explicit Event type (e.g. mcp_tool_called) and confirm the backend filter arg updates.
+    await page.locator('#event-type').selectOption('mcp_tool_called')
+    await expect
+      .poll(async () => {
+        const args = await lastInvokeArgs(page, 'list_system_events')
+        return (args?.filter as { eventType?: string } | undefined)?.eventType ?? ''
+      })
+      .toBe('mcp_tool_called')
+
+    await assertJourneyInvariants(page)
+  })
 })

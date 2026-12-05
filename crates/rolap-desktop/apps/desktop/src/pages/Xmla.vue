@@ -1,17 +1,21 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
-import { Server, FileCode, Network, FileText } from '@lucide/vue'
+import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check } from '@lucide/vue'
 import Select from '@/components/ui/select.vue'
 import Button from '@/components/ui/button.vue'
 import DiscoverPanel from '@/components/xmla/DiscoverPanel.vue'
 import CubeGraphPanel from '@/components/xmla/CubeGraphPanel.vue'
 import { useSchemaStore } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
+import { invoke } from '@/lib/tauri'
+import { dispatchClientEvent } from '@/lib/eventDispatcher'
 
-type Tab = 'discover' | 'schema' | 'graph'
+type Tab = 'discover' | 'schema' | 'graph' | 'connections'
 
 const store = useSchemaStore()
 const tab = ref<Tab>('discover')
+const serverUrl = ref('http://127.0.0.1:8081')
+const copiedKey = ref<string | null>(null)
 
 // The graph follows whichever schema file is active in the store, so the
 // canvas and the Schema Studio editor never disagree about what is loaded.
@@ -21,16 +25,53 @@ const fileOptions = computed(() =>
   store.files.map((f) => ({ value: f.path, label: f.name })),
 )
 
+const serverHost = computed(() => {
+  try {
+    return new URL(serverUrl.value).hostname || '127.0.0.1'
+  } catch {
+    return '127.0.0.1'
+  }
+})
+
+const mcpEndpointUrl = computed(() => `${serverUrl.value.replace(/\/+$/, '')}/mcp`)
+
+const mcpClaudeConfig = computed(() =>
+  JSON.stringify(
+    {
+      mcpServers: {
+        olapassist: {
+          command: 'rolap-mcp-stdio',
+          env: {
+            ROLAP_URL: serverUrl.value,
+            ROLAP_USERNAME: 'rolap',
+            ROLAP_PASSWORD: '<your-password>',
+          },
+        },
+      },
+    },
+    null,
+    2,
+  ),
+)
+
+const pgWireUri = computed(() => `postgresql://rolap@${serverHost.value}:5433/FoodMart`)
+
+const pgWireEnvCmd = computed(
+  () =>
+    `ROLAP_PGWIRE_BIND=127.0.0.1:5433 rolap-server run\n\n-- Query any defined semantic cube as a governed PostgreSQL view:\nSELECT Time.Year, SUM(Unit_Sales) AS Unit_Sales\nFROM Sales\nWHERE Country = 'USA'\nGROUP BY Time.Year\nLIMIT 20;`,
+)
+
 const tabs: Array<{ id: Tab; label: string; icon: typeof Server }> = [
   { id: 'discover', label: 'Discover', icon: Server },
   { id: 'schema', label: 'Schema', icon: FileCode },
   { id: 'graph', label: 'Cube Graph', icon: Network },
+  { id: 'connections', label: 'MCP & PG-Wire', icon: Terminal },
 ]
 
 /**
  * `XMLA Studio > <section> > <schema file>`.
  *
- * The middle crumb is the section, so the trail shows which of the three views
+ * The middle crumb is the section, so the trail shows which of the four views
  * is open - otherwise switching tabs changed the page with no change in the
  * trail to explain it. The schema file is included because Discover and the Cube
  * Graph both act on whichever file is active in the shared store.
@@ -57,6 +98,31 @@ const onPickFile = async (path: string) => {
   }
 }
 
+async function copySnippet(key: string, text: string, target: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    dispatchClientEvent({
+      eventType: 'connection_snippet_copied',
+      category: 'connection',
+      status: 'ok',
+      target,
+      detail: `copied ${key} snippet`,
+    })
+    window.setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = null
+    }, 1800)
+  } catch (err) {
+    dispatchClientEvent({
+      eventType: 'connection_snippet_copied',
+      category: 'connection',
+      status: 'error',
+      target,
+      detail: err instanceof Error ? err.message : String(err),
+    })
+  }
+}
+
 onMounted(async () => {
   if (store.files.length === 0) {
     try {
@@ -64,6 +130,14 @@ onMounted(async () => {
     } catch {
       // Workspace may have no schemas/ yet; the tabs still work.
     }
+  }
+  try {
+    const settings = await invoke<{ url?: string }>('get_server_settings')
+    if (settings?.url && settings.url.trim()) {
+      serverUrl.value = settings.url.trim()
+    }
+  } catch {
+    // Keep loopback default when server settings are unset.
   }
 })
 </script>
@@ -73,7 +147,7 @@ onMounted(async () => {
     <div class="flex items-center justify-between gap-4 flex-wrap">
       <div>
         <h1 class="text-lg font-semibold tracking-tight">XMLA Studio</h1>
-        <p class="text-sm text-muted-foreground">Protocol · Schema · Cube model</p>
+        <p class="text-sm text-muted-foreground">Protocol · Schema · Cube model · AI &amp; SQL Endpoints</p>
       </div>
       <div class="flex items-center gap-2">
         <Select
@@ -86,11 +160,11 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div class="flex items-center gap-1 border-b">
+    <div class="flex items-center gap-1 border-b overflow-x-auto">
       <button
         v-for="t in tabs"
         :key="t.id"
-        class="flex items-center gap-2 px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors"
+        class="flex items-center gap-2 px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors whitespace-nowrap"
         :class="tab === t.id
           ? 'border-primary text-foreground'
           : 'border-transparent text-muted-foreground hover:text-foreground'"
@@ -118,6 +192,75 @@ onMounted(async () => {
       </div>
     </div>
 
-    <CubeGraphPanel v-else :path="activePath" />
+    <CubeGraphPanel v-else-if="tab === 'graph'" :path="activePath" />
+
+    <div v-else class="grid gap-4 lg:grid-cols-2">
+      <div class="rounded-lg border bg-card p-5 space-y-3">
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <Terminal class="h-5 w-5 text-primary shrink-0" />
+            <div>
+              <h2 class="text-sm font-semibold">Governed MCP Server (Claude Desktop / Cursor)</h2>
+              <p class="text-xs text-muted-foreground">
+                Exposes <code class="font-mono">list_cubes</code>, <code class="font-mono">describe_cube</code>,
+                <code class="font-mono">query_cube</code>, and <code class="font-mono">drillthrough_cube</code>
+                with ADR-0001 RLS enforced.
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-7 px-2 text-xs shrink-0"
+            data-testid="copy-mcp-config"
+            @click="copySnippet('mcp-config', mcpClaudeConfig, mcpEndpointUrl)"
+          >
+            <Check v-if="copiedKey === 'mcp-config'" class="h-3.5 w-3.5 mr-1 text-primary" />
+            <Copy v-else class="h-3.5 w-3.5 mr-1" />
+            {{ copiedKey === 'mcp-config' ? 'Copied' : 'Copy JSON' }}
+          </Button>
+        </div>
+
+        <div class="rounded border bg-muted/40 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+          <span class="text-muted-foreground">HTTP JSON-RPC 2.0 Endpoint:</span>
+          <code class="font-mono text-foreground select-all">{{ mcpEndpointUrl }}</code>
+        </div>
+
+        <pre class="rounded-md border bg-muted/50 p-3 text-xs font-mono overflow-x-auto text-foreground">{{ mcpClaudeConfig }}</pre>
+      </div>
+
+      <div class="rounded-lg border bg-card p-5 space-y-3">
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <Database class="h-5 w-5 text-primary shrink-0" />
+            <div>
+              <h2 class="text-sm font-semibold">PostgreSQL Wire v3 BI (DBeaver / Grafana / Metabase / psql)</h2>
+              <p class="text-xs text-muted-foreground">
+                Virtual read-only cube views compiled to MDX and executed through
+                <code class="font-mono">rolap-ir</code>. Joins and DML fail closed (<code class="font-mono">SQLSTATE 0A000</code>).
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-7 px-2 text-xs shrink-0"
+            data-testid="copy-pgwire-uri"
+            @click="copySnippet('pgwire-uri', pgWireUri, pgWireUri)"
+          >
+            <Check v-if="copiedKey === 'pgwire-uri'" class="h-3.5 w-3.5 mr-1 text-primary" />
+            <Copy v-else class="h-3.5 w-3.5 mr-1" />
+            {{ copiedKey === 'pgwire-uri' ? 'Copied' : 'Copy URI' }}
+          </Button>
+        </div>
+
+        <div class="rounded border bg-muted/40 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+          <span class="text-muted-foreground">Connection URI:</span>
+          <code class="font-mono text-foreground select-all" data-testid="pgwire-uri-code">{{ pgWireUri }}</code>
+        </div>
+
+        <pre class="rounded-md border bg-muted/50 p-3 text-xs font-mono overflow-x-auto text-foreground">{{ pgWireEnvCmd }}</pre>
+      </div>
+    </div>
   </div>
 </template>

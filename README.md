@@ -1,58 +1,59 @@
 # OlapAssist
 
-A Rust ROLAP (Relational OLAP) server that lets Excel PivotTables and Power BI
-query ClickHouse and Apache Doris live, over the XMLA/MDX protocol — no cube
-processing, no data duplication.
+A Rust ROLAP (Relational OLAP) semantic server that lets Excel PivotTables,
+Power BI / Power Query, SQL BI tools (PG-wire), Browser Pivot users, and AI
+agents (MCP) query ClickHouse, StarRocks, Apache Doris, Apache Iceberg, and
+DuckDB live — zero ETL bloat, governed by one IR.
 
-> **Status:** pre-MVP / architecture & planning stage. See
-> [`docs/ROADMAP.md`](docs/ROADMAP.md) for where we are and
-> [`docs/SPEC.md`](docs/SPEC.md) for what "done" means for v1.
+> **Status:** active V2 platform roadmap. See [`docs/ROADMAP.md`](docs/ROADMAP.md),
+> [`Implementation-Plan.md`](Implementation-Plan.md), and [`Task-List.md`](Task-List.md).
 
 ## What this is
 
-Think of it as an open-source, Rust-native alternative to eMondrian /
-Mondrian, purpose-built for modern columnar warehouses:
+Think of it as an open-source, Rust-native alternative to eMondrian / SSAS,
+purpose-built for modern columnar warehouses and lakehouses:
 
 ```
-Excel / Power BI  →  XMLA (SOAP/HTTP)  →  OlapAssist  →  SQL  →  ClickHouse / Doris
+Excel XMLA / Power BI / Browser Pivot / PG-Wire SQL / MCP Agent
+        │
+        ▼
+  OlapAssist (rolap-semantic + rolap-ir + RLS + rolap-governor + EventDispatcher)
+        │
+        ├──▶ Path A (Native SQL): ClickHouse · StarRocks · Apache Doris
+        └──▶ Path B (Lakehouse):  DuckDB v2 · Apache Iceberg REST (Polaris/RustFS)
 ```
 
-`OlapAssist` exposes an `/xmla` endpoint that Excel's "Analysis Services" data
-connector and Power BI's XMLA endpoint can talk to directly. Queries arrive as
-MDX, get resolved against a semantic model (cubes, dimensions, hierarchies,
-measures) you define in YAML, get compiled to dialect-specific SQL, and the
-result set is reshaped back into the multidimensional `MDDataSet` format the
-client expects.
+`OlapAssist` exposes `/xmla` (MDX + `DRILLTHROUGH`), `/semantic/query` (Power Query HTTP/CSV/JSON),
+`/mcp` (Governed Model Context Protocol JSON-RPC 2.0), and an optional PostgreSQL wire v3 listener.
+Every client compiles through a single `rolap-ir` pipeline so row-level security (`ADR-0001`),
+governor cardinality limits, caching, and central audit logging apply uniformly.
 
 ## Why
 
-- **eMondrian** does this, but it's Java/JDBC and wasn't designed for
-  columnar engines like ClickHouse or Doris.
-- **XLTable** does this for modern warehouses, but it's closed-source SaaS.
-- Nobody has built the Rust-native, ClickHouse/Doris-first version yet.
+- **eMondrian** is Java/JDBC and lacks native columnar pushdown, Iceberg REST federation, Browser Pivot, or MCP/PG-wire surfaces.
+- **XLTable** pioneered lightweight YAML cubes, OLAP shorthands (`offset`, `exclude_dimensions`, `semi_additive`), browser pivots, `.xlsx`/`.odc` export, and MCP/PG-wire — **OlapAssist** brings all of these into an **Apache-2.0 Rust-native, self-hostable multi-engine server** with native **ClickHouse, StarRocks, Doris, and Apache Iceberg REST**, full XMLA `MDDataSet` + `DRILLTHROUGH` parity, and IR-enforced RBAC/RLS (`docs/LICENSING.md`).
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design
-rationale, including why this project deliberately does **not** try to be a
-full MDX/DAX engine from day one.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design rationale.
 
 ## Components
 
 ### Desktop Application — OlapAssist Studio
 
-A Tauri 2 + Vue 3 desktop application for managing OlapAssist servers:
+A Tauri 2 + Vue 3 desktop application for authoring semantic cubes and analyzing live servers:
 
 | View | Purpose |
 |------|---------|
-| **Dashboard** | Server status, connection health, recent queries |
-| **Connections** | Add/edit/test ClickHouse/DuckDB connections, set active DB |
-| **Schema Workspace** | Monaco YAML editor + outline tree + load-on-server |
-| **Query Console** | Monaco MDX editor + results grid + history + CSV export |
-| **XMLA Explorer** | Discover requests (table/raw/pretty XML), SOAP viewer |
-| **Settings** | OlapAssistServer URL + profiles, keychain-backed credentials, certificate pinning, active DB, logs |
+| **Dashboard** | Server health, L0–L3 cache hit rates, active queries, audit telemetry |
+| **Connections** | Add/edit/test ClickHouse, StarRocks, Apache Doris, Iceberg REST (DuckDB v2) connections |
+| **Schema Workspace & Cube Wizard** | Monaco YAML editor + Cube Wizard (visual or **Import SQL SELECT**) + OLAP shorthands (`folder`, `hidden`, `offset`, `exclude_dimensions`, `semi_additive`) |
+| **Query Console & Pivot Builder** | Monaco MDX editor, 4-zone **Browser Pivot Matrix**, **Drillthrough**, clean **`.xlsx` / `.odc` / `.csv` exports**, & RLS-safe **Share Links** |
+| **XMLA, MCP & PG-Wire Explorer** | Discover probes, SOAP viewer, copyable MCP agent JSON & PostgreSQL wire snippets |
+| **Logs & Event Correlation** | Paged operational logs, query audit history, `system_events`, live `EventDispatcher` SSE stream & `event_type` filters |
+| **Settings** | OlapAssistServer URL + profiles, keychain-backed credentials, certificate pinning, retention policy |
 
 **Frontend stack:** Vue 3 + Vite + Pinia + Vue Router + TanStack Table + Monaco Editor + Vue Flow + Tailwind.
 
-**Backend:** Tauri commands forward to the server's `/xmla` endpoint over HTTP (reqwest, no-proxy). MDDataSet responses are parsed into `{columns, rows}` grids in `crates/rolap-desktop/src/xmla.rs`.
+**Backend:** Tauri commands forward to the server's `/xmla` and control-plane endpoints over HTTP (reqwest, no-proxy).
 
 #### Connecting to a server it does not share a machine with
 
@@ -94,7 +95,7 @@ npm test            # unit + jest (jest-equivalent via node:test)
 npm run build       # builds dist/
 npx vite preview --outDir dist --port 1421 --strictPort --host 127.0.0.1
 # then, in another shell:
-npx playwright test --config playwright.no-webserver.config.ts   # 133 tests
+npx playwright test --config playwright.no-webserver.config.ts   # 133+ tests
 ```
 
 The suite above runs the Vue app against a **fake** Tauri IPC bridge. A second,
@@ -123,17 +124,20 @@ The real app window (debug build loads `devUrl` on 1420) needs Vite running firs
 
 | Crate | Purpose |
 |-------|---------|
-| `rolap-xmla` | SOAP/XMLA HTTP endpoint (axum), Discover/Execute, faults |
-| `rolap-mdx` | MDX lexer/parser (logos + chumsky) → AST |
-| `rolap-ir` | OLAP IR + Relational IR, the semantic query core |
-| `rolap-semantic` | Schema model: cubes, dims, hierarchies, roles, YAML loader |
-| `rolap-sql` | Relational IR → dialect SQL (ClickHouse / Doris) |
-| `rolap-connector` | DatabaseConnector trait + ADBC/native/MySQL backends |
+| `rolap-xmla` | SOAP/XMLA HTTP endpoint (axum), Discover/Execute/`DRILLTHROUGH`, faults |
+| `rolap-mdx` | MDX & `DRILLTHROUGH` lexer/parser (logos + chumsky) → AST |
+| `rolap-ir` | OLAP IR + Relational IR, RLS predicate injection, shorthands lowering |
+| `rolap-semantic` | Schema model: cubes, dims, hierarchies, shorthands, roles, YAML loader |
+| `rolap-sql` | Relational IR → dialect SQL (ClickHouse / StarRocks / Doris / DuckDB) |
+| `rolap-connector` | DatabaseConnector trait + ClickHouse / StarRocks / Doris / DuckDB+Iceberg backends |
 | `rolap-governor` | Query governance: timeouts, cardinality limits, cancellation |
-| `rolap-audit` | Query log types + pluggable sinks (Turso default) |
-| `rolap-license` | Ed25519 entitlement verification |
+| `rolap-audit` | Central Event Dispatcher + query/event audit sinks (Turso default, Postgres HA) |
+| `rolap-mcp` | Governed Model Context Protocol server (`/mcp` JSON-RPC 2.0 & stdio) |
+| `rolap-pgwire` | PostgreSQL wire v3 BI SQL endpoint (`cube-as-table` → `rolap-ir`) |
+| `rolap-cache` | Multi-tier Moka L0–L3 role-isolated result cache |
+| `rolap-license` | Offline-verifiable Ed25519 entitlement verification (`docs/LICENSING.md`) |
 | `rolap-cli` | `olapassist` binary: init, start, schema, query, explain, license… |
-| `rolap-server` | Composition root: wires everything into one binary |
+| `rolap-server` | Composition root: wires XMLA, control plane, MCP, PG-wire, and dispatcher |
 
 ### Desktop Application — OlapAssist Studio
 

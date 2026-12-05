@@ -17,7 +17,9 @@ export default defineConfig({
   use: {
     baseURL,
     trace: 'retain-on-failure',
-    channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL ?? 'chrome',
+    ...(process.env.PLAYWRIGHT_EXECUTABLE_PATH
+      ? { launchOptions: { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH } }
+      : { channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL ?? 'chrome' }),
   },
 
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],

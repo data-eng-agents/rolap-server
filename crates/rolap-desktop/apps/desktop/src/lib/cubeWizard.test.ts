@@ -6,6 +6,7 @@ import {
   humanizeIdentifier,
   inferTimePart,
   parseManualColumns,
+  parseSqlSelectToDraft,
   suggestCubeName,
   suggestJoinColumns,
   suggestLevelsFromColumns,
@@ -132,7 +133,7 @@ describe('cubeWizard helpers', () => {
     )
   })
 
-  it('validates draft rules and emits compliant cube YAML', () => {
+  it('validates draft rules and emits compliant cube YAML including OLAP shorthands', () => {
     const draft: WizardCubeDraft = {
       name: 'Sales',
       description: 'Order facts',
@@ -150,9 +151,25 @@ describe('cubeWizard helpers', () => {
           formatString: '#,###.00',
           calculated: false,
           expression: '',
+          folder: 'Revenue',
+          offset: '-1 year',
+          offsetKey: 'py_date_id',
+          excludeDimensions: ['Channel'],
+          semiAdditive: 'last_non_empty',
         },
         {
           id: 'm2',
+          name: 'Helper Cost',
+          column: 'cost',
+          aggregation: 'sum',
+          formatString: '#,###.00',
+          calculated: false,
+          expression: '',
+          folder: 'Costs',
+          hidden: true,
+        },
+        {
+          id: 'm3',
           name: 'Avg Ticket',
           column: '',
           aggregation: 'sum',
@@ -171,6 +188,8 @@ describe('cubeWizard helpers', () => {
           dimColumn: 'customer_id',
           relationship: 'many_to_one',
           hierarchyName: 'Customer',
+          isCalendar: true,
+          pyDayColumn: 'py_date_id',
           levels: [
             { id: 'l1', name: 'Country', column: 'country', timePart: '' },
             { id: 'l2', name: 'City', column: 'city', timePart: '' },
@@ -199,10 +218,78 @@ describe('cubeWizard helpers', () => {
     assert.match(yaml, /datasource: duckdb_iceberg/)
     assert.match(yaml, /fact_table: sales\.orders/)
     assert.match(yaml, /default_measure: Line Total/)
-    assert.match(yaml, /aggregation: sum/)
+    assert.match(yaml, /folder: Revenue/)
+    assert.match(yaml, /hidden: true/)
+    assert.match(yaml, /offset: -1 year/)
+    assert.match(yaml, /offset_key: py_date_id/)
+    assert.match(yaml, /exclude_dimensions: \[Channel\]/)
+    assert.match(yaml, /semi_additive: last_non_empty/)
+    assert.match(yaml, /is_calendar: true/)
+    assert.match(yaml, /py_day_column: py_date_id/)
     assert.match(yaml, /calculated: true/)
     assert.match(yaml, /fact_column: customer_id/)
     assert.match(yaml, /- name: Channel\n\s+hierarchies:/)
     assert.match(yaml, /roles: \[\]/)
+  })
+
+  it('rejects invalid offset syntax or unknown excluded dimensions in validateWizardDraft', () => {
+    const bad = validateWizardDraft({
+      name: 'Fin',
+      description: '',
+      datasource: 'ch',
+      factTable: 'fin.gl',
+      grain: 'row',
+      defaultMeasure: 'Bal',
+      filePath: 'schemas/fin_cube.yaml',
+      measures: [
+        {
+          id: 'm1',
+          name: 'Bal',
+          column: 'bal',
+          aggregation: 'sum',
+          formatString: '#,###',
+          calculated: false,
+          expression: '',
+          offset: 'last_year',
+          excludeDimensions: ['Ghost.Level'],
+          semiAdditive: 'last_non_empty',
+        },
+      ],
+      dimensions: [],
+    })
+    assert.equal(bad.valid, false)
+    assert.ok(bad.errors.some((e) => e.includes('offset')))
+    assert.ok(bad.errors.some((e) => e.includes('semi_additive')))
+    assert.ok(bad.errors.some((e) => e.includes('Ghost.Level')))
+  })
+
+  it('parses a SQL SELECT query with joins and aggregates into a Cube draft', () => {
+    const sql = `
+      -- Sample analytical query
+      SELECT
+        p.category AS ProductCategory,
+        f.sales_channel,
+        f.order_date,
+        SUM(f.net_amount) AS net_revenue,
+        COUNT(DISTINCT f.order_id) AS unique_orders
+      FROM starrocks_db.fact_orders f
+      LEFT JOIN starrocks_db.dim_product p ON f.product_id = p.id
+      WHERE f.order_date >= '2025-01-01'
+      GROUP BY p.category, f.sales_channel, f.order_date
+    `
+    const { draft, warnings } = parseSqlSelectToDraft(sql, { datasource: 'starrocks_prod' })
+    assert.equal(draft.factTable, 'starrocks_db.fact_orders')
+    assert.equal(draft.datasource, 'starrocks_prod')
+    assert.equal(draft.measures.length, 2)
+    assert.equal(draft.measures[0].name, 'Net Revenue')
+    assert.equal(draft.measures[0].column, 'net_amount')
+    assert.equal(draft.measures[0].aggregation, 'sum')
+    assert.equal(draft.measures[1].name, 'Unique Orders')
+    assert.equal(draft.measures[1].aggregation, 'count_distinct')
+
+    assert.ok(draft.dimensions.some((d) => d.table === 'starrocks_db.dim_product' && d.factColumn === 'product_id' && d.dimColumn === 'id'))
+    assert.ok(draft.dimensions.some((d) => d.degenerate && d.levels.some((l) => l.column === 'sales_channel')))
+    assert.ok(draft.dimensions.some((d) => d.degenerate && d.isCalendar && d.levels.some((l) => l.timePart === 'day')))
+    assert.ok(warnings.some((w) => w.includes('WHERE')))
   })
 })

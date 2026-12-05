@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { invoke } from '@/lib/tauri'
+import { emitWorkspaceEvent } from '@/lib/events'
 import {
   DB_TYPES,
   fromWire,
@@ -77,16 +78,28 @@ export const useConnectionsStore = defineStore('connections', () => {
     } else {
       await invoke('add_database', { database })
     }
+    emitWorkspaceEvent(
+      'connection:saved',
+      { name: draft.name, created: !editing, type: draft.type },
+      { source: 'connections' },
+    )
     await reload()
   }
 
   const remove = async (name: string) => {
     await invoke('remove_database', { name })
+    emitWorkspaceEvent('connection:removed', { name }, { source: 'connections' })
     await reload()
   }
 
   const setActive = async (name: string) => {
+    const previous = activeConnection.value?.name ?? null
     await invoke('set_active_database', { name })
+    emitWorkspaceEvent(
+      'connection:activated',
+      { name, previous },
+      { source: 'connections' },
+    )
     await reload()
   }
 
@@ -98,9 +111,23 @@ export const useConnectionsStore = defineStore('connections', () => {
    */
   const test = async (name: string) => {
     testingName.value = name
+    const startedAt = Date.now()
     try {
       await invoke('probe_database', { name })
+      emitWorkspaceEvent(
+        'connection:probed',
+        { name, ok: true, latencyMs: Date.now() - startedAt },
+        { source: 'connections' },
+      )
       return true
+    } catch (e: unknown) {
+      const error = e instanceof Error ? e.message : String(e)
+      emitWorkspaceEvent(
+        'connection:probed',
+        { name, ok: false, latencyMs: Date.now() - startedAt, error },
+        { source: 'connections', skipClientDispatcher: true },
+      )
+      throw e
     } finally {
       testingName.value = null
     }

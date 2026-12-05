@@ -310,24 +310,37 @@ Rules:
   Relational IR — never at the SQL-generation layer.** See ADR-0001. A
   calculated member must not be able to reconstruct row-security-restricted
   values by computing around a predicate that was only applied to the base
-  query.
+  query. All new BI/agent entry points — `rolap-mcp` (`/mcp`) and `rolap-pgwire`
+  (PostgreSQL wire SQL) — **must** translate through `rolap-ir` + `rolap-governor`
+  so `ADR-0001` RLS and cardinality limits hold unconditionally (ADR-0024).
+- **Central Event Dispatcher contract (`EventDispatcher` + `eventDispatcher.ts`, ADR-0022):**
+  Operational `tracing` logs, query execution logs (`query_log`), and domain
+  `SystemEvent` records flow through the single non-blocking `EventDispatcher`
+  (bounded ring buffer + `broadcast` fan-out + async `CentralAuditManager`
+  persistence) on the server, and `src/lib/eventDispatcher.ts` in Studio
+  (bridged to `log_frontend_event` with automatic `request_id`/`event_id`
+  correlation). Always dispatch through this helper instead of ad-hoc
+  uncorrelated writes; secret values (`password`, `token`, `api_key`, etc.) must
+  be redacted prior to dispatch/persistence.
 - **ClickHouse and Doris (and DuckDB, where it's used) are not
   interchangeable.** Check `rolap-connector::Capabilities` for the backend
   in question before assuming a function/rewrite is available. See
   `docs/ARCHITECTURE.md §3.6`.
 - **DuckDB is a CI/test-only backend, not a product target** (ADR-0002).
   Don't add it to user-facing deployment docs or the CLI's supported
-  `datasource` types without a new ADR superseding 0002.
+  `datasource` types without a new ADR superseding 0002 — except via the explicit
+  Path B Lakehouse federation / Iceberg REST bridge documented in ADR-0016 &
+  ADR-0021.
 - **No new storage technology without an ADR.** The project already has an
   answer for "where does this data go" — Postgres/Turso for control-plane
   metadata (ADR-0003), ClickHouse for high-volume structured logs
   (`docs/OBSERVABILITY.md §2`). Reaching for a new database because it's
   convenient for one feature is exactly the kind of decision that belongs
   in an ADR, reviewed, not made silently in a PR.
-- **The core query engine (XMLA, MDX, ClickHouse/Doris connectors,
-  single-node deployment) never gains a license check.** Paid-tier gating
-  happens at the entry point of the specific enterprise feature, never
-  inside the query path. See `docs/LICENSING.md`.
+- **The core query engine (XMLA, MDX, ClickHouse/StarRocks/Doris connectors,
+  Browser Pivot + `.xlsx`/`.odc`, single-node deployment) never gains a license
+  check.** Paid-tier gating happens strictly at the entry point of team/enterprise
+  controls (`docs/LICENSING.md`, ADR-0025), never inside the query path.
 - **The Monaco editor instance is never a `ref()`.** Keep it as a plain
   `let editor: monaco.editor.IStandaloneCodeEditor | null = null`. Vue deep-proxies
   a `ref`'s value, and Monaco mutates its own fields constantly — view state,
@@ -353,7 +366,7 @@ Rules:
   without a pinned version/checksum. See `docs/TESTING.md §5`.
 - **Dax-rs reference**: [`dax-rs`](https://github.com/daxrs/dax-rs) — Rust DAX engine with XMLA server and MDX→DAX translator (AGPL-3.0). We reference their `mdx.pest` grammar for completeness, but **do not copy code or depend on it** (license incompatibility: AGPL-3.0 vs our Apache-2.0). Our MDX parser uses `chumsky` + `logos` with its own AST/IR.
 - **Test cluster: consolidated logically, not physically (ADR-0005).**
-- **Event tracking in metadata DB (Turso).** All system events (schema changes, dimension/cube modifications, user actions) go to an `events` table in the metadata database (Turso, per ADR-0003). All executed queries (MDX + generated SQL + bound parameters) go to a `query_events` / `log_query` table. This is the single source of truth for audit and debugging — never log only to files or stdout.
+- **Event tracking in metadata DB (Turso / Postgres).** All system events (schema changes, dimension/cube modifications, drillthroughs, MCP/PG-wire calls, share/export actions, user actions) go through `EventDispatcher` → `CentralAuditManager` (`system_events` table in Turso/Postgres per ADR-0003 & ADR-0022). All executed queries (MDX + PG-wire + MCP + semantic HTTP + generated SQL) go to `query_log`. This is the single source of truth for audit and debugging — never log only to files or stdout.
   `test-workspace/` is the only live environment; the root `docker/`,
   `sample-data/`, `emondrian-config/`, `tests/compat_corpus/` placeholders
   stay frozen. Never edit both sides independently — fix the live copy in

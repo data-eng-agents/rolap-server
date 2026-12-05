@@ -9,7 +9,7 @@
 
 use axum::{routing::get, Router};
 use rolap_audit::{
-    CentralAuditManager, EventStatus, EventType, SystemEvent, TursoSink,
+    CentralAuditManager, EventDispatcher, EventStatus, EventType, SystemEvent, TursoSink,
 };
 use rolap_cache::CacheManager;
 use rolap_xmla::routes;
@@ -69,6 +69,13 @@ pub async fn serve(
     // startup decision, and it must happen before the database is opened so a
     // misconfigured service leaves no state behind.
     let bind = settings.bind_addr()?;
+    let pgwire_bind: Option<std::net::SocketAddr> = match settings.pgwire_bind.as_deref() {
+        Some(raw) => Some(
+            raw.parse()
+                .map_err(|e| anyhow::anyhow!("invalid ROLAP_PGWIRE_BIND `{raw}`: {e}"))?,
+        ),
+        None => None,
+    };
     let tls_mode = bind_policy(
         bind,
         settings.tls_cert.as_deref(),
@@ -87,9 +94,11 @@ pub async fn serve(
     // SPEC §3.3 asks for one resolved-configuration line at startup. Credentials
     // are reported as present/absent and never by value: this line is copied into
     // bug reports.
+    let pgwire_label = pgwire_bind.map(|a| a.to_string());
     tracing::info!(
         target: "config",
         bind = %bind,
+        pgwire_bind = pgwire_label.as_deref().unwrap_or("off"),
         tls = match tls_mode {
             TlsMode::Plain => "off",
             TlsMode::Tls => "on",
@@ -148,11 +157,13 @@ pub async fn serve(
     // Build the XMLA app state (primary + additional catalogs, datasources, and
     // DuckDB federation). Failing fast here is preferable to serving 500s on
     // every request.
+    let dispatcher = EventDispatcher::new(audit.clone());
+
     let state =
         pipeline::app_state_from_settings(settings)?.with_query_log(audit.query_sink().clone());
 
-    audit
-        .emit_event(
+    dispatcher
+        .dispatch_and_persist(
             SystemEvent::new(EventType::ServerStarted, EventStatus::Ok)
                 .actor("system")
                 .target(bind.to_string())
@@ -173,6 +184,7 @@ pub async fn serve(
         );
     }
 
+    let pg_dispatcher = dispatcher.clone();
     let catalog = control::catalog_for(&state);
     let control_state = control::ControlState {
         app: state.clone(),
@@ -181,7 +193,9 @@ pub async fn serve(
         // directory the file is actually in.
         log_dir,
         audit,
+        dispatcher,
         cache,
+        shared_reports: control::SharedReportStore::default(),
     };
 
     // One gate on both planes. `/xmla` was deliberately left open while the
@@ -196,6 +210,16 @@ pub async fn serve(
         .route("/healthz", get(|| async { "ok" }))
         .merge(routes::router(state.clone()).layer(gate(creds.clone())))
         .merge(control::router(control_state).layer(gate(creds.clone())));
+
+    if let Some(pg_addr) = pgwire_bind {
+        let pg_server =
+            rolap_pgwire::PgWireServer::new(state.clone(), Some(pg_dispatcher), creds.clone());
+        tokio::spawn(async move {
+            if let Err(err) = pg_server.listen(pg_addr).await {
+                tracing::error!(target: "pgwire", bind = %pg_addr, %err, "pgwire listener stopped");
+            }
+        });
+    }
 
     if settings.trust_proxy {
         tracing::warn!(

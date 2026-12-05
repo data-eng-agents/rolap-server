@@ -73,6 +73,16 @@ pub enum Aggregation {
     Avg,
 }
 
+/// Evaluation semantics for semi-additive balance/snapshot measures along
+/// the cube's calendar dimension (ADR-0023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemiAdditiveMode {
+    LastNonEmpty,
+    LastPeriodDay,
+    FirstNonEmpty,
+}
+
 /// Explicit fact↔dimension relationship (fan-out risk is first-class for
 /// columnar engines without FK guardrails — see `docs/ARCHITECTURE.md` §3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +168,14 @@ pub struct Dimension {
     pub join: Option<Join>,
     #[serde(default)]
     pub hierarchies: Vec<Hierarchy>,
+    /// Marks this dimension as the cube's calendar dimension for
+    /// period-over-period `offset` and `semi_additive` evaluation (ADR-0023).
+    #[serde(default)]
+    pub is_calendar: bool,
+    /// Optional 1:1 prior-year day key column on the calendar table for
+    /// partition-pruned retail/fiscal calendar shifts (ADR-0023).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub py_day_column: Option<String>,
 }
 
 impl Dimension {
@@ -248,6 +266,26 @@ pub struct Measure {
     /// which is what a PivotTable actually displays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_string: Option<String>,
+    /// Optional SSAS/Excel display folder (`MEASURE_DISPLAY_FOLDER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Hide intermediate helper measures from PivotTable field lists while
+    /// keeping them referenceable by calculated measures (`MEASURE_IS_VISIBLE`).
+    #[serde(default)]
+    pub hidden: bool,
+    /// Period-over-period shift shorthand (e.g. `"-1 year"`, `"-1 quarter"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<String>,
+    /// Explicit 1:1 prior-period key column for partition-pruned joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_key: Option<String>,
+    /// Dimensions or `Dimension.Level` qualifiers excluded from GROUP BY
+    /// when computing denominators for `% of Parent` / `% of Total`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_dimensions: Vec<String>,
+    /// Semi-additive snapshot evaluation mode over the calendar dimension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semi_additive: Option<SemiAdditiveMode>,
 }
 
 /// Row-security rule of a role: restrict `dimension` by `predicate`.
@@ -548,10 +586,66 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
             if m.aggregation.is_none() {
                 errors.push(ValidationError::new(
                     "plain-requires-aggregation",
-                    where_,
+                    where_.clone(),
                     "plain measures must declare an aggregation from the closed set",
                 ));
             }
+        }
+        if let Some(off) = m.offset.as_deref() {
+            if !is_valid_offset_expr(off) {
+                errors.push(ValidationError::new(
+                    "invalid-measure-offset",
+                    where_.clone(),
+                    format!(
+                        "invalid offset '{off}': expected '<signed integer> year|quarter|month|week|day'"
+                    ),
+                ));
+            }
+        }
+        for ex in &m.exclude_dimensions {
+            let trimmed = ex.trim();
+            let (dim_name, opt_lvl) = match trimmed.split_once('.') {
+                Some((d, l)) => (d.trim(), Some(l.trim())),
+                None => (trimmed, None),
+            };
+            match cube.dimension(dim_name) {
+                None => {
+                    errors.push(ValidationError::new(
+                        "unknown-excluded-dimension",
+                        where_.clone(),
+                        format!(
+                            "exclude_dimensions entry '{ex}' names no dimension on cube '{}'",
+                            cube.name
+                        ),
+                    ));
+                }
+                Some(dim) => {
+                    if let Some(lvl_name) = opt_lvl {
+                        let has_level = dim
+                            .hierarchies
+                            .iter()
+                            .flat_map(|h| h.levels.iter())
+                            .any(|l| l.name == lvl_name);
+                        if !has_level {
+                            errors.push(ValidationError::new(
+                                "unknown-excluded-dimension",
+                                where_.clone(),
+                                format!(
+                                    "exclude_dimensions entry '{ex}' names no level '{lvl_name}' on dimension '{}'",
+                                    dim.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if m.semi_additive.is_some() && !cube_has_calendar_dimension(cube) {
+            errors.push(ValidationError::new(
+                "semi-additive-requires-calendar",
+                where_,
+                "semi_additive measures require a calendar/time dimension on the cube (set is_calendar: true or add a time_part level)",
+            ));
         }
     }
 
@@ -652,6 +746,41 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
     errors
 }
 
+fn is_valid_offset_expr(raw: &str) -> bool {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    if parts[0].parse::<i32>().is_err() {
+        return false;
+    }
+    matches!(
+        parts[1].to_ascii_lowercase().as_str(),
+        "year"
+            | "years"
+            | "quarter"
+            | "quarters"
+            | "month"
+            | "months"
+            | "week"
+            | "weeks"
+            | "day"
+            | "days"
+    )
+}
+
+fn cube_has_calendar_dimension(cube: &Cube) -> bool {
+    cube.dimensions.iter().any(|d| {
+        d.is_calendar
+            || d.hierarchies
+                .iter()
+                .flat_map(|h| h.levels.iter())
+                .any(|l| l.time_part.is_some())
+            || d.name.to_ascii_lowercase().contains("time")
+            || d.name.to_ascii_lowercase().contains("date")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,6 +802,12 @@ mod tests {
                     calculated: false,
                     expression: None,
                     format_string: None,
+                    folder: None,
+                    hidden: false,
+                    offset: None,
+                    offset_key: None,
+                    exclude_dimensions: Vec::new(),
+                    semi_additive: None,
                 },
                 Measure {
                     name: "Average Order Value".to_string(),
@@ -683,6 +818,12 @@ mod tests {
                     expression: Some(
                         "[Measures].[Sales Amount] / [Measures].[Order Count]".to_string(),
                     ),
+                    folder: None,
+                    hidden: false,
+                    offset: None,
+                    offset_key: None,
+                    exclude_dimensions: Vec::new(),
+                    semi_additive: None,
                 },
             ],
             dimensions: vec![Dimension {
@@ -709,6 +850,8 @@ mod tests {
                         },
                     ],
                 }],
+                is_calendar: false,
+                py_day_column: None,
             }],
             roles: vec![Role {
                 name: "RegionalManager".to_string(),
@@ -877,5 +1020,84 @@ mod tests {
             .dimension("Order Info")
             .unwrap()
             .is_degenerate(&ice_cube.fact_table));
+    }
+
+    #[test]
+    fn shorthand_measures_and_calendar_fields_validate_and_round_trip() {
+        let yaml = r#"
+cube:
+  name: InventoryAndSales
+  datasource: clickhouse_prod
+  fact_table: analytics.fact_daily
+  grain: one row per store product day
+  measures:
+    - name: Sales LY
+      column: net_sales
+      aggregation: sum
+      folder: Time Intelligence
+      offset: "-1 year"
+      offset_key: py_day_id
+    - name: Category Total
+      column: net_sales
+      aggregation: sum
+      hidden: true
+      exclude_dimensions:
+        - Product.Product Name
+    - name: Closing Stock
+      column: on_hand_qty
+      aggregation: sum
+      folder: Inventory
+      semi_additive: last_non_empty
+  dimensions:
+    - name: Calendar
+      is_calendar: true
+      py_day_column: py_day_id
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Day
+              column: order_date
+              time_part: day
+    - name: Product
+      table: analytics.dim_product
+      join:
+        fact_column: product_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Category
+              column: category
+            - name: Product Name
+              column: name
+"#;
+        let model = SemanticModel::load_str(yaml, "shorthand.yaml").expect("valid shorthands");
+        let cube = model.cube("InventoryAndSales").unwrap();
+        let ly = cube.measure("Sales LY").unwrap();
+        assert_eq!(ly.folder.as_deref(), Some("Time Intelligence"));
+        assert_eq!(ly.offset.as_deref(), Some("-1 year"));
+        assert_eq!(ly.offset_key.as_deref(), Some("py_day_id"));
+        let cat_total = cube.measure("Category Total").unwrap();
+        assert!(cat_total.hidden);
+        assert_eq!(cat_total.exclude_dimensions, vec!["Product.Product Name"]);
+        let stock = cube.measure("Closing Stock").unwrap();
+        assert_eq!(stock.semi_additive, Some(SemiAdditiveMode::LastNonEmpty));
+        let cal = cube.dimension("Calendar").unwrap();
+        assert!(cal.is_calendar);
+        assert_eq!(cal.py_day_column.as_deref(), Some("py_day_id"));
+    }
+
+    #[test]
+    fn shorthand_validation_rejects_bad_offset_excluded_dim_and_missing_calendar() {
+        let mut cube = example_cube();
+        cube.measures[0].offset = Some("last year please".to_string());
+        cube.measures[0].exclude_dimensions = vec!["MissingDim".to_string()];
+        cube.measures[0].semi_additive = Some(SemiAdditiveMode::LastPeriodDay);
+        let errs = validate_cube(&cube);
+        let rules: Vec<&str> = errs.iter().map(|e| e.rule).collect();
+        assert!(rules.contains(&"invalid-measure-offset"), "{rules:?}");
+        assert!(rules.contains(&"unknown-excluded-dimension"), "{rules:?}");
+        assert!(rules.contains(&"semi-additive-requires-calendar"), "{rules:?}");
     }
 }

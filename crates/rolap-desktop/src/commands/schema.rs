@@ -943,9 +943,25 @@ fn y_str<'a>(m: &'a serde_yaml::Mapping, k: &str) -> Option<&'a str> {
         .and_then(|v| v.as_str())
 }
 
+fn y_bool(m: &serde_yaml::Mapping, k: &str) -> bool {
+    m.get(serde_yaml::Value::String(k.to_string()))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 fn y_seq<'a>(m: &'a serde_yaml::Mapping, k: &str) -> Option<&'a Vec<serde_yaml::Value>> {
     m.get(serde_yaml::Value::String(k.to_string()))
         .and_then(|v| v.as_sequence())
+}
+
+fn y_str_list(m: &serde_yaml::Mapping, k: &str) -> Vec<String> {
+    y_seq(m, k)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Extract cube entities from a YAML semantic model.
@@ -972,10 +988,7 @@ pub fn extract_cube_graph(
             seq.iter()
                 .filter_map(|m| m.as_mapping())
                 .map(|m| {
-                    let calculated = m
-                        .get(serde_yaml::Value::String("calculated".to_string()))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                    let calculated = y_bool(m, "calculated");
                     serde_json::json!({
                         "name": y_str(m, "name").unwrap_or(""),
                         "column": y_str(m, "column"),
@@ -985,6 +998,12 @@ pub fn extract_cube_graph(
                             y_str(m, "aggregation").unwrap_or("")
                         },
                         "expression": if calculated { y_str(m, "expression") } else { None },
+                        "folder": y_str(m, "folder"),
+                        "hidden": y_bool(m, "hidden"),
+                        "offset": y_str(m, "offset"),
+                        "offset_key": y_str(m, "offset_key"),
+                        "exclude_dimensions": y_str_list(m, "exclude_dimensions"),
+                        "semi_additive": y_str(m, "semi_additive"),
                     })
                 })
                 .collect()
@@ -1024,6 +1043,8 @@ pub fn extract_cube_graph(
                         "name": y_str(m, "name").unwrap_or(""),
                         "table": y_str(m, "table"),
                         "ref": y_str(m, "ref"),
+                        "is_calendar": y_bool(m, "is_calendar"),
+                        "py_day_column": y_str(m, "py_day_column"),
                         "join": join.map(|j| serde_json::json!({
                             "fact_column": y_str(j, "fact_column").unwrap_or(""),
                             "dim_column": y_str(j, "dim_column").unwrap_or(""),

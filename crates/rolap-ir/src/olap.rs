@@ -97,6 +97,11 @@ pub enum OlapIr {
         members: Vec<CalculatedMember>,
         body: Box<OlapIr>,
     },
+    /// Unaggregated row-level `DRILLTHROUGH [MAXROWS N]` query (ADR-0023).
+    Drillthrough {
+        source: Box<OlapIr>,
+        max_rows: Option<u32>,
+    },
 }
 
 /// Errors from semantic resolution. Every variant carries the AST [`Span`]

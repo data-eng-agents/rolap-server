@@ -144,6 +144,165 @@ pub fn encode_result(result: &QueryResult) -> String {
     mddataset::encode(&result.cellset)
 }
 
+/// Unaggregated row-level output returned by `DRILLTHROUGH [MAXROWS N]`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TabularResult {
+    pub cube: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub row_count: usize,
+    pub truncated: bool,
+    pub sql: Option<String>,
+}
+
+/// Materialize Arrow `RecordBatch`es into JSON tabular columns and rows.
+pub fn batches_to_tabular(
+    cube: String,
+    batches: &[RecordBatch],
+    max_rows: Option<usize>,
+    sql: Option<String>,
+) -> TabularResult {
+    let columns: Vec<String> = batches
+        .first()
+        .map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect())
+        .unwrap_or_default();
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut truncated = false;
+    'outer: for batch in batches {
+        for r in 0..batch.num_rows() {
+            if let Some(limit) = max_rows {
+                if rows.len() >= limit {
+                    truncated = true;
+                    break 'outer;
+                }
+            }
+            let mut row = Vec::with_capacity(batch.num_columns());
+            for col_idx in 0..batch.num_columns() {
+                row.push(cellset::array_cell_to_json(batch.column(col_idx).as_ref(), r));
+            }
+            rows.push(row);
+        }
+    }
+    let row_count = rows.len();
+    TabularResult {
+        cube,
+        columns,
+        rows,
+        row_count,
+        truncated,
+        sql,
+    }
+}
+
+/// Run a `DRILLTHROUGH [MAXROWS N] SELECT ...` statement end-to-end with
+/// `ADR-0001` row-level security and `rolap-governor` row limits enforced.
+pub async fn run_drillthrough_with_limits(
+    model: &SemanticModel,
+    connector: &dyn rolap_connector::DatabaseConnector,
+    mdx: &str,
+    role: Option<&str>,
+    session: &std::collections::BTreeMap<String, String>,
+    limits: &rolap_governor::Limits,
+    query_id: &str,
+) -> Result<TabularResult, ExecuteError> {
+    let trimmed = mdx.trim();
+    let stmt = match rolap_mdx::parse_mdx_statement(trimmed)
+        .map_err(|e| ExecuteError::Parse(format!("{e:?}")))?
+    {
+        rolap_mdx::MdxStatement::Drillthrough(dt) => rolap_mdx::MdxStatement::Drillthrough(dt),
+        rolap_mdx::MdxStatement::Select(select) => {
+            rolap_mdx::MdxStatement::Drillthrough(rolap_mdx::DrillthroughStatement {
+                max_rows: Some(1_000),
+                select,
+            })
+        }
+    };
+    let effective_limit = match &stmt {
+        rolap_mdx::MdxStatement::Drillthrough(dt) => {
+            Some(dt.max_rows.unwrap_or(1_000).clamp(1, 10_000) as usize)
+        }
+        _ => Some(1_000),
+    };
+    let ir = rolap_ir::Resolver::new(model)
+        .resolve_statement(&stmt, role)
+        .map_err(|e| ExecuteError::Resolve(e.to_string()))?;
+    let plan =
+        rolap_ir::lower(&ir, model, session).map_err(|e| ExecuteError::Lower(e.to_string()))?;
+    rolap_governor::check_cardinality(&plan.root, limits)
+        .map_err(|e| ExecuteError::Governance(e.to_string()))?;
+    let caps: Capabilities = connector.capabilities();
+    let sql = rolap_sql::compile(&plan.root, connector.name(), &caps)
+        .map_err(|e| ExecuteError::Compile(e.to_string()))?;
+    let exec_sql = if caps.supports_query_comment_tags {
+        if let Ok(req_uuid) = uuid::Uuid::parse_str(query_id.trim()) {
+            std::borrow::Cow::Owned(rolap_audit::tag_sql_with_request_id(&sql, req_uuid))
+        } else {
+            std::borrow::Cow::Borrowed(sql.as_str())
+        }
+    } else {
+        std::borrow::Cow::Borrowed(sql.as_str())
+    };
+    let batches = rolap_governor::execute_governed(connector, exec_sql.as_ref(), query_id, limits)
+        .await
+        .map_err(|e| match e {
+            rolap_governor::Error::CrossjoinCardinality { .. } => {
+                ExecuteError::Governance(e.to_string())
+            }
+            rolap_governor::Error::Timeout(limit) => ExecuteError::Governance(format!(
+                "query exceeded the {} second limit",
+                limit.as_secs_f64()
+            )),
+            rolap_governor::Error::Execution(m) => ExecuteError::Execute(m),
+        })?;
+    Ok(batches_to_tabular(
+        plan.cube_name,
+        &batches,
+        effective_limit,
+        Some(sql),
+    ))
+}
+
+/// Encode tabular `DRILLTHROUGH` rows into an XMLA rowset `<root>` element.
+pub fn encode_tabular_rowset(res: &TabularResult) -> String {
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+    let mut out = String::from(
+        "<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:rowset\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:sql=\"urn:schemas-microsoft-com:xml-sql\">\n",
+    );
+    out.push_str("<xsd:schema targetNamespace=\"urn:schemas-microsoft-com:xml-analysis:rowset\" elementFormDefault=\"qualified\"><xsd:element name=\"root\"><xsd:complexType><xsd:sequence><xsd:element name=\"row\" type=\"row\" minOccurs=\"0\" maxOccurs=\"unbounded\"/></xsd:sequence></xsd:complexType></xsd:element><xsd:complexType name=\"row\"><xsd:sequence>");
+    for (idx, col) in res.columns.iter().enumerate() {
+        let field_name = format!("c{idx}");
+        let safe_label = esc(col);
+        out.push_str(&format!(
+            "<xsd:element sql:field=\"{safe_label}\" name=\"{field_name}\" type=\"xsd:string\" minOccurs=\"0\"/>"
+        ));
+    }
+    out.push_str("</xsd:sequence></xsd:complexType></xsd:schema>\n");
+    for row in &res.rows {
+        out.push_str("<row>");
+        for (idx, val) in row.iter().enumerate() {
+            if val.is_null() {
+                continue;
+            }
+            let text = match val {
+                serde_json::Value::String(s) => esc(s),
+                other => esc(&other.to_string()),
+            };
+            out.push_str(&format!("<c{idx}>{text}</c{idx}>"));
+        }
+        out.push_str("</row>\n");
+    }
+    out.push_str("</root>");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +639,28 @@ mod tests {
             !reported.starts_with("/* rolap_request_id="),
             "QueryResult.sql must remain untagged for UI/audit clarity: {reported}"
         );
+    }
+
+    #[tokio::test]
+    async fn drillthrough_enforces_rls_predicate_and_returns_tabular_rows() {
+        let connector = RecordingConnector::new();
+        let session = BTreeMap::from([("$user.store_country".to_string(), "USA".to_string())]);
+        let res = run_drillthrough_with_limits(
+            &model(),
+            &connector,
+            "DRILLTHROUGH MAXROWS 50 SELECT {[Measures].[Unit Sales]} ON COLUMNS, {[Time].[1997]} ON ROWS FROM [Sales]",
+            Some("RegionalManager"),
+            &session,
+            &rolap_governor::Limits::default(),
+            "QID-drillthrough",
+        )
+        .await
+        .expect("drillthrough must succeed");
+        let sql = connector.captured();
+        assert!(
+            sql.contains("store_country") && sql.contains("LIMIT 50"),
+            "drillthrough SQL must include RLS filter and LIMIT 50: {sql}"
+        );
+        assert_eq!(res.cube, "Sales");
     }
 }

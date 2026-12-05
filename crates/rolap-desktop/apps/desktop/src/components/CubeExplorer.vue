@@ -7,6 +7,8 @@ import {
   ChevronDown,
   ChevronRight,
   CircleDot,
+  Eye,
+  EyeOff,
   FolderTree,
   GitBranch,
   Hash,
@@ -55,8 +57,11 @@ const errorMsg = ref<string | null>(null)
 const unavailableReason = ref<string | null>(null)
 const searchQuery = ref('')
 const expandedIds = ref<Set<string>>(new Set())
+const showHidden = ref(false)
 
-const treeNodes = computed(() => buildCubeExplorerTree(cubes.value))
+const treeNodes = computed(() =>
+  buildCubeExplorerTree(cubes.value, { includeHidden: showHidden.value }),
+)
 const isSearching = computed(() => searchQuery.value.trim().length > 0)
 const filteredTree = computed(() => filterCubeTree(treeNodes.value, searchQuery.value))
 
@@ -256,6 +261,19 @@ defineExpose({ refresh: loadCubes })
         </span>
       </div>
       <div class="flex items-center gap-0.5">
+        <button
+          type="button"
+          @click="showHidden = !showHidden"
+          :aria-pressed="showHidden"
+          data-testid="toggle-hidden-measures"
+          class="rounded p-1 transition-colors hover:bg-accent"
+          :class="showHidden ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'"
+          :title="showHidden ? 'Hide helper measures' : 'Show hidden measures'"
+          :aria-label="showHidden ? 'Hide helper measures' : 'Show hidden measures'"
+        >
+          <Eye v-if="showHidden" class="h-3.5 w-3.5" />
+          <EyeOff v-else class="h-3.5 w-3.5" />
+        </button>
         <button
           type="button"
           @click="router.push({ path: '/schema', query: { wizard: '1' } })"

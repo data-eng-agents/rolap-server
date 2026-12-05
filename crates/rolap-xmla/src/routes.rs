@@ -839,6 +839,89 @@ async fn execute_handler(state: AppState, body: String, session: Option<String>)
         &statement,
         connector.clone(),
     );
+    let is_drillthrough = statement
+        .trim_start()
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DRILLTHROUGH"));
+
+    if is_drillthrough {
+        let dt_outcome = execute::run_drillthrough_with_limits(
+            &model,
+            connector.as_ref(),
+            &statement,
+            role.as_deref(),
+            &session_map,
+            &state.limits,
+            &query_id,
+        )
+        .await;
+        drop(_in_flight_guard);
+        let audit_res: Result<execute::QueryResult, execute::ExecuteError> = match &dt_outcome {
+            Ok(tab) => Ok(execute::QueryResult {
+                cellset: crate::cellset::Cellset {
+                    cube_name: tab.cube.clone(),
+                    axes: Vec::new(),
+                    cells: Vec::new(),
+                    slicer_members: Vec::new(),
+                    measure_formats: Vec::new(),
+                    cell_properties: Vec::new(),
+                },
+                batches: Vec::new(),
+                sql: tab.sql.clone(),
+            }),
+            Err(e) => Err(match e {
+                execute::ExecuteError::Parse(m) => execute::ExecuteError::Parse(m.clone()),
+                execute::ExecuteError::Resolve(m) => execute::ExecuteError::Resolve(m.clone()),
+                execute::ExecuteError::Lower(m) => execute::ExecuteError::Lower(m.clone()),
+                execute::ExecuteError::Compile(m) => execute::ExecuteError::Compile(m.clone()),
+                execute::ExecuteError::Execute(m) => execute::ExecuteError::Execute(m.clone()),
+                execute::ExecuteError::Governance(m) => {
+                    execute::ExecuteError::Governance(m.clone())
+                }
+                execute::ExecuteError::Materialize(m) => {
+                    execute::ExecuteError::Materialize(m.clone())
+                }
+            }),
+        };
+        crate::audit::record(crate::audit::ExecuteAudit {
+            sink: &state.query_log,
+            user_id: state.audit_user,
+            tenant_id: state.audit_tenant,
+            backend: backend.clone(),
+            request_id,
+            mdx: &statement,
+            started_at,
+            started,
+            outcome: audit_res.as_ref(),
+        })
+        .await;
+        return match dt_outcome {
+            Ok(tab) => {
+                let xml = soap::execute_response(
+                    &execute::encode_tabular_rowset(&tab),
+                    session.as_deref(),
+                );
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string());
+                if let Some(sql) = tab.sql.as_deref().filter(|s| !s.is_empty()) {
+                    builder = builder.header(SQL_HEADER, crate::sqlheader::encode(sql));
+                }
+                builder.body(Body::from(xml)).unwrap()
+            }
+            Err(e) => {
+                let (status, fault) = fault_for(&e, session.as_deref());
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string())
+                    .body(Body::from(fault))
+                    .unwrap()
+            }
+        };
+    }
+
     let outcome = execute::run_mdx_with_limits(
         &model,
         connector.as_ref(),

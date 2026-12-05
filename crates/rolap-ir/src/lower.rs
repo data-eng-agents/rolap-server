@@ -47,8 +47,8 @@ use rolap_semantic::{
 
 use super::olap::{Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr};
 use super::rel::{
-    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, RelNode, RelPlan, RelTimePart,
-    SlicerMember, SortDir,
+    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, MeasureShorthandMeta, RelNode,
+    RelPlan, RelTimePart, SlicerMember, SortDir,
 };
 
 /// Lowering failures. Every variant names what could not be lowered and why
@@ -245,6 +245,125 @@ pub fn lower(
 
     let needed = needed_dims(cube, &combined, &slicer_filters, security.as_ref());
     let base = build_base(cube, &needed);
+    let measure_shorthands = collect_measure_shorthands(cube, &measure_refs);
+
+    if let Some(max_rows) = q.drillthrough_max_rows {
+        let mut node = base;
+        let mut coord_filters = slicer_filters;
+        if let Some(branch_pred) = combine_branch_filters(&combined) {
+            coord_filters.push(branch_pred);
+        }
+        if let Some(f) = and_all_opt(&coord_filters) {
+            node = RelNode::Filter {
+                source: Box::new(node),
+                predicate: f,
+            };
+        }
+        if let Some(sec) = &security {
+            node = RelNode::Filter {
+                source: Box::new(node),
+                predicate: sec.clone(),
+            };
+        }
+
+        let mut detail_columns: Vec<(String, Expr)> = Vec::new();
+        let mut projected_names: Vec<String> = Vec::new();
+        let mut seen_aliases: BTreeSet<String> = BTreeSet::new();
+
+        for cols in &axis_columns {
+            for c in cols {
+                let meta = column_meta(cube, c);
+                let alias = if meta.level_name == *c {
+                    c.rsplit('.').next().unwrap_or(c).to_string()
+                } else {
+                    format!("{}.{}", meta.hierarchy, meta.level_name)
+                };
+                if seen_aliases.insert(alias.clone()) {
+                    let (base_col, part) = RelTimePart::split_key(c);
+                    let expr = match part {
+                        Some(p) => Expr::TimePart {
+                            part: p,
+                            expr: Box::new(Expr::Column(base_col.to_string())),
+                        },
+                        None => Expr::Column(c.clone()),
+                    };
+                    detail_columns.push((alias.clone(), expr));
+                    projected_names.push(alias);
+                }
+            }
+        }
+
+        if detail_columns.is_empty() {
+            for dim in cube.dimensions.iter().take(3) {
+                if let Some(lvl) = dim.hierarchies.first().and_then(|h| h.levels.first()) {
+                    let alias = format!("{}.{}", dim.name, lvl.name);
+                    if seen_aliases.insert(alias.clone()) {
+                        detail_columns.push((alias.clone(), level_expr(dim, &cube.fact_table, lvl)));
+                        projected_names.push(alias);
+                    }
+                }
+            }
+        }
+
+        for r in &measure_refs {
+            let mname = last_segment(r);
+            if let Some(m) = cube.measure(&mname) {
+                if !m.calculated {
+                    if let Some(col) = &m.column {
+                        let alias = m.name.clone();
+                        if seen_aliases.insert(alias.clone()) {
+                            detail_columns.push((
+                                alias.clone(),
+                                Expr::Column(format!("{}.{col}", cube.fact_table)),
+                            ));
+                            projected_names.push(alias);
+                        }
+                    }
+                }
+            }
+        }
+
+        if detail_columns.is_empty() {
+            detail_columns.push((
+                "fact_row".to_string(),
+                Expr::Str("row".to_string()),
+            ));
+            projected_names.push("fact_row".to_string());
+        }
+
+        let top = RelNode::Limit {
+            source: Box::new(RelNode::Project {
+                source: Box::new(node),
+                columns: detail_columns,
+            }),
+            n: max_rows.clamp(1, 10_000),
+        };
+
+        return Ok(RelPlan {
+            root: top,
+            cube_name: cube.name.clone(),
+            axis_columns,
+            axis_branch_columns,
+            axis_column_meta,
+            axis_hierarchies,
+            axis_measure_position,
+            slicer_members,
+            axis_properties: axes
+                .iter()
+                .map(|a| a.dimension_properties.clone())
+                .collect(),
+            cell_properties: q.cell_properties.to_vec(),
+            measure_formats,
+            measure_columns: projected_names,
+            fact_table: cube.fact_table.clone(),
+            is_drillthrough: true,
+            measure_shorthands,
+        });
+    }
+
+    let mut combined = combined;
+    apply_shared_exclusions(cube, &measure_shorthands, &mut combined);
+
     let parts = PlanParts {
         cube,
         slicer: slicer_filters,
@@ -314,6 +433,8 @@ pub fn lower(
         measure_formats,
         measure_columns,
         fact_table: cube.fact_table.clone(),
+        is_drillthrough: false,
+        measure_shorthands,
     })
 }
 
@@ -327,6 +448,7 @@ struct Query<'a> {
     axes: Vec<&'a Axis>,
     /// `CELL PROPERTIES` as the client sent them (empty = none sent).
     cell_properties: &'a [String],
+    drillthrough_max_rows: Option<u32>,
 }
 
 /// Unwrap the resolver's fixed nesting (any order) into its layers. Anything
@@ -339,6 +461,7 @@ fn destructure(ir: &OlapIr) -> Result<Query<'_>, LowerError> {
         slicer: None,
         axes: Vec::new(),
         cell_properties: &[],
+        drillthrough_max_rows: None,
     };
     let mut node = ir;
     loop {
@@ -350,6 +473,15 @@ fn destructure(ir: &OlapIr) -> Result<Query<'_>, LowerError> {
                     ));
                 }
                 q.security = Some(predicate);
+                node = source;
+            }
+            OlapIr::Drillthrough { source, max_rows } => {
+                if q.drillthrough_max_rows.is_some() {
+                    return Err(LowerError::UnsupportedShape(
+                        "nested DRILLTHROUGH nodes".to_string(),
+                    ));
+                }
+                q.drillthrough_max_rows = Some(max_rows.unwrap_or(1_000).clamp(1, 10_000));
                 node = source;
             }
             OlapIr::With { members, body } => {
@@ -389,6 +521,77 @@ fn destructure(ir: &OlapIr) -> Result<Query<'_>, LowerError> {
         ));
     }
     Ok(q)
+}
+
+fn collect_measure_shorthands(cube: &Cube, measure_refs: &[String]) -> Vec<MeasureShorthandMeta> {
+    let mut out = Vec::new();
+    for r in measure_refs {
+        let alias = last_segment(r);
+        let Some(m) = cube.measure(&alias) else {
+            continue;
+        };
+        if m.folder.is_none()
+            && !m.hidden
+            && m.offset.is_none()
+            && m.offset_key.is_none()
+            && m.exclude_dimensions.is_empty()
+            && m.semi_additive.is_none()
+        {
+            continue;
+        }
+        let semi = m.semi_additive.map(|s| match s {
+            rolap_semantic::SemiAdditiveMode::LastNonEmpty => "last_non_empty".to_string(),
+            rolap_semantic::SemiAdditiveMode::LastPeriodDay => "last_period_day".to_string(),
+            rolap_semantic::SemiAdditiveMode::FirstNonEmpty => "first_non_empty".to_string(),
+        });
+        out.push(MeasureShorthandMeta {
+            alias: m.name.clone(),
+            folder: m.folder.clone(),
+            hidden: m.hidden,
+            offset: m.offset.clone(),
+            offset_key: m.offset_key.clone(),
+            exclude_dimensions: m.exclude_dimensions.clone(),
+            semi_additive: semi,
+        });
+    }
+    out
+}
+
+fn combine_branch_filters(branches: &[Branch]) -> Option<Expr> {
+    if branches.is_empty() || branches.iter().any(|b| b.filters.is_empty()) {
+        return None;
+    }
+    let mut ors = branches.iter().map(|b| and_all(b.filters.clone()));
+    let mut acc = ors.next()?;
+    for expr in ors {
+        acc = Expr::Binary {
+            left: Box::new(acc),
+            op: BinOp::Or,
+            right: Box::new(expr),
+        };
+    }
+    Some(acc)
+}
+
+fn apply_shared_exclusions(
+    cube: &Cube,
+    shorthands: &[MeasureShorthandMeta],
+    branches: &mut [Branch],
+) {
+    if shorthands.len() != 1 || shorthands[0].exclude_dimensions.is_empty() {
+        return;
+    }
+    let excluded = &shorthands[0].exclude_dimensions;
+    for b in branches.iter_mut() {
+        b.group_cols.retain(|col| {
+            let meta = column_meta(cube, col);
+            !excluded.iter().any(|ex| {
+                let t = ex.trim();
+                t.eq_ignore_ascii_case(&meta.hierarchy)
+                    || t.eq_ignore_ascii_case(&format!("{}.{}", meta.hierarchy, meta.level_name))
+            })
+        });
+    }
 }
 
 struct LowerCtx<'a> {
@@ -1734,6 +1937,8 @@ mod tests {
                 relationship: rolap_semantic::Relationship::ManyToOne,
             }),
             hierarchies: vec![],
+            is_calendar: false,
+            py_day_column: None,
         }
     }
 
@@ -1912,5 +2117,88 @@ mod tests {
             RelNode::Aggregate { ref source, .. }
             if matches!(source.as_ref(), RelNode::Scan { ref table } if table == "rolap_sales.orders")
         ));
+    }
+
+    #[test]
+    fn drillthrough_lowers_unaggregated_with_rls_and_maxrows_cap() {
+        let text = include_str!("../tests/fixtures/foodmart.yaml");
+        let model = SemanticModel::load_str(text, "foodmart.yaml").unwrap();
+        let stmt = rolap_mdx::parse_mdx_statement(
+            "DRILLTHROUGH MAXROWS 25000 SELECT {[Measures].[Unit Sales]} ON COLUMNS, {[Time].[1997].Children} ON ROWS FROM [Sales]",
+        )
+        .unwrap();
+        let ir = crate::Resolver::new(&model)
+            .resolve_statement(&stmt, Some("RegionalManager"))
+            .unwrap();
+        let session = BTreeMap::from([("$user.store_country".to_string(), "USA".to_string())]);
+        let plan = lower(&ir, &model, &session).unwrap();
+        assert!(plan.is_drillthrough);
+        // Hard cap clamped to 10_000 even when MAXROWS 25000 was asked.
+        match &plan.root {
+            RelNode::Limit { n, source } => {
+                assert_eq!(*n, 10_000);
+                match source.as_ref() {
+                    RelNode::Project { source, .. } => {
+                        let rendered = plan.render();
+                        assert!(
+                            rendered.contains("store_country"),
+                            "ADR-0001 security filter must be preserved in drillthrough: {rendered}"
+                        );
+                        assert!(matches!(source.as_ref(), RelNode::Filter { .. }));
+                    }
+                    other => panic!("expected Project below Limit, got {other:?}"),
+                }
+            }
+            other => panic!("expected Limit at root, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn measure_shorthands_drop_excluded_dimension_and_record_meta() {
+        let yaml = r#"
+cube:
+  name: Retail
+  datasource: clickhouse_prod
+  fact_table: retail.sales
+  grain: one row per receipt line
+  measures:
+    - name: Category Total
+      column: net_sales
+      aggregation: sum
+      hidden: true
+      folder: Helpers
+      exclude_dimensions:
+        - Product.Item
+  dimensions:
+    - name: Product
+      table: retail.dim_product
+      join:
+        fact_column: product_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Category
+              column: category
+            - name: Item
+              column: item_name
+"#;
+        let model = SemanticModel::load_str(yaml, "retail.yaml").unwrap();
+        let ast = rolap_mdx::parse_mdx(
+            "SELECT {[Measures].[Category Total]} ON COLUMNS, {[Product].[Item].Members} ON ROWS FROM [Retail]",
+        )
+        .unwrap();
+        let ir = crate::Resolver::new(&model).resolve(&ast, None).unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        assert_eq!(plan.measure_shorthands.len(), 1);
+        assert!(plan.measure_shorthands[0].hidden);
+        assert_eq!(plan.measure_shorthands[0].folder.as_deref(), Some("Helpers"));
+        let rendered = plan.render();
+        assert!(
+            rendered.contains("retail.dim_product.category")
+                && !rendered.contains("Aggregate by [retail.dim_product.category, retail.dim_product.item_name]"),
+            "excluded level Product.Item must be omitted from Aggregate group_by: {rendered}"
+        );
     }
 }

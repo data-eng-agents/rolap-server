@@ -553,6 +553,49 @@ fn read_f64(a: &dyn Array, row: usize) -> Option<f64> {
     }
 }
 
+/// Convert one Arrow cell into a JSON value for tabular endpoints
+/// (`DRILLTHROUGH`, PG-Wire, MCP).
+pub fn array_cell_to_json(a: &dyn Array, row: usize) -> serde_json::Value {
+    if a.is_null(row) {
+        return serde_json::Value::Null;
+    }
+    match a.data_type() {
+        DataType::Boolean => a
+            .as_any()
+            .downcast_ref::<arrow::array::BooleanArray>()
+            .map(|x| serde_json::Value::Bool(x.value(row)))
+            .unwrap_or(serde_json::Value::Null),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => {
+            if let Some(n) = read_string(a, row).and_then(|s| s.parse::<i64>().ok()) {
+                serde_json::Value::Number(n.into())
+            } else {
+                read_string(a, row)
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null)
+            }
+        }
+        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => {
+            if let Some(f) = read_f64(a, row) {
+                serde_json::Number::from_f64(f)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        _ => read_string(a, row)
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
+    }
+}
+
 /// One axis plus the row→tuple index maps [`build_cells`] needs.
 struct BuiltAxis {
     axis: Axis,

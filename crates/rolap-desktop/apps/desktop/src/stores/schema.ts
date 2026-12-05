@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { invoke } from '@/lib/tauri'
+import { emitWorkspaceEvent } from '@/lib/events'
 
 export interface SchemaFile {
   path: string
@@ -77,6 +78,11 @@ export const useSchemaStore = defineStore('schema', () => {
       file.content = res.content
       file.diskContent = res.content
       file.dirty = false
+      emitWorkspaceEvent(
+        'schema:selected',
+        { path: file.path, name: file.name },
+        { source: 'schema' },
+      )
     }
   }
 
@@ -105,11 +111,18 @@ export const useSchemaStore = defineStore('schema', () => {
         ...(remote.checks as ValidationCheck[]),
       ]
       const degraded = remote.degraded === true
+      const ok = checks.every((c) => c.passed)
       validation.value = {
-        ok: checks.every((c) => c.passed),
+        ok,
         degraded,
         checks,
       }
+      const errorCount = checks.reduce((sum, c) => sum + (c.errors?.length ?? 0), 0)
+      emitWorkspaceEvent(
+        'schema:validated',
+        { path: file.path, ok, degraded, errorCount },
+        { source: 'schema', skipClientDispatcher: true },
+      )
     } finally {
       validating.value = false
     }
@@ -133,6 +146,11 @@ export const useSchemaStore = defineStore('schema', () => {
       if (res.archive_path) {
         await loadArchive()
       }
+      emitWorkspaceEvent(
+        'schema:saved',
+        { path: file.path, noop: res.noop === true, archivePath: res.archive_path },
+        { source: 'schema' },
+      )
       return { noop: res.noop === true }
     } finally {
       saving.value = false
@@ -152,6 +170,11 @@ export const useSchemaStore = defineStore('schema', () => {
     const file = activeFile()
     if (!file) return
     await invoke('restore_schema_archive', { path: file.path, archive_path: archivePath })
+    emitWorkspaceEvent(
+      'schema:restored',
+      { path: file.path, archivePath },
+      { source: 'schema' },
+    )
     await selectFile(file.path)
     await loadArchive()
   }

@@ -184,6 +184,8 @@ mod tests {
                 relationship: Relationship::ManyToOne,
             }),
             hierarchies: vec![],
+            is_calendar: false,
+            py_day_column: None,
         }
     }
 

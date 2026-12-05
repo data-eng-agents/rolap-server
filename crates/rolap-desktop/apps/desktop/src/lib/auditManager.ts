@@ -135,6 +135,25 @@ export const EVENT_STATUS_OPTIONS: ReadonlyArray<{
   { value: 'error', label: 'Error' },
 ]
 
+export const EVENT_TYPE_OPTIONS: ReadonlyArray<{
+  value: string
+  label: string
+}> = [
+  { value: '', label: 'All event types' },
+  { value: 'server_started', label: 'Server started' },
+  { value: 'schema_reloaded', label: 'Schema reloaded' },
+  { value: 'schema_validation_failed', label: 'Schema validation failed' },
+  { value: 'query_cancelled', label: 'Query cancelled' },
+  { value: 'cache_invalidated', label: 'Cache invalidated' },
+  { value: 'drillthrough_executed', label: 'Drillthrough executed' },
+  { value: 'pivot_report_shared', label: 'Pivot report shared' },
+  { value: 'pivot_report_exported', label: 'Pivot report exported' },
+  { value: 'sql_view_imported', label: 'SQL view imported' },
+  { value: 'mcp_tool_called', label: 'MCP tool called' },
+  { value: 'pg_wire_query_executed', label: 'PG-Wire query executed' },
+  { value: 'audit_purged', label: 'Audit purged' },
+]
+
 export function eventStatusLabel(status: string): string {
   return (
     EVENT_STATUS_OPTIONS.find((opt) => opt.value === status)?.label ??

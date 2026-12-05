@@ -95,6 +95,8 @@ pub struct FileConfig {
     pub backend: Option<String>,
     /// Optional startup retention window for `query_log` & `system_events` in days.
     pub audit_retention_days: Option<u32>,
+    /// Optional listen address for the PostgreSQL v3 Wire BI endpoint (`ROLAP_PGWIRE_BIND`).
+    pub pgwire_bind: Option<String>,
     /// Additional physical datasources for multi-engine and Lakehouse routing.
     #[serde(default)]
     pub datasources: Vec<DatasourceFileEntry>,
@@ -107,6 +109,7 @@ pub struct FileConfig {
 #[derive(Debug, Default, Clone)]
 pub struct CliOverrides {
     pub bind: Option<String>,
+    pub pgwire_bind: Option<String>,
     pub port: Option<String>,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
@@ -121,6 +124,7 @@ pub struct CliOverrides {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub bind: Option<String>,
+    pub pgwire_bind: Option<String>,
     pub port: Option<String>,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
@@ -140,6 +144,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             bind: None,
+            pgwire_bind: None,
             port: None,
             tls_cert: None,
             tls_key: None,
@@ -203,6 +208,11 @@ pub fn resolve(
 ) -> Settings {
     Settings {
         bind: pick(cli.bind.as_ref(), || env("ROLAP_BIND"), file.bind.as_ref()),
+        pgwire_bind: pick(
+            cli.pgwire_bind.as_ref(),
+            || env("ROLAP_PGWIRE_BIND"),
+            file.pgwire_bind.as_ref(),
+        ),
         port: pick(
             cli.port.as_ref(),
             || env("ROLAP_SERVER_PORT"),
@@ -1334,5 +1344,33 @@ schema = "/etc/rolap/finance.yaml"
         assert_eq!(ice.backend.as_deref(), Some("duckdb"));
         assert_eq!(ice.datasources.len(), 1);
         assert_eq!(ice.datasources[0].kind, DatasourceKind::IcebergRest);
+    }
+
+    #[test]
+    fn pgwire_bind_resolves_from_cli_env_and_file() {
+        let file = FileConfig {
+            pgwire_bind: Some("127.0.0.1:5433".into()),
+            ..Default::default()
+        };
+        let from_file = resolve(&CliOverrides::default(), no_env, &file);
+        assert_eq!(from_file.pgwire_bind.as_deref(), Some("127.0.0.1:5433"));
+
+        let from_env = resolve(
+            &CliOverrides::default(),
+            |k| (k == "ROLAP_PGWIRE_BIND").then(|| "127.0.0.1:5544".into()),
+            &file,
+        );
+        assert_eq!(from_env.pgwire_bind.as_deref(), Some("127.0.0.1:5544"));
+
+        let cli = CliOverrides {
+            pgwire_bind: Some("127.0.0.1:5655".into()),
+            ..Default::default()
+        };
+        let from_cli = resolve(
+            &cli,
+            |k| (k == "ROLAP_PGWIRE_BIND").then(|| "127.0.0.1:5544".into()),
+            &file,
+        );
+        assert_eq!(from_cli.pgwire_bind.as_deref(), Some("127.0.0.1:5655"));
     }
 }

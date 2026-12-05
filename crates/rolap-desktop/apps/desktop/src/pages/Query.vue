@@ -1,31 +1,38 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft } from '@lucide/vue'
+import { useRoute } from 'vue-router'
+import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft, Table2, Code2 } from '@lucide/vue'
 import { createColumnHelper, getCoreRowModel, useVueTable } from '@tanstack/vue-table'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useQueryTabsStore, type QueryTab } from '@/stores/queryTabs'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
+import { emitWorkspaceEvent } from '@/lib/events'
 import { kindOf } from '@/lib/columnKinds'
 import { buildCsv } from '@/lib/csv'
 import { formatSql } from '@/lib/sqlFormat'
 import { formatCell } from '@/lib/formatCell'
 import { computeColumnWidths } from '@/lib/computeColumnWidths'
 import type { CubeMeta } from '@/lib/mdxLanguage'
+import { decodePivotShareState, type PivotZoneConfig } from '@/lib/pivotMatrix'
 import Editor from '@/components/QueryEditor.vue'
 import CubeExplorer from '@/components/CubeExplorer.vue'
+import PivotMatrix from '@/components/PivotMatrix.vue'
 import Button from '@/components/ui/button.vue'
 import Input from '@/components/ui/input.vue'
 import Label from '@/components/ui/label.vue'
 import Dialog from '@/components/ui/dialog.vue'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
+const route = useRoute()
 const store = useQueryTabsStore()
 const toast = useToast()
 
 const editorRef = ref<InstanceType<typeof Editor> | null>(null)
 const semanticCubes = ref<CubeMeta[]>([])
 const showExplorer = ref(true)
+const consoleMode = ref<'console' | 'pivot'>('console')
+const initialPivotConfig = ref<PivotZoneConfig | null>(null)
 const historySearch = ref('')
 const rightPane = ref<'history' | 'saved'>('history')
 const saveDialogOpen = ref(false)
@@ -347,6 +354,15 @@ const executeQuery = async () => {
       executionTimeMs: result.executionTimeMs,
       success: true,
     })
+    emitWorkspaceEvent(
+      'query:executed',
+      {
+        tabId: tab.id,
+        rowCount: result.rowCount,
+        elapsedMs: result.executionTimeMs,
+      },
+      { source: 'query' },
+    )
     toast.success(`Query executed — ${result.rowCount} rows in ${result.executionTimeMs}ms`)
   } catch (e: any) {
     // Tauri rejects with a plain string for Err(String) — preserve it verbatim
@@ -359,6 +375,11 @@ const executeQuery = async () => {
       executionTimeMs: 0,
       success: false,
     })
+    emitWorkspaceEvent(
+      'query:failed',
+      { tabId: tab.id, message: errorMsg },
+      { source: 'query', skipClientDispatcher: true },
+    )
     toast.error(errorMsg)
   } finally {
     store.setTabRunning(tab.id, false)
@@ -369,6 +390,7 @@ const cancelQuery = () => {
   const tab = activeTab.value
   if (tab?.running) {
     store.cancelExecution(tab.id)
+    emitWorkspaceEvent('query:cancelled', { tabId: tab.id }, { source: 'query' })
     toast.info('Query cancelled — late results will be discarded')
   }
 }
@@ -509,7 +531,38 @@ const insertFromExplorer = (payload: {
 
 const openCubeQuery = (payload: { cubeName: string; mdx: string }) => {
   const tab = store.createTab(payload.mdx, payload.cubeName)
+  consoleMode.value = 'console'
   toast.success(`Opened "${tab.title}" in a new tab`)
+}
+
+const openPivotMdx = (payload: { cubeName: string; mdx: string }) => {
+  const tab = store.createTab(payload.mdx, payload.cubeName)
+  consoleMode.value = 'console'
+  toast.success(`Opened "${tab.title}" in a new tab`)
+}
+
+async function hydratePivotFromRoute() {
+  const reportId = typeof route.query.report === 'string' ? route.query.report.trim() : ''
+  const encodedPivot = typeof route.query.pivot === 'string' ? route.query.pivot.trim() : ''
+  if (reportId) {
+    try {
+      const rec = await invoke<{ config?: PivotZoneConfig }>('get_pivot_report', { id: reportId })
+      if (rec?.config && rec.config.cube) {
+        initialPivotConfig.value = rec.config
+        consoleMode.value = 'pivot'
+        return
+      }
+    } catch {
+      // Fallback to encoded state parameter if server store is cold or offline.
+    }
+  }
+  if (encodedPivot) {
+    const decoded = decodePivotShareState(encodedPivot)
+    if (decoded) {
+      initialPivotConfig.value = decoded
+      consoleMode.value = 'pivot'
+    }
+  }
 }
 
 const onKeydown = (e: KeyboardEvent) => {
@@ -520,13 +573,13 @@ const onKeydown = (e: KeyboardEvent) => {
   // fires after the editor and never receives Ctrl+Enter or Ctrl+S at all. The
   // stub binds nothing, which is why this tested green until the suite ran
   // against the real editor.
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && consoleMode.value === 'console') {
     e.preventDefault()
     // Stop here so the editor does not also act on a shortcut the console owns.
     e.stopPropagation()
     executeQuery()
   }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && consoleMode.value === 'console') {
     e.preventDefault()
     e.stopPropagation()
     openSaveDialog()
@@ -540,6 +593,7 @@ onMounted(() => {
   } else if (!store.activeTabId && store.tabs.length > 0) {
     store.activateTab(store.tabs[0].id)
   }
+  void hydratePivotFromRoute()
   syncBreadcrumbs()
 })
 
@@ -593,43 +647,67 @@ onUnmounted(() => {
       @cubes-loaded="onCubesLoaded"
     />
 
-    <!-- Pane 2: Editor + Results -->
-    <div class="flex flex-1 flex-col min-w-0">
+    <!-- Pane 2: Editor + Results OR Browser Pivot Builder -->
+    <div class="flex flex-1 flex-col min-w-0 overflow-hidden">
       <!-- Toolbar -->
-      <div class="flex h-10 flex-shrink-0 items-center justify-between border-b px-3">
-        <div class="flex items-center gap-2">
-          <button
-            @click="executeQuery"
-            :disabled="!activeTab?.mdx?.trim() || activeTab?.running"
-            class="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
-          >
-            <Play class="h-3 w-3" />
-            Run
-          </button>
-          <button
-            v-if="activeTab?.running"
-            @click="cancelQuery"
-            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-input px-3 text-xs font-medium transition-colors hover:bg-accent"
-          >
-            <Square class="h-3 w-3" />
-            Cancel
-          </button>
-          <span class="text-xs text-muted-foreground">Ctrl+Enter</span>
-          <button
-            @click="openSaveDialog"
-            :disabled="!activeTab?.mdx?.trim()"
-            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-input px-3 text-xs font-medium transition-colors hover:bg-accent disabled:opacity-50"
-            title="Save query with a name (Ctrl+S)"
-          >
-            <Save class="h-3 w-3" />
-            Save
-          </button>
+      <div class="flex min-h-10 flex-shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <div class="inline-flex shrink-0 rounded-md border border-border bg-muted p-0.5">
+            <button
+              type="button"
+              data-testid="mode-mdx"
+              @click="consoleMode = 'console'"
+              class="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-xs font-medium transition-colors"
+              :class="consoleMode === 'console' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+            >
+              <Code2 class="h-3 w-3" />
+              MDX Console
+            </button>
+            <button
+              type="button"
+              data-testid="mode-pivot"
+              @click="consoleMode = 'pivot'"
+              class="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-xs font-medium transition-colors"
+              :class="consoleMode === 'pivot' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+            >
+              <Table2 class="h-3 w-3" />
+              Pivot Builder
+            </button>
+          </div>
+          <template v-if="consoleMode === 'console'">
+            <button
+              @click="executeQuery"
+              :disabled="!activeTab?.mdx?.trim() || activeTab?.running"
+              class="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+            >
+              <Play class="h-3 w-3" />
+              Run
+            </button>
+            <button
+              v-if="activeTab?.running"
+              @click="cancelQuery"
+              class="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent"
+            >
+              <Square class="h-3 w-3" />
+              Cancel
+            </button>
+            <span class="hidden xl:inline text-xs text-muted-foreground">Ctrl+Enter</span>
+            <button
+              @click="openSaveDialog"
+              :disabled="!activeTab?.mdx?.trim()"
+              class="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent disabled:opacity-50"
+              title="Save query with a name (Ctrl+S)"
+            >
+              <Save class="h-3 w-3" />
+              Save
+            </button>
+          </template>
           <button
             type="button"
             @click="showExplorer = !showExplorer"
             :aria-pressed="showExplorer"
             data-testid="toggle-cube-explorer"
-            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent"
+            class="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent"
             :class="showExplorer ? 'bg-accent text-accent-foreground' : 'text-muted-foreground'"
             title="Toggle Cube Explorer"
           >
@@ -639,7 +717,7 @@ onUnmounted(() => {
         </div>
         <div class="flex items-center gap-2">
           <span
-            v-if="statusBadge"
+            v-if="statusBadge && consoleMode === 'console'"
             class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium"
             :class="statusBadgeClass"
           >
@@ -651,6 +729,14 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <PivotMatrix
+        v-if="consoleMode === 'pivot'"
+        :cubes="semanticCubes"
+        :initial-config="initialPivotConfig"
+        @open-mdx="openPivotMdx"
+      />
+
+      <template v-else>
       <!-- Examples: 3 quick-load buttons -->
       <div class="grid flex-shrink-0 grid-cols-3 gap-2 border-b px-3 py-2">
         <button
@@ -882,6 +968,7 @@ onUnmounted(() => {
           <span>{{ activeTab.result.executionTimeMs }}ms</span>
         </div>
       </div>
+      </template>
     </div>
 
     <!-- Pane 3: History / Saved -->

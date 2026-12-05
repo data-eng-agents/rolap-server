@@ -23,8 +23,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use rolap_audit::{
-    CentralAuditManager, EventFilter, EventStatus, EventType, QueryFilter, QueryStatus,
-    SystemEvent,
+    CentralAuditManager, EventDispatcher, EventFilter, EventStatus, EventType, QueryFilter,
+    QueryLogEntry, QueryStatus, SystemEvent,
 };
 use rolap_cache::CacheManager;
 use rolap_xmla::routes::{AppState, ExecutionPath};
@@ -34,6 +34,31 @@ use crate::auth::{self, AuthOutcome};
 use crate::logs;
 use crate::pipeline;
 use crate::validate::{validate_content, PhysicalCatalog};
+
+/// Thread-safe in-memory store for shared Pivot report definitions.
+///
+/// Stores query layout metadata ONLY — zero cached result rows — so every
+/// user opening a share link re-evaluates the underlying MDX under their own
+/// RLS role (ADR-0001).
+#[derive(Clone, Default)]
+pub struct SharedReportStore(Arc<tokio::sync::RwLock<BTreeMap<String, PivotReportRecord>>>);
+
+impl SharedReportStore {
+    pub async fn insert(&self, record: PivotReportRecord) {
+        self.0.write().await.insert(record.id.clone(), record);
+    }
+
+    pub async fn get(&self, id: &str) -> Option<PivotReportRecord> {
+        self.0.read().await.get(id).cloned()
+    }
+
+    pub async fn list(&self) -> Vec<PivotReportRecord> {
+        let guard = self.0.read().await;
+        let mut items: Vec<PivotReportRecord> = guard.values().cloned().collect();
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        items
+    }
+}
 
 /// State shared by the control router.
 #[derive(Clone)]
@@ -45,8 +70,12 @@ pub struct ControlState {
     pub log_dir: std::path::PathBuf,
     /// Centralized log/event/query audit manager (ADR-0019).
     pub audit: Arc<CentralAuditManager>,
+    /// Central Event Dispatcher uniting ring buffer, live broadcast & audit persistence (ADR-0022).
+    pub dispatcher: Arc<EventDispatcher>,
     /// Four-tier in-process cache manager (L0-L3 moka).
     pub cache: Arc<CacheManager>,
+    /// Governed pivot report definitions (query definition only, RLS-evaluated on open).
+    pub shared_reports: SharedReportStore,
 }
 
 /// Build the authenticated control router.
@@ -63,6 +92,8 @@ pub fn router(state: ControlState) -> Router {
         .route("/logs/app", get(read_app_log))
         // Centralized audit events, summary, active query cancellation & cache stats.
         .route("/logs/events", get(list_events).delete(purge_events))
+        .route("/logs/events/recent", get(recent_events))
+        .route("/logs/events/stream", get(stream_events))
         .route("/logs/summary", get(audit_summary))
         .route("/queries/active", get(list_active_queries))
         .route("/queries/{request_id}/cancel", post(cancel_active_query))
@@ -74,6 +105,10 @@ pub fn router(state: ControlState) -> Router {
         .route("/catalog/columns", get(list_catalog_columns))
         .route("/catalog/preview", get(preview_catalog_table))
         .route("/semantic/query", post(semantic_query))
+        .route("/semantic/drillthrough", post(semantic_drillthrough))
+        .route("/pivot/reports", get(list_pivot_reports).post(create_pivot_report))
+        .route("/pivot/reports/{id}", get(get_pivot_report))
+        .route("/mcp", post(mcp_rpc))
         .with_state(state)
 }
 
@@ -184,8 +219,8 @@ async fn validate_schema(
     let report = validate_content(content, &path, &state.catalog).await;
     if report.get("ok").and_then(|v| v.as_bool()) == Some(false) {
         state
-            .audit
-            .emit_event(
+            .dispatcher
+            .dispatch_and_persist(
                 SystemEvent::new(EventType::SchemaValidationFailed, EventStatus::Warn)
                     .actor("control_plane")
                     .target(path.clone())
@@ -210,8 +245,8 @@ async fn reload_schema(State(state): State<ControlState>, headers: HeaderMap) ->
         Err(e) => {
             let safe_err = rolap_logging::redact_secret(&e.to_string());
             state
-                .audit
-                .emit_event(
+                .dispatcher
+                .dispatch_and_persist(
                     SystemEvent::new(EventType::SchemaReloaded, EventStatus::Error)
                         .actor("control_plane")
                         .target(path.display().to_string())
@@ -232,8 +267,8 @@ async fn reload_schema(State(state): State<ControlState>, headers: HeaderMap) ->
     state.app.replace_model(model);
     state.cache.clear_all();
     state
-        .audit
-        .emit_event(
+        .dispatcher
+        .dispatch_and_persist(
             SystemEvent::new(EventType::SchemaReloaded, EventStatus::Ok)
                 .actor("control_plane")
                 .target(path.display().to_string())
@@ -306,6 +341,8 @@ pub const CAPABILITIES: &[&str] = &[
     // Covers both `/logs/app/files` and `/logs/app`.
     "logs.app",
     "logs.events",
+    "logs.events.recent",
+    "logs.events.stream",
     "logs.summary",
     "queries.manage",
     "cache.manage",
@@ -313,6 +350,10 @@ pub const CAPABILITIES: &[&str] = &[
     "datasources.list",
     "catalog.introspect",
     "semantic.query",
+    "semantic.drillthrough",
+    "pivot.reports",
+    "mcp.tools",
+    "pgwire.sql",
 ];
 
 /// Default page size for `GET /logs/queries`; the desktop UI shows this many.
@@ -383,8 +424,8 @@ async fn purge_queries(
     match state.app.query_log().purge(cutoff).await {
         Ok(deleted) => {
             state
-                .audit
-                .emit_event(
+                .dispatcher
+                .dispatch_and_persist(
                     SystemEvent::new(EventType::AuditPurged, EventStatus::Ok)
                         .actor("control_plane")
                         .target("query_log")
@@ -482,6 +523,94 @@ async fn list_events(
     .into_response()
 }
 
+/// `GET /logs/events/recent?limit=&event_type=&status=` — O(1) recent ring buffer snapshot.
+async fn recent_events(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let limit = match parse_bounded(&params, "limit", 50, 1, 500) {
+        Ok(n) => n,
+        Err(msg) => return bad_request(msg),
+    };
+    let status = match params
+        .get("status")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match parse_event_status(raw) {
+            Ok(st) => Some(st),
+            Err(msg) => return bad_request(msg),
+        },
+        None => None,
+    };
+    let event_type = params
+        .get("event_type")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let entries = state.dispatcher.recent(limit, event_type, status);
+    Json(json!({
+        "entries": entries,
+        "count": entries.len(),
+        "stats": state.dispatcher.stats(),
+    }))
+    .into_response()
+}
+
+/// `GET /logs/events/stream?limit=&wait_ms=` — SSE frame of recent + live dispatched events.
+async fn stream_events(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let limit = match parse_bounded(&params, "limit", 20, 0, 200) {
+        Ok(n) => n,
+        Err(msg) => return bad_request(msg),
+    };
+    let wait_ms = match parse_bounded(&params, "wait_ms", 250, 0, 15_000) {
+        Ok(n) => n,
+        Err(msg) => return bad_request(msg),
+    };
+    let mut rx = state.dispatcher.subscribe();
+    let mut sse_body = String::from("retry: 2000\n\n");
+    if limit > 0 {
+        for ev in state.dispatcher.recent(limit, None, None).into_iter().rev() {
+            if let Ok(payload) = serde_json::to_string(&ev) {
+                sse_body.push_str(&format!(
+                    "id: {}\nevent: {}\ndata: {payload}\n\n",
+                    ev.event_id,
+                    ev.event_type.as_str()
+                ));
+            }
+        }
+    }
+    if wait_ms > 0 {
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(wait_ms as u64), rx.recv()).await
+        {
+            if let Ok(payload) = serde_json::to_string(&ev) {
+                sse_body.push_str(&format!(
+                    "id: {}\nevent: {}\ndata: {payload}\n\n",
+                    ev.event_id,
+                    ev.event_type.as_str()
+                ));
+            }
+        }
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(axum::body::Body::from(sse_body))
+        .unwrap()
+}
+
 /// `DELETE /logs/events?older_than_days=N` or `?all=true`.
 async fn purge_events(
     State(state): State<ControlState>,
@@ -518,6 +647,7 @@ async fn audit_summary(State(state): State<ControlState>, headers: HeaderMap) ->
         "audit": summary,
         "active_queries": state.app.in_flight().count(),
         "cache": state.cache.stats(),
+        "dispatcher": state.dispatcher.stats(),
     }))
     .into_response()
 }
@@ -566,8 +696,8 @@ async fn cancel_active_query(
     match cancel_result {
         Ok(()) => {
             state
-                .audit
-                .emit_event(
+                .dispatcher
+                .dispatch_and_persist(
                     SystemEvent::new(EventType::QueryCancelled, EventStatus::Warn)
                         .actor("control_plane")
                         .target(entry.cube)
@@ -580,8 +710,8 @@ async fn cancel_active_query(
         Err(err) => {
             let safe_err = rolap_logging::redact_secret(&err.to_string());
             state
-                .audit
-                .emit_event(
+                .dispatcher
+                .dispatch_and_persist(
                     SystemEvent::new(EventType::QueryCancelled, EventStatus::Error)
                         .actor("control_plane")
                         .target(entry.cube)
@@ -652,8 +782,8 @@ async fn cache_invalidate(
     };
 
     state
-        .audit
-        .emit_event(
+        .dispatcher
+        .dispatch_and_persist(
             SystemEvent::new(EventType::CacheInvalidated, EventStatus::Ok)
                 .actor("control_plane")
                 .target(scope.clone())
@@ -1082,17 +1212,49 @@ async fn preview_catalog_table(
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-struct SemanticDimensionRef {
-    dimension: String,
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct SemanticDimensionRef {
+    pub dimension: String,
     #[serde(default)]
-    hierarchy: Option<String>,
-    level: String,
+    pub hierarchy: Option<String>,
+    pub level: String,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-struct SemanticFilterRef {
-    member: String,
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct SemanticFilterRef {
+    pub member: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct PivotReportConfig {
+    #[serde(default)]
+    pub catalog: Option<String>,
+    pub cube: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub rows: Vec<SemanticDimensionRef>,
+    #[serde(default)]
+    pub columns: Vec<SemanticDimensionRef>,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub filters: Vec<SemanticFilterRef>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CreatePivotReportRequest {
+    pub name: String,
+    #[serde(flatten)]
+    pub config: PivotReportConfig,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PivotReportRecord {
+    pub id: String,
+    pub name: String,
+    pub config: PivotReportConfig,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1678,6 +1840,421 @@ async fn execute_semantic_query(state: &ControlState, body: &str) -> Response {
     }
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SemanticDrillthroughRequest {
+    #[serde(default)]
+    catalog: Option<String>,
+    cube: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    measures: Vec<String>,
+    #[serde(default)]
+    dimensions: Vec<SemanticDimensionRef>,
+    #[serde(default)]
+    filters: Vec<SemanticFilterRef>,
+    /// Cell coordinate member paths (`"[Dim].[Member]"`) added to the slicer.
+    #[serde(default)]
+    coordinates: Vec<String>,
+    #[serde(default)]
+    max_rows: Option<u32>,
+    /// Optional explicit `DRILLTHROUGH ...` MDX query.
+    #[serde(default)]
+    mdx: Option<String>,
+}
+
+fn build_drillthrough_mdx(req: &SemanticDrillthroughRequest) -> Result<(String, String, u32), String> {
+    let cube = sanitize_mdx_segment(&req.cube, "cube")?;
+    let max_rows = req.max_rows.unwrap_or(1_000).clamp(1, 10_000);
+
+    if let Some(raw_mdx) = req.mdx.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = rolap_mdx::parse_mdx_statement(raw_mdx)
+            .map_err(|e| format!("invalid DRILLTHROUGH MDX: {e:?}"))?;
+        let effective_rows = match parsed {
+            rolap_mdx::MdxStatement::Drillthrough(dt) => dt.max_rows.unwrap_or(max_rows).clamp(1, 10_000),
+            rolap_mdx::MdxStatement::Select(_) => max_rows,
+        };
+        return Ok((cube, raw_mdx.to_string(), effective_rows));
+    }
+
+    let measures = if req.measures.is_empty() {
+        vec![]
+    } else {
+        req.measures
+            .iter()
+            .map(|m| format_mdx_measure(m))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let cols_axis = if measures.is_empty() {
+        "{} ON COLUMNS".to_string()
+    } else {
+        format!("{{{}}} ON COLUMNS", measures.join(", "))
+    };
+
+    let mut axes = vec![cols_axis];
+    if !req.dimensions.is_empty() {
+        let mut dim_sets = Vec::with_capacity(req.dimensions.len());
+        for d in &req.dimensions {
+            let dim = sanitize_mdx_segment(&d.dimension, "dimension")?;
+            let level = sanitize_mdx_segment(&d.level, "level")?;
+            let expr = match d.hierarchy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => {
+                    let hier = sanitize_mdx_segment(h, "hierarchy")?;
+                    format!("[{dim}].[{hier}].[{level}].Members")
+                }
+                None => format!("[{dim}].[{level}].Members"),
+            };
+            dim_sets.push(expr);
+        }
+        let rows_set = if dim_sets.len() == 1 {
+            dim_sets.into_iter().next().unwrap()
+        } else {
+            format!("CrossJoin({})", dim_sets.join(", "))
+        };
+        axes.push(format!("NON EMPTY {rows_set} ON ROWS"));
+    }
+
+    let mut slicer_members: Vec<String> = Vec::new();
+    for f in &req.filters {
+        slicer_members.push(format_mdx_member_path(&f.member)?);
+    }
+    for coord in &req.coordinates {
+        let formatted = format_mdx_member_path(coord)?;
+        if !slicer_members.contains(&formatted) {
+            slicer_members.push(formatted);
+        }
+    }
+    let where_clause = if slicer_members.is_empty() {
+        String::new()
+    } else if slicer_members.len() == 1 {
+        format!(" WHERE {}", slicer_members[0])
+    } else {
+        format!(" WHERE ({})", slicer_members.join(", "))
+    };
+
+    let mdx = format!(
+        "DRILLTHROUGH MAXROWS {max_rows} SELECT {} FROM [{cube}]{where_clause}",
+        axes.join(", ")
+    );
+    Ok((cube, mdx, max_rows))
+}
+
+/// `POST /semantic/drillthrough` — governed unaggregated detail retrieval.
+async fn semantic_drillthrough(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    execute_semantic_drillthrough(&state, &body).await
+}
+
+async fn execute_semantic_drillthrough(state: &ControlState, body: &str) -> Response {
+    let req: SemanticDrillthroughRequest = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => return bad_request(format!("malformed drillthrough payload: {e}")),
+    };
+    let (cube_name, mdx, effective_max_rows) = match build_drillthrough_mdx(&req) {
+        Ok(triple) => triple,
+        Err(msg) => return bad_request(msg),
+    };
+
+    let catalog_name = req
+        .catalog
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| state.app.catalogs().primary_name());
+
+    let model = match state.app.model_for_catalog(req.catalog.as_deref()) {
+        Some(m) => m,
+        None => return bad_request(format!("unknown catalog '{catalog_name}'")),
+    };
+    if model.cube(&cube_name).is_none() {
+        return bad_request(format!(
+            "unknown cube '{cube_name}' in catalog '{catalog_name}'"
+        ));
+    }
+
+    let role = req
+        .role
+        .clone()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            std::env::var("ROLAP_XMLA_ROLE")
+                .ok()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+        });
+
+    let request_id = uuid::Uuid::new_v4();
+    let query_id = request_id.to_string();
+    let started_at = Utc::now();
+    let started = Instant::now();
+
+    let (connector, exec_path) = state.app.resolve_execution_target(&model, Some(&cube_name));
+    let backend = match &exec_path {
+        Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
+        _ => connector.name().to_string(),
+    };
+
+    let _in_flight_guard = state.app.in_flight().register_with_connector(
+        request_id,
+        cube_name.clone(),
+        Some(backend.clone()),
+        &mdx,
+        connector.clone(),
+    );
+
+    let session_map = BTreeMap::new();
+    let outcome = rolap_xmla::execute::run_drillthrough_with_limits(
+        &model,
+        connector.as_ref(),
+        &mdx,
+        role.as_deref(),
+        &session_map,
+        state.app.limits(),
+        &query_id,
+    )
+    .await;
+    drop(_in_flight_guard);
+
+    let duration_ms = started.elapsed().as_millis() as i64;
+    let audit_entry = match &outcome {
+        Ok(tab) => QueryLogEntry {
+            request_id,
+            user_id: state.app.audit_user(),
+            tenant_id: state.app.audit_tenant(),
+            cube: tab.cube.clone(),
+            mdx_text: mdx.clone(),
+            compiled_sql: tab.sql.clone(),
+            backend: Some(backend.clone()),
+            started_at,
+            duration_ms: Some(duration_ms),
+            row_count: Some(tab.row_count as i64),
+            status: QueryStatus::Success,
+            error_message: None,
+        },
+        Err(err) => QueryLogEntry {
+            request_id,
+            user_id: state.app.audit_user(),
+            tenant_id: state.app.audit_tenant(),
+            cube: cube_name.clone(),
+            mdx_text: mdx.clone(),
+            compiled_sql: None,
+            backend: Some(backend.clone()),
+            started_at,
+            duration_ms: Some(duration_ms),
+            row_count: None,
+            status: match err {
+                rolap_xmla::execute::ExecuteError::Governance(_) => QueryStatus::GovernorRejected,
+                _ => QueryStatus::Error,
+            },
+            error_message: Some(err.to_string()),
+        },
+    };
+    let _ = state.app.query_log().record(&audit_entry).await;
+
+    match outcome {
+        Ok(tab) => {
+            state.dispatcher.dispatch(
+                SystemEvent::new(EventType::DrillthroughExecuted, EventStatus::Ok)
+                    .actor("control_plane")
+                    .target(format!("{catalog_name}.{cube_name}"))
+                    .request_id(request_id)
+                    .detail(format!(
+                        "rows={} max_rows={} truncated={}",
+                        tab.row_count, effective_max_rows, tab.truncated
+                    )),
+            );
+            let mut resp = Json(json!({
+                "request_id": query_id,
+                "catalog": catalog_name,
+                "cube": tab.cube,
+                "dialect": backend,
+                "mdx": mdx,
+                "sql": tab.sql,
+                "columns": tab.columns,
+                "rows": tab.rows,
+                "row_count": tab.row_count,
+                "truncated": tab.truncated,
+                "max_rows": effective_max_rows,
+            }))
+            .into_response();
+            if let Ok(hdr_val) = request_id.to_string().parse() {
+                resp.headers_mut()
+                    .insert(rolap_xmla::audit::REQUEST_ID_HEADER, hdr_val);
+            }
+            resp
+        }
+        Err(err) => {
+            state.dispatcher.dispatch(
+                SystemEvent::new(EventType::DrillthroughExecuted, EventStatus::Error)
+                    .actor("control_plane")
+                    .target(format!("{catalog_name}.{cube_name}"))
+                    .request_id(request_id)
+                    .detail(err.to_string()),
+            );
+            let status = match &err {
+                rolap_xmla::execute::ExecuteError::Parse(_)
+                | rolap_xmla::execute::ExecuteError::Resolve(_)
+                | rolap_xmla::execute::ExecuteError::Lower(_)
+                | rolap_xmla::execute::ExecuteError::Governance(_) => StatusCode::BAD_REQUEST,
+                rolap_xmla::execute::ExecuteError::Compile(_)
+                | rolap_xmla::execute::ExecuteError::Execute(_)
+                | rolap_xmla::execute::ExecuteError::Materialize(_) => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            let mut resp = (
+                status,
+                Json(json!({
+                    "error": err.to_string(),
+                    "request_id": query_id,
+                })),
+            )
+                .into_response();
+            if let Ok(hdr_val) = request_id.to_string().parse() {
+                resp.headers_mut()
+                    .insert(rolap_xmla::audit::REQUEST_ID_HEADER, hdr_val);
+            }
+            resp
+        }
+    }
+}
+
+async fn execute_create_pivot_report(state: &ControlState, body: &str) -> Response {
+    let req: CreatePivotReportRequest = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => return bad_request(format!("malformed pivot report payload: {e}")),
+    };
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return bad_request("name must not be empty".to_string());
+    }
+    let cube = match sanitize_mdx_segment(&req.config.cube, "cube") {
+        Ok(c) => c,
+        Err(msg) => return bad_request(msg),
+    };
+    if req.config.values.is_empty() {
+        return bad_request("values must contain at least one measure".to_string());
+    }
+
+    let model = match state.app.model_for_catalog(req.config.catalog.as_deref()) {
+        Some(m) => m,
+        None => return bad_request("unknown catalog".to_string()),
+    };
+    if model.cube(&cube).is_none() {
+        return bad_request(format!("unknown cube '{cube}'"));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut config = req.config;
+    config.cube = cube.clone();
+    let record = PivotReportRecord {
+        id: id.clone(),
+        name: name.clone(),
+        config,
+        created_at: Utc::now(),
+    };
+    state.shared_reports.insert(record.clone()).await;
+
+    state
+        .dispatcher
+        .dispatch_and_persist(
+            SystemEvent::new(EventType::PivotReportShared, EventStatus::Ok)
+                .actor("control_plane")
+                .target(format!("{cube}:{id}"))
+                .detail(format!("name={name}")),
+        )
+        .await;
+
+    (StatusCode::CREATED, Json(record)).into_response()
+}
+
+/// `POST /pivot/reports` — persist a shareable pivot layout definition (zero cached rows).
+async fn create_pivot_report(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    execute_create_pivot_report(&state, &body).await
+}
+
+/// `GET /pivot/reports` — list saved/shared pivot report definitions.
+async fn list_pivot_reports(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let reports = state.shared_reports.list().await;
+    Json(json!({
+        "reports": reports,
+        "count": reports.len(),
+    }))
+    .into_response()
+}
+
+/// `GET /pivot/reports/{id}` — retrieve a pivot report definition by id.
+async fn get_pivot_report(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let trimmed = id.trim();
+    if uuid::Uuid::parse_str(trimmed).is_err() {
+        return bad_request(format!("report id must be a canonical UUID (got '{trimmed}')"));
+    }
+    match state.shared_reports.get(trimmed).await {
+        Some(record) => Json(record).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("pivot report '{trimmed}' not found") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /mcp` — governed Model Context Protocol JSON-RPC 2.0 endpoint (`ADR-0024`).
+async fn mcp_rpc(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(r) = gate(&headers) {
+        return *r;
+    }
+    let req: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("parse error: {e}")
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let mcp = rolap_mcp::McpServer::new(state.app.clone(), Some(state.dispatcher.clone()));
+    let reply = mcp.handle_jsonrpc(req).await;
+    (StatusCode::OK, Json(reply)).into_response()
+}
+
 /// What a `DELETE` is allowed to remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PurgeScope {
@@ -2222,6 +2799,8 @@ mod tests {
                 "logs.queries",
                 "logs.app",
                 "logs.events",
+                "logs.events.recent",
+                "logs.events.stream",
                 "logs.summary",
                 "queries.manage",
                 "cache.manage",
@@ -2229,6 +2808,10 @@ mod tests {
                 "datasources.list",
                 "catalog.introspect",
                 "semantic.query",
+                "semantic.drillthrough",
+                "pivot.reports",
+                "mcp.tools",
+                "pgwire.sql",
             ],
             "capabilities must match the routes in `router` exactly"
         );
@@ -2424,13 +3007,16 @@ mod tests {
                 batches: vec![batch],
             });
         let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
         let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
         let state = ControlState {
             catalog: catalog_for(&app),
             app,
             log_dir: std::env::temp_dir(),
             audit,
+            dispatcher,
             cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
         };
         let app_router = router(state);
 
@@ -2473,13 +3059,16 @@ mod tests {
                 batches: vec![batch2],
             });
         let audit2 = Arc::new(CentralAuditManager::noop());
+        let dispatcher2 = EventDispatcher::new(audit2.clone());
         let app2 = AppState::new(Arc::new(model2), conn2).with_query_log(audit2.clone());
         let state2 = ControlState {
             catalog: catalog_for(&app2),
             app: app2,
             log_dir: std::env::temp_dir(),
             audit: audit2,
+            dispatcher: dispatcher2,
             cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
         };
 
         // 2. Power Query M generation
@@ -2540,5 +3129,156 @@ mod tests {
         )
         .await;
         assert_eq!(bad_cube_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn semantic_drillthrough_returns_tabular_rows_and_dispatches_event() {
+        use arrow::array::{Float64Array, StringArray};
+        use arrow::datatypes::{Field, Schema};
+        use http_body_util::BodyExt;
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("product_id", DataType::Utf8, true),
+            Field::new("store_sales", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(StringArray::from(vec!["SKU-1", "SKU-2", "SKU-3"])),
+                Arc::new(Float64Array::from(vec![10.5, 22.0, 5.25])),
+            ],
+        )
+        .unwrap();
+
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(TabularStubConnector {
+                batches: vec![batch],
+            });
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit,
+            dispatcher: dispatcher.clone(),
+            cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
+        };
+
+        let body = json!({
+            "cube": "Sales",
+            "measures": ["Unit Sales"],
+            "coordinates": ["[Product].[Brand].[Acme]"],
+            "max_rows": 2,
+        })
+        .to_string();
+        let resp = execute_semantic_drillthrough(&state, &body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["cube"], "Sales");
+        assert_eq!(val["row_count"], 2);
+        assert_eq!(val["truncated"], true);
+        assert_eq!(val["columns"][0], "product_id");
+        assert!(val["mdx"]
+            .as_str()
+            .unwrap()
+            .contains("DRILLTHROUGH MAXROWS 2"));
+
+        let events = dispatcher.recent(10, Some("drillthrough_executed"), None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, EventStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn pivot_report_share_stores_definition_only_and_dispatches_event() {
+        use http_body_util::BodyExt;
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("clickhouse"));
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit,
+            dispatcher: dispatcher.clone(),
+            cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
+        };
+
+        let payload = json!({
+            "name": "Regional Unit Sales",
+            "cube": "Sales",
+            "rows": [{ "dimension": "Store", "level": "Country" }],
+            "columns": [{ "dimension": "Time", "level": "Year" }],
+            "values": ["Unit Sales"],
+            "filters": [{ "member": "[Product].[Brand].[Acme]" }],
+        })
+        .to_string();
+
+        let created = execute_create_pivot_report(&state, &payload).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let bytes = created.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = val["id"].as_str().unwrap().to_string();
+        assert_eq!(val["name"], "Regional Unit Sales");
+        assert_eq!(val["config"]["cube"], "Sales");
+        assert!(val.get("rows").is_none(), "shared link stores definition only, no cached result rows");
+
+        let fetched = state.shared_reports.get(&id).await.expect("stored report");
+        assert_eq!(fetched.config.values, vec!["Unit Sales".to_string()]);
+        assert_eq!(state.shared_reports.list().await.len(), 1);
+
+        let events = dispatcher.recent(10, Some("pivot_report_shared"), None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, EventStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn mcp_route_handles_initialize_and_tools_list() {
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("clickhouse"));
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+
+        let mcp = rolap_mcp::McpServer::new(app, Some(dispatcher.clone()));
+        let init = mcp
+            .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }))
+            .await;
+        assert_eq!(init["result"]["serverInfo"]["name"], "olapassist-mcp");
+
+        let tools = mcp
+            .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .await;
+        let arr = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(arr.len(), 4);
     }
 }

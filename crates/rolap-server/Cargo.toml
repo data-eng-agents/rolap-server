@@ -42,6 +42,7 @@ chrono = { workspace = true }
 axum-server = { workspace = true, features = ["tls-rustls"] }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+sha2 = { workspace = true }
 uuid = { version = "1", features = ["v4", "serde"] }
 rolap-logging = { path = "../rolap-logging" }
 rolap-mcp = { path = "../rolap-mcp" }

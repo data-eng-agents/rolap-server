@@ -15,7 +15,7 @@ use rolap_mdx::ast::{
     FromClause, MdxStatement, SelectStatement, SetExpression, TupleMember, WithItem,
 };
 use rolap_mdx::error::Span;
-use rolap_semantic::rbac::Access;
+use rolap_semantic::rbac::{authorize_role, Access, UserPrincipal};
 use rolap_semantic::{Cube, SemanticModel};
 
 use super::olap::{
@@ -30,6 +30,55 @@ pub struct Resolver<'a> {
 impl<'a> Resolver<'a> {
     pub fn new(model: &'a SemanticModel) -> Self {
         Self { model }
+    }
+
+    /// Resolve a `SELECT` or `DRILLTHROUGH [MAXROWS N] SELECT ...` statement
+    /// against an authenticated [`UserPrincipal`], verifying that any
+    /// caller-requested role is authorized and failing closed whenever a cube
+    /// declares security roles without an authorized role or admin grant.
+    pub fn resolve_statement_for_principal(
+        &self,
+        stmt: &MdxStatement,
+        principal: &UserPrincipal,
+        requested_role: Option<&str>,
+    ) -> Result<(OlapIr, Option<String>), ResolverError> {
+        let select = match stmt {
+            MdxStatement::Select(s) => s,
+            MdxStatement::Drillthrough(dt) => &dt.select,
+        };
+        let cube = self.resolve_cube(select)?;
+        let effective_role = authorize_role(cube, principal, requested_role).map_err(|_| {
+            ResolverError::AccessDenied {
+                role: requested_role
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("<unauthorized>")
+                    .to_string(),
+                span: cube_span(select),
+            }
+        })?;
+        let ir = self.resolve_statement(stmt, effective_role.as_deref())?;
+        Ok((ir, effective_role))
+    }
+
+    /// Resolve a `SELECT` statement against an authenticated [`UserPrincipal`].
+    pub fn resolve_for_principal(
+        &self,
+        ast: &SelectStatement,
+        principal: &UserPrincipal,
+        requested_role: Option<&str>,
+    ) -> Result<(OlapIr, Option<String>), ResolverError> {
+        let cube = self.resolve_cube(ast)?;
+        let effective_role = authorize_role(cube, principal, requested_role).map_err(|_| {
+            ResolverError::AccessDenied {
+                role: requested_role
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("<unauthorized>")
+                    .to_string(),
+                span: cube_span(ast),
+            }
+        })?;
+        let ir = self.resolve(ast, effective_role.as_deref())?;
+        Ok((ir, effective_role))
     }
 
     /// Resolve either a `SELECT` or `DRILLTHROUGH [MAXROWS N] SELECT ...`

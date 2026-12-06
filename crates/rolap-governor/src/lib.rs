@@ -69,9 +69,12 @@ pub fn check_cardinality(root: &RelNode, limits: &Limits) -> Result<(), Error> {
 fn count_union_branches(node: &RelNode) -> u64 {
     match node {
         RelNode::Union { inputs } => inputs.len() as u64,
-        RelNode::Project { source, .. } => count_union_branches(source),
-        RelNode::Sort { source, .. } => count_union_branches(source),
-        RelNode::Limit { source, .. } => count_union_branches(source),
+        RelNode::With { body, .. } => count_union_branches(body),
+        RelNode::Project { source, .. }
+        | RelNode::Sort { source, .. }
+        | RelNode::Limit { source, .. }
+        | RelNode::Distinct { source }
+        | RelNode::Window { source, .. } => count_union_branches(source),
         _ => 1,
     }
 }

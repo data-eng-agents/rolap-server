@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::{bind_policy, load_tls_config, Settings, TlsMode};
+use crate::config::{bind_policy, load_pgwire_tls_config, load_tls_config, Settings, TlsMode};
 use crate::logs::{server_log_dir, SERVER_LOG_MAX_BYTES, SERVER_LOG_PREFIX};
 use crate::{control, pipeline};
 
@@ -212,8 +212,43 @@ pub async fn serve(
         .merge(control::router(control_state).layer(gate(creds.clone())));
 
     if let Some(pg_addr) = pgwire_bind {
-        let pg_server =
-            rolap_pgwire::PgWireServer::new(state.clone(), Some(pg_dispatcher), creds.clone());
+        let pg_users: Vec<rolap_pgwire::PgWireUser> = auth_config
+            .users
+            .iter()
+            .map(|u| rolap_pgwire::PgWireUser {
+                principal: u.principal.clone(),
+                secret: match &u.secret {
+                    crate::auth::StoredSecret::Plain(p) => {
+                        rolap_pgwire::PgSecret::Plain(p.clone())
+                    }
+                    crate::auth::StoredSecret::Sha256Hex(h) => {
+                        rolap_pgwire::PgSecret::Sha256Hex(h.clone())
+                    }
+                },
+            })
+            .collect();
+        let mut pg_server =
+            rolap_pgwire::PgWireServer::new(state.clone(), Some(pg_dispatcher), None)
+                .with_users(pg_users)
+                .with_default_principal(rolap_semantic::rbac::UserPrincipal::restricted(
+                    "pgwire-anonymous",
+                    Vec::new(),
+                    None,
+                ));
+        if let (Some(cert_path), Some(key_path)) =
+            (settings.tls_cert.as_deref(), settings.tls_key.as_deref())
+        {
+            let pg_tls = load_pgwire_tls_config(cert_path, key_path)?;
+            let require_tls = matches!(pgwire_tls_mode, Some(TlsMode::Tls))
+                && !pg_addr.ip().is_loopback();
+            pg_server = pg_server.with_tls(pg_tls, require_tls);
+        } else if !auth_config.has_credentials() {
+            tracing::warn!(
+                target: "pgwire",
+                bind = %pg_addr,
+                "PG-Wire configured with zero user credentials; cube queries will fail closed"
+            );
+        }
         tokio::spawn(async move {
             if let Err(err) = pg_server.listen(pg_addr).await {
                 tracing::error!(target: "pgwire", bind = %pg_addr, %err, "pgwire listener stopped");

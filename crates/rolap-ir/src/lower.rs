@@ -47,8 +47,8 @@ use rolap_semantic::{
 
 use super::olap::{Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr};
 use super::rel::{
-    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, MeasureShorthandMeta, RelNode,
-    RelPlan, RelTimePart, SlicerMember, SortDir,
+    AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, MeasureShorthandMeta, OffsetUnit,
+    RelNode, RelPlan, RelTimePart, SlicerMember, SortDir,
 };
 
 /// Lowering failures. Every variant names what could not be lowered and why
@@ -245,9 +245,23 @@ pub fn lower(
 
     let needed = needed_dims(cube, &combined, &slicer_filters, security.as_ref());
     let base = build_base(cube, &needed);
-    let measure_shorthands = collect_measure_shorthands(cube, &measure_refs);
+    let mut all_measure_aliases: Vec<String> = measure_refs.iter().map(|r| last_segment(r)).collect();
+    for agg in &resolved.aggregates {
+        if !all_measure_aliases.contains(&agg.alias) {
+            all_measure_aliases.push(agg.alias.clone());
+        }
+    }
+    let measure_shorthands = collect_measure_shorthands_by_alias(cube, &all_measure_aliases);
 
     if let Some(max_rows) = q.drillthrough_max_rows {
+        if measure_shorthands.iter().any(|s| {
+            s.offset.is_some() || s.offset_key.is_some() || s.semi_additive.is_some()
+        }) {
+            return Err(LowerError::UnsupportedShape(
+                "DRILLTHROUGH is not supported for semi_additive or period-offset measures"
+                    .to_string(),
+            ));
+        }
         let mut node = base;
         let mut coord_filters = slicer_filters;
         if let Some(branch_pred) = combine_branch_filters(&combined) {
@@ -362,7 +376,6 @@ pub fn lower(
     }
 
     let mut combined = combined;
-    apply_shared_exclusions(cube, &measure_shorthands, &mut combined);
 
     let parts = PlanParts {
         cube,
@@ -384,23 +397,28 @@ pub fn lower(
             .collect(),
     };
 
-    let mut top = if combined.len() == 1 {
-        build_branch(&combined[0], &parts, &Projection::Single)
+    let mut top = if needs_cte_shorthand_lowering(&parts) {
+        build_shorthand_plan(&combined, &parts)?
     } else {
-        let common = union_group_cols(&combined);
-        RelNode::Union {
-            inputs: combined
-                .iter()
-                .map(|b| {
-                    build_branch(
-                        b,
-                        &parts,
-                        &Projection::Padded {
-                            common: common.clone(),
-                        },
-                    )
-                })
-                .collect(),
+        apply_shared_exclusions(cube, &parts.aggregates, &mut combined);
+        if combined.len() == 1 {
+            build_branch(&combined[0], &parts, &Projection::Single)
+        } else {
+            let common = union_group_cols(&combined);
+            RelNode::Union {
+                inputs: combined
+                    .iter()
+                    .map(|b| {
+                        build_branch(
+                            b,
+                            &parts,
+                            &Projection::Padded {
+                                common: common.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+            }
         }
     };
     if !sort_keys.is_empty() {
@@ -523,13 +541,19 @@ fn destructure(ir: &OlapIr) -> Result<Query<'_>, LowerError> {
     Ok(q)
 }
 
-fn collect_measure_shorthands(cube: &Cube, measure_refs: &[String]) -> Vec<MeasureShorthandMeta> {
+fn collect_measure_shorthands_by_alias(
+    cube: &Cube,
+    aliases: &[String],
+) -> Vec<MeasureShorthandMeta> {
     let mut out = Vec::new();
-    for r in measure_refs {
-        let alias = last_segment(r);
-        let Some(m) = cube.measure(&alias) else {
+    let mut seen = BTreeSet::new();
+    for alias in aliases {
+        let Some(m) = cube.measure(alias) else {
             continue;
         };
+        if !seen.insert(m.name.clone()) {
+            continue;
+        }
         if m.folder.is_none()
             && !m.hidden
             && m.offset.is_none()
@@ -573,25 +597,63 @@ fn combine_branch_filters(branches: &[Branch]) -> Option<Expr> {
     Some(acc)
 }
 
+fn col_is_excluded(cube: &Cube, col: &str, excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let meta = column_meta(cube, col);
+    excluded.iter().any(|ex| {
+        let t = ex.trim();
+        t.eq_ignore_ascii_case(&meta.hierarchy)
+            || t.eq_ignore_ascii_case(&format!("{}.{}", meta.hierarchy, meta.level_name))
+    })
+}
+
+fn effective_group_cols_for(cube: &Cube, group_cols: &[String], excluded: &[String]) -> Vec<String> {
+    if excluded.is_empty() {
+        return group_cols.to_vec();
+    }
+    group_cols
+        .iter()
+        .filter(|col| !col_is_excluded(cube, col, excluded))
+        .cloned()
+        .collect()
+}
+
 fn apply_shared_exclusions(
     cube: &Cube,
-    shorthands: &[MeasureShorthandMeta],
+    aggregates: &[AggExpr],
     branches: &mut [Branch],
 ) {
-    if shorthands.len() != 1 || shorthands[0].exclude_dimensions.is_empty() {
+    let Some(first) = aggregates.first().and_then(|a| cube.measure(&a.alias)) else {
+        return;
+    };
+    if first.exclude_dimensions.is_empty() {
         return;
     }
-    let excluded = &shorthands[0].exclude_dimensions;
+    let excluded = &first.exclude_dimensions;
     for b in branches.iter_mut() {
-        b.group_cols.retain(|col| {
-            let meta = column_meta(cube, col);
-            !excluded.iter().any(|ex| {
-                let t = ex.trim();
-                t.eq_ignore_ascii_case(&meta.hierarchy)
-                    || t.eq_ignore_ascii_case(&format!("{}.{}", meta.hierarchy, meta.level_name))
-            })
-        });
+        b.group_cols = effective_group_cols_for(cube, &b.group_cols, excluded);
     }
+}
+
+fn needs_cte_shorthand_lowering(parts: &PlanParts<'_>) -> bool {
+    let mut measures = Vec::new();
+    for agg in &parts.aggregates {
+        if let Some(m) = parts.cube.measure(&agg.alias) {
+            measures.push(m);
+        }
+    }
+    if measures.iter().any(|m| {
+        m.semi_additive.is_some() || m.offset.is_some() || m.offset_key.is_some()
+    }) {
+        return true;
+    }
+    if measures.len() <= 1 {
+        return false;
+    }
+    let first_excl = &measures[0].exclude_dimensions;
+    measures.iter().skip(1).any(|m| &m.exclude_dimensions != first_excl)
 }
 
 struct LowerCtx<'a> {
@@ -1458,6 +1520,18 @@ fn resolve_measure_ref(
             if stack.contains(&unique_name.to_string()) {
                 return Err(LowerError::CyclicCalculatedMember(unique_name.to_string()));
             }
+            if let Some(m) = ctx.cube.measure(&alias).filter(|m| m.calculated) {
+                if m.offset.is_some()
+                    || m.offset_key.is_some()
+                    || m.semi_additive.is_some()
+                    || !m.exclude_dimensions.is_empty()
+                {
+                    return Err(LowerError::UnsupportedShape(format!(
+                        "calculated measure '{}' cannot declare offset, offset_key, exclude_dimensions, or semi_additive directly",
+                        m.name
+                    )));
+                }
+            }
             // A calculated measure without an expression is a schema bug —
             // fail closed rather than projecting NULLs.
             if text.trim().is_empty() {
@@ -1592,7 +1666,9 @@ fn map_aggregation(a: SemanticAggregation) -> Aggregation {
 fn expr_columns(e: &Expr) -> Vec<&str> {
     match e {
         Expr::Column(c) => vec![c.as_str()],
-        Expr::TimePart { expr, .. } => expr_columns(expr),
+        Expr::TimePart { expr, .. }
+        | Expr::IsNotNull(expr)
+        | Expr::DateAdd { expr, .. } => expr_columns(expr),
         Expr::Binary { left, right, .. } => {
             let mut out = expr_columns(left);
             out.extend(expr_columns(right));
@@ -1860,6 +1936,849 @@ fn project_above_aggregate(
         source: Box::new(node),
         columns,
     }
+}
+
+// ── Declarative OLAP Shorthand CTE Lowering (AUD-P0-3) ───────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum OffsetSpec {
+    Key {
+        py_col: String,
+        prior_fact_col: String,
+    },
+    DateShift {
+        amount: i32,
+        unit: OffsetUnit,
+        cal_date_col: String,
+        prior_match_col: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SemiMode {
+    LastNonEmpty,
+    LastPeriodDay,
+    FirstNonEmpty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ShorthandBucketKey {
+    Plain {
+        eff_cols: Vec<String>,
+    },
+    Offset {
+        eff_cols: Vec<String>,
+        spec: OffsetSpec,
+    },
+    Semi {
+        alias: String,
+        mode: SemiMode,
+        eff_cols: Vec<String>,
+    },
+}
+
+fn cube_calendar_dim(cube: &Cube) -> Option<&Dimension> {
+    cube.dimensions
+        .iter()
+        .find(|d| d.is_calendar)
+        .or_else(|| {
+            cube.dimensions.iter().find(|d| {
+                d.hierarchies
+                    .iter()
+                    .flat_map(|h| h.levels.iter())
+                    .any(|l| l.time_part.is_some())
+            })
+        })
+        .or_else(|| {
+            cube.dimensions.iter().find(|d| {
+                let lower = d.name.to_ascii_lowercase();
+                lower.contains("time") || lower.contains("date")
+            })
+        })
+}
+
+fn parse_offset_expr(raw: &str) -> Result<(i32, OffsetUnit), LowerError> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err(LowerError::UnsupportedShape(format!(
+            "invalid measure offset '{raw}': expected '<signed integer> year|quarter|month|week|day'"
+        )));
+    }
+    let amount = parts[0].parse::<i32>().map_err(|_| {
+        LowerError::UnsupportedShape(format!(
+            "invalid measure offset '{raw}': expected signed integer amount"
+        ))
+    })?;
+    let unit = match parts[1].to_ascii_lowercase().as_str() {
+        "year" | "years" => OffsetUnit::Year,
+        "quarter" | "quarters" => OffsetUnit::Quarter,
+        "month" | "months" => OffsetUnit::Month,
+        "week" | "weeks" => OffsetUnit::Week,
+        "day" | "days" => OffsetUnit::Day,
+        _ => {
+            return Err(LowerError::UnsupportedShape(format!(
+                "invalid measure offset unit in '{raw}'"
+            )))
+        }
+    };
+    Ok((amount, unit))
+}
+
+fn resolve_calendar_order_col(cube: &Cube, cal_dim: &Dimension) -> Result<String, LowerError> {
+    for h in &cal_dim.hierarchies {
+        if let Some(l) = h.levels.iter().find(|l| l.time_part == Some(TimePart::Day)) {
+            return Ok(qual_col(cal_dim, &cube.fact_table, &l.column));
+        }
+        if let Some(l) = h.levels.iter().find(|l| l.time_part.is_some()) {
+            return Ok(qual_col(cal_dim, &cube.fact_table, &l.column));
+        }
+    }
+    if let Some(l) = cal_dim.hierarchies.first().and_then(|h| h.levels.last()) {
+        return Ok(qual_col(cal_dim, &cube.fact_table, &l.column));
+    }
+    Err(LowerError::UnsupportedShape(format!(
+        "calendar dimension '{}' has no ordering level for semi_additive measure",
+        cal_dim.name
+    )))
+}
+
+fn resolve_calendar_date_col(cube: &Cube, cal_dim: &Dimension) -> Result<String, LowerError> {
+    for h in &cal_dim.hierarchies {
+        if let Some(l) = h.levels.iter().find(|l| l.time_part == Some(TimePart::Day)) {
+            return Ok(qual_col(cal_dim, &cube.fact_table, &l.column));
+        }
+        if let Some(l) = h.levels.iter().find(|l| l.time_part.is_some()) {
+            return Ok(qual_col(cal_dim, &cube.fact_table, &l.column));
+        }
+    }
+    if cal_dim.is_calendar {
+        if let Some(l) = cal_dim.hierarchies.first().and_then(|h| h.levels.last()) {
+            let lname = l.name.to_ascii_lowercase();
+            let col = l.column.to_ascii_lowercase();
+            if lname == "date"
+                || lname == "day"
+                || col.contains("date")
+                || col.contains("day")
+                || col.contains("_dt")
+                || col.ends_with("dt")
+                || col.contains("_ts")
+                || col.ends_with("ts")
+            {
+                return Ok(qual_col(cal_dim, &cube.fact_table, &l.column));
+            }
+        }
+    }
+    Err(LowerError::UnsupportedShape(format!(
+        "offset measure on cube '{}' requires either offset_key, a time_part level, or a calendar date column on '{}'",
+        cube.name, cal_dim.name
+    )))
+}
+
+fn col_or_timepart_expr(col: &str) -> Expr {
+    let (base, part) = RelTimePart::split_key(col);
+    match part {
+        Some(p) => Expr::TimePart {
+            part: p,
+            expr: Box::new(Expr::Column(base.to_string())),
+        },
+        None => Expr::Column(col.to_string()),
+    }
+}
+
+fn needed_dims_for_cols<'a>(cube: &'a Cube, cols: &[&str]) -> Vec<&'a Dimension> {
+    cube.dimensions
+        .iter()
+        .filter(|d| {
+            if d.is_degenerate(&cube.fact_table) {
+                return false;
+            }
+            let prefix = format!("{}.", d.effective_table(&cube.fact_table));
+            cols.iter()
+                .map(|c| RelTimePart::split_key(c).0)
+                .any(|c| c.starts_with(&prefix))
+        })
+        .collect()
+}
+
+fn split_cal_filters(
+    cube: &Cube,
+    filters: &[Expr],
+    cal_dim: &Dimension,
+) -> Result<(Vec<Expr>, Vec<Expr>), LowerError> {
+    let mut cal_filters = Vec::new();
+    let mut non_cal_filters = Vec::new();
+    for f in filters {
+        let cols = expr_columns(f);
+        let any_cal = cols
+            .iter()
+            .any(|c| dimension_for_col(cube, c).is_some_and(|d| d.name == cal_dim.name));
+        let any_non_cal = cols
+            .iter()
+            .any(|c| dimension_for_col(cube, c).is_none_or(|d| d.name != cal_dim.name));
+        if any_cal && any_non_cal {
+            return Err(LowerError::UnsupportedShape(
+                "compound predicate mixes calendar and non-calendar columns on an offset measure"
+                    .to_string(),
+            ));
+        }
+        if any_cal {
+            cal_filters.push(f.clone());
+        } else {
+            non_cal_filters.push(f.clone());
+        }
+    }
+    Ok((cal_filters, non_cal_filters))
+}
+
+fn rewrite_project_expr(expr: &Expr, owner_map: &BTreeMap<String, String>) -> Expr {
+    match expr {
+        Expr::Column(c) => match owner_map.get(c) {
+            Some(cte) => Expr::Column(format!("{cte}.{c}")),
+            None => Expr::Column(c.clone()),
+        },
+        Expr::TimePart { part, expr } => Expr::TimePart {
+            part: *part,
+            expr: Box::new(rewrite_project_expr(expr, owner_map)),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(rewrite_project_expr(left, owner_map)),
+            op: *op,
+            right: Box::new(rewrite_project_expr(right, owner_map)),
+        },
+        Expr::Paren(inner) => Expr::Paren(Box::new(rewrite_project_expr(inner, owner_map))),
+        Expr::List(items) => Expr::List(
+            items
+                .iter()
+                .map(|x| rewrite_project_expr(x, owner_map))
+                .collect(),
+        ),
+        Expr::IsNotNull(inner) => {
+            Expr::IsNotNull(Box::new(rewrite_project_expr(inner, owner_map)))
+        }
+        Expr::DateAdd { amount, unit, expr } => Expr::DateAdd {
+            amount: *amount,
+            unit: *unit,
+            expr: Box::new(rewrite_project_expr(expr, owner_map)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn build_fact_filtered_source(
+    cube: &Cube,
+    cols: &[String],
+    filters: &[Expr],
+    security: Option<&Expr>,
+    extra_cols: &[&str],
+) -> RelNode {
+    let mut ref_cols: Vec<&str> = cols.iter().map(String::as_str).collect();
+    ref_cols.extend(filters.iter().flat_map(expr_columns));
+    if let Some(sec) = security {
+        ref_cols.extend(expr_columns(sec));
+    }
+    ref_cols.extend_from_slice(extra_cols);
+    let needed = needed_dims_for_cols(cube, &ref_cols);
+    let mut node = build_base(cube, &needed);
+    if let Some(f) = and_all_opt(filters) {
+        node = RelNode::Filter {
+            source: Box::new(node),
+            predicate: f,
+        };
+    }
+    if let Some(sec) = security {
+        node = RelNode::Filter {
+            source: Box::new(node),
+            predicate: sec.clone(),
+        };
+    }
+    node
+}
+
+fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<RelNode, LowerError> {
+    let cube = parts.cube;
+    let needs_calendar = parts.aggregates.iter().any(|agg| {
+        cube.measure(&agg.alias).is_some_and(|m| {
+            m.semi_additive.is_some() || m.offset.is_some() || m.offset_key.is_some()
+        })
+    });
+    let cal_dim = if needs_calendar {
+        Some(cube_calendar_dim(cube).ok_or_else(|| {
+            LowerError::UnsupportedShape(format!(
+                "cube '{}' must define a calendar dimension for semi_additive/offset measures",
+                cube.name
+            ))
+        })?)
+    } else {
+        None
+    };
+
+    // Pre-validate each aggregate measure's shorthand specification.
+    let mut bucket_specs: Vec<(AggExpr, Option<SemiMode>, Option<OffsetSpec>, Vec<String>)> =
+        Vec::with_capacity(parts.aggregates.len());
+    for agg in &parts.aggregates {
+        let Some(m) = cube.measure(&agg.alias) else {
+            return Err(LowerError::UnknownMeasure(agg.alias.clone()));
+        };
+        if m.semi_additive.is_some() && (m.offset.is_some() || m.offset_key.is_some()) {
+            return Err(LowerError::UnsupportedShape(format!(
+                "measure '{}' cannot combine semi_additive and offset/offset_key",
+                m.name
+            )));
+        }
+        let semi_mode = if let Some(sa) = m.semi_additive {
+            let mode = match sa {
+                rolap_semantic::SemiAdditiveMode::LastNonEmpty => SemiMode::LastNonEmpty,
+                rolap_semantic::SemiAdditiveMode::LastPeriodDay => SemiMode::LastPeriodDay,
+                rolap_semantic::SemiAdditiveMode::FirstNonEmpty => SemiMode::FirstNonEmpty,
+            };
+            if matches!(mode, SemiMode::LastNonEmpty | SemiMode::FirstNonEmpty)
+                && m.column.is_none()
+            {
+                return Err(LowerError::UnsupportedShape(format!(
+                    "semi_additive measure '{}' requires a source column",
+                    m.name
+                )));
+            }
+            Some(mode)
+        } else {
+            None
+        };
+        let offset_spec = if m.offset.is_some() || m.offset_key.is_some() {
+            let cal = cal_dim.expect("cal_dim checked above");
+            let parsed = m.offset.as_deref().map(parse_offset_expr).transpose()?;
+            if let Some(ok) = m.offset_key.as_deref() {
+                let py_col = qual_col(cal, &cube.fact_table, ok);
+                let prior_fact_col = if !cal.is_degenerate(&cube.fact_table) {
+                    let j = cal.join.as_ref().ok_or_else(|| {
+                        LowerError::UnsupportedShape(format!(
+                            "calendar dimension '{}' has no join key for offset_key",
+                            cal.name
+                        ))
+                    })?;
+                    format!("{}.{}", cube.fact_table, j.fact_column)
+                } else {
+                    resolve_calendar_order_col(cube, cal)?
+                };
+                Some(OffsetSpec::Key {
+                    py_col,
+                    prior_fact_col,
+                })
+            } else if let (Some((amount, unit)), Some(py_col_name)) =
+                (parsed, cal.py_day_column.as_deref())
+            {
+                if amount == -1 && unit == OffsetUnit::Year {
+                    let py_col = qual_col(cal, &cube.fact_table, py_col_name);
+                    let prior_fact_col = if !cal.is_degenerate(&cube.fact_table) {
+                        let j = cal.join.as_ref().ok_or_else(|| {
+                            LowerError::UnsupportedShape(format!(
+                                "calendar dimension '{}' has no join key",
+                                cal.name
+                            ))
+                        })?;
+                        format!("{}.{}", cube.fact_table, j.fact_column)
+                    } else {
+                        resolve_calendar_order_col(cube, cal)?
+                    };
+                    Some(OffsetSpec::Key {
+                        py_col,
+                        prior_fact_col,
+                    })
+                } else {
+                    let cal_date_col = resolve_calendar_date_col(cube, cal)?;
+                    Some(OffsetSpec::DateShift {
+                        amount,
+                        unit,
+                        cal_date_col: cal_date_col.clone(),
+                        prior_match_col: cal_date_col,
+                    })
+                }
+            } else if let Some((amount, unit)) = parsed {
+                let cal_date_col = resolve_calendar_date_col(cube, cal)?;
+                Some(OffsetSpec::DateShift {
+                    amount,
+                    unit,
+                    cal_date_col: cal_date_col.clone(),
+                    prior_match_col: cal_date_col,
+                })
+            } else {
+                return Err(LowerError::UnsupportedShape(format!(
+                    "measure '{}' has invalid offset configuration",
+                    m.name
+                )));
+            }
+        } else {
+            None
+        };
+
+        bucket_specs.push((
+            agg.clone(),
+            semi_mode,
+            offset_spec,
+            m.exclude_dimensions.clone(),
+        ));
+    }
+
+    let projection_is_union = combined.len() > 1;
+    let common_cols = if projection_is_union {
+        union_group_cols(combined)
+    } else {
+        Vec::new()
+    };
+
+    let mut all_ctes: Vec<(String, RelNode)> = Vec::new();
+    let mut branch_bodies: Vec<RelNode> = Vec::with_capacity(combined.len());
+
+    for (b_idx, branch) in combined.iter().enumerate() {
+        let prefix = if combined.len() == 1 {
+            String::new()
+        } else {
+            format!("b{b_idx}_")
+        };
+
+        let mut axis_filters = parts.slicer.clone();
+        axis_filters.extend(branch.filters.iter().cloned());
+
+        // Group branch measures into CTE buckets deterministically (insertion order).
+        let mut bucket_keys: Vec<ShorthandBucketKey> = Vec::new();
+        let mut bucket_aggs: Vec<Vec<AggExpr>> = Vec::new();
+        for (agg, semi_mode, offset_spec, excluded) in &bucket_specs {
+            let eff_cols = effective_group_cols_for(cube, &branch.group_cols, excluded);
+            let key = if let Some(mode) = semi_mode {
+                ShorthandBucketKey::Semi {
+                    alias: agg.alias.clone(),
+                    mode: *mode,
+                    eff_cols,
+                }
+            } else if let Some(spec) = offset_spec {
+                ShorthandBucketKey::Offset {
+                    eff_cols,
+                    spec: spec.clone(),
+                }
+            } else {
+                ShorthandBucketKey::Plain { eff_cols }
+            };
+            if let Some(pos) = bucket_keys.iter().position(|k| k == &key) {
+                bucket_aggs[pos].push(agg.clone());
+            } else {
+                bucket_keys.push(key);
+                bucket_aggs.push(vec![agg.clone()]);
+            }
+        }
+
+        // Materialize each bucket into one or two CTEs.
+        struct BucketOut {
+            cte_name: String,
+            eff_cols: Vec<String>,
+            is_plain: bool,
+            is_semi: bool,
+        }
+        let mut materialized: Vec<BucketOut> = Vec::with_capacity(bucket_keys.len());
+        let mut owner_map: BTreeMap<String, String> = BTreeMap::new();
+
+        for (k_idx, (bkey, aggs)) in bucket_keys.iter().zip(bucket_aggs.iter()).enumerate() {
+            match bkey {
+                ShorthandBucketKey::Plain { eff_cols } => {
+                    let cte_name = format!("{prefix}m_{k_idx}");
+                    let source = build_fact_filtered_source(
+                        cube,
+                        eff_cols,
+                        &axis_filters,
+                        parts.security.as_ref(),
+                        &[],
+                    );
+                    let node = RelNode::Aggregate {
+                        source: Box::new(source),
+                        group_by: eff_cols.clone(),
+                        measures: aggs.clone(),
+                    };
+                    for a in aggs {
+                        owner_map.insert(a.alias.clone(), cte_name.clone());
+                    }
+                    all_ctes.push((cte_name.clone(), node));
+                    materialized.push(BucketOut {
+                        cte_name,
+                        eff_cols: eff_cols.clone(),
+                        is_plain: true,
+                        is_semi: false,
+                    });
+                }
+                ShorthandBucketKey::Semi {
+                    alias,
+                    mode,
+                    eff_cols,
+                } => {
+                    let cal = cal_dim.expect("calendar dim checked");
+                    let cal_order_col = resolve_calendar_order_col(cube, cal)?;
+                    let rank_cte = format!("{prefix}sa_rank_{k_idx}");
+                    let agg_cte = format!("{prefix}sa_agg_{k_idx}");
+                    let agg = &aggs[0];
+
+                    let mut extra: Vec<&str> = vec![cal_order_col.as_str()];
+                    if let Some(col) = agg.column.as_deref() {
+                        extra.push(col);
+                    }
+
+                    // Non-calendar dimension foreign keys on fact table give per-entity keys
+                    // (e.g. account_id, product_id, store_id) even when not in SELECT.
+                    let mut entity_keys: Vec<String> = Vec::new();
+                    for c in eff_cols {
+                        if dimension_for_col(cube, c).is_none_or(|d| d.name != cal.name)
+                            && !entity_keys.contains(c)
+                        {
+                            entity_keys.push(c.clone());
+                        }
+                    }
+                    if matches!(mode, SemiMode::LastNonEmpty | SemiMode::FirstNonEmpty) {
+                        for d in &cube.dimensions {
+                            if d.name != cal.name {
+                                if let Some(j) = &d.join {
+                                    let fk = format!("{}.{}", cube.fact_table, j.fact_column);
+                                    if !entity_keys.contains(&fk) {
+                                        entity_keys.push(fk);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut partition_by: Vec<String> = eff_cols
+                        .iter()
+                        .filter(|c| dimension_for_col(cube, c).is_some_and(|d| d.name == cal.name))
+                        .cloned()
+                        .collect();
+                    if matches!(mode, SemiMode::LastNonEmpty | SemiMode::FirstNonEmpty) {
+                        for ek in entity_keys {
+                            if !partition_by.contains(&ek) {
+                                partition_by.push(ek);
+                            }
+                        }
+                    }
+
+                    let mut source = build_fact_filtered_source(
+                        cube,
+                        eff_cols,
+                        &axis_filters,
+                        parts.security.as_ref(),
+                        &extra,
+                    );
+                    if matches!(mode, SemiMode::LastNonEmpty | SemiMode::FirstNonEmpty) {
+                        if let Some(mcol) = &agg.column {
+                            source = RelNode::Filter {
+                                source: Box::new(source),
+                                predicate: Expr::IsNotNull(Box::new(Expr::Column(mcol.clone()))),
+                            };
+                        }
+                    }
+
+                    let mut win_cols: Vec<(String, Expr)> = eff_cols
+                        .iter()
+                        .map(|c| (c.clone(), col_or_timepart_expr(c)))
+                        .collect();
+                    if let Some(mcol) = &agg.column {
+                        win_cols.push(("__sa_val".to_string(), Expr::Column(mcol.clone())));
+                    }
+                    let sort_dir = match mode {
+                        SemiMode::FirstNonEmpty => SortDir::Asc,
+                        SemiMode::LastNonEmpty | SemiMode::LastPeriodDay => SortDir::Desc,
+                    };
+                    let rank_node = RelNode::Window {
+                        source: Box::new(source),
+                        columns: win_cols,
+                        rank_alias: "__sa_rk".to_string(),
+                        partition_by,
+                        order_by: vec![(cal_order_col, sort_dir)],
+                    };
+                    all_ctes.push((rank_cte.clone(), rank_node));
+
+                    let agg_node = RelNode::Aggregate {
+                        source: Box::new(RelNode::Filter {
+                            source: Box::new(RelNode::Scan {
+                                table: rank_cte.clone(),
+                            }),
+                            predicate: Expr::Binary {
+                                left: Box::new(Expr::Column(format!("{rank_cte}.__sa_rk"))),
+                                op: BinOp::Eq,
+                                right: Box::new(Expr::Num(1.0)),
+                            },
+                        }),
+                        group_by: eff_cols
+                            .iter()
+                            .map(|c| format!("{rank_cte}.{c}"))
+                            .collect(),
+                        measures: vec![AggExpr {
+                            alias: alias.clone(),
+                            aggregation: agg.aggregation,
+                            column: agg
+                                .column
+                                .as_ref()
+                                .map(|_| format!("{rank_cte}.__sa_val")),
+                        }],
+                    };
+                    owner_map.insert(alias.clone(), agg_cte.clone());
+                    all_ctes.push((agg_cte.clone(), agg_node));
+                    materialized.push(BucketOut {
+                        cte_name: agg_cte,
+                        eff_cols: eff_cols.clone(),
+                        is_plain: false,
+                        is_semi: true,
+                    });
+                }
+                ShorthandBucketKey::Offset { eff_cols, spec } => {
+                    let cal = cal_dim.expect("calendar dim checked");
+                    let cal_cte = format!("{prefix}off_cal_{k_idx}");
+                    let agg_cte = format!("{prefix}off_agg_{k_idx}");
+                    let (cal_filters, non_cal_filters) =
+                        split_cal_filters(cube, &axis_filters, cal)?;
+
+                    let cal_group_cols: Vec<String> = eff_cols
+                        .iter()
+                        .filter(|c| dimension_for_col(cube, c).is_some_and(|d| d.name == cal.name))
+                        .cloned()
+                        .collect();
+                    let non_cal_group_cols: Vec<String> = eff_cols
+                        .iter()
+                        .filter(|c| dimension_for_col(cube, c).is_none_or(|d| d.name != cal.name))
+                        .cloned()
+                        .collect();
+
+                    let (shift_expr, prior_match_col, need_cal_join_in_agg) = match spec {
+                        OffsetSpec::Key {
+                            py_col,
+                            prior_fact_col,
+                        } => (Expr::Column(py_col.clone()), prior_fact_col.clone(), false),
+                        OffsetSpec::DateShift {
+                            amount,
+                            unit,
+                            cal_date_col,
+                            prior_match_col,
+                        } => (
+                            Expr::DateAdd {
+                                amount: *amount,
+                                unit: *unit,
+                                expr: Box::new(Expr::Column(cal_date_col.clone())),
+                            },
+                            prior_match_col.clone(),
+                            !cal.is_degenerate(&cube.fact_table),
+                        ),
+                    };
+
+                    // Build target calendar mapping CTE (`off_cal_k`).
+                    let cal_table = cal.effective_table(&cube.fact_table).to_string();
+                    let cal_source = if cal.is_degenerate(&cube.fact_table) {
+                        build_fact_filtered_source(
+                            cube,
+                            &cal_group_cols,
+                            &cal_filters,
+                            parts.security.as_ref(),
+                            &[],
+                        )
+                    } else {
+                        let mut node = RelNode::Scan { table: cal_table };
+                        if let Some(f) = and_all_opt(&cal_filters) {
+                            node = RelNode::Filter {
+                                source: Box::new(node),
+                                predicate: f,
+                            };
+                        }
+                        if let Some(sec) = &parts.security {
+                            let sec_on_cal = expr_columns(sec)
+                                .iter()
+                                .all(|c| dimension_for_col(cube, c).is_some_and(|d| d.name == cal.name));
+                            if sec_on_cal {
+                                node = RelNode::Filter {
+                                    source: Box::new(node),
+                                    predicate: sec.clone(),
+                                };
+                            }
+                        }
+                        node
+                    };
+                    let mut cal_proj: Vec<(String, Expr)> =
+                        vec![("__offset_join_key".to_string(), shift_expr)];
+                    for c in &cal_group_cols {
+                        cal_proj.push((c.clone(), col_or_timepart_expr(c)));
+                    }
+                    let cal_cte_node = RelNode::Distinct {
+                        source: Box::new(RelNode::Project {
+                            source: Box::new(cal_source),
+                            columns: cal_proj,
+                        }),
+                    };
+                    all_ctes.push((cal_cte.clone(), cal_cte_node));
+
+                    // Build prior-period fact aggregation CTE (`off_agg_k`).
+                    let mut agg_ref_cols: Vec<&str> =
+                        non_cal_group_cols.iter().map(String::as_str).collect();
+                    agg_ref_cols.extend(non_cal_filters.iter().flat_map(expr_columns));
+                    if let Some(sec) = &parts.security {
+                        agg_ref_cols.extend(expr_columns(sec));
+                    }
+                    if need_cal_join_in_agg {
+                        agg_ref_cols.push(prior_match_col.as_str());
+                    }
+                    let needed_agg_dims = needed_dims_for_cols(cube, &agg_ref_cols);
+                    let mut agg_source = RelNode::Join {
+                        left: Box::new(build_base(cube, &needed_agg_dims)),
+                        right: Box::new(RelNode::Scan {
+                            table: cal_cte.clone(),
+                        }),
+                        keys: vec![(prior_match_col, format!("{cal_cte}.__offset_join_key"))],
+                        kind: JoinKind::Inner,
+                    };
+                    if let Some(f) = and_all_opt(&non_cal_filters) {
+                        agg_source = RelNode::Filter {
+                            source: Box::new(agg_source),
+                            predicate: f,
+                        };
+                    }
+                    if let Some(sec) = &parts.security {
+                        agg_source = RelNode::Filter {
+                            source: Box::new(agg_source),
+                            predicate: sec.clone(),
+                        };
+                    }
+                    let mut agg_group_by: Vec<String> = cal_group_cols
+                        .iter()
+                        .map(|c| format!("{cal_cte}.{c}"))
+                        .collect();
+                    agg_group_by.extend(non_cal_group_cols);
+                    let agg_node = RelNode::Aggregate {
+                        source: Box::new(agg_source),
+                        group_by: agg_group_by,
+                        measures: aggs.clone(),
+                    };
+                    for a in aggs {
+                        owner_map.insert(a.alias.clone(), agg_cte.clone());
+                    }
+                    all_ctes.push((agg_cte.clone(), agg_node));
+                    materialized.push(BucketOut {
+                        cte_name: agg_cte,
+                        eff_cols: eff_cols.clone(),
+                        is_plain: false,
+                        is_semi: false,
+                    });
+                }
+            }
+        }
+
+        // Choose driving relation for branch output (`branch.group_cols` grain).
+        let driver_idx = materialized
+            .iter()
+            .position(|m| m.eff_cols == branch.group_cols && m.is_plain)
+            .or_else(|| {
+                materialized
+                    .iter()
+                    .position(|m| m.eff_cols == branch.group_cols && m.is_semi)
+            })
+            .or_else(|| {
+                materialized
+                    .iter()
+                    .position(|m| m.eff_cols == branch.group_cols)
+            });
+
+        let (driver_name, mut joined_tree) = if let Some(idx) = driver_idx {
+            let name = materialized[idx].cte_name.clone();
+            let mut tree = RelNode::Scan {
+                table: name.clone(),
+            };
+            for (i, m) in materialized.iter().enumerate() {
+                if i == idx {
+                    continue;
+                }
+                let keys: Vec<(String, String)> = m
+                    .eff_cols
+                    .iter()
+                    .map(|c| (format!("{name}.{c}"), format!("{}.{c}", m.cte_name)))
+                    .collect();
+                tree = RelNode::Join {
+                    left: Box::new(tree),
+                    right: Box::new(RelNode::Scan {
+                        table: m.cte_name.clone(),
+                    }),
+                    keys,
+                    kind: JoinKind::Left,
+                };
+            }
+            (name, tree)
+        } else {
+            let spine_name = format!("{prefix}grain");
+            let spine_source = build_fact_filtered_source(
+                cube,
+                &branch.group_cols,
+                &axis_filters,
+                parts.security.as_ref(),
+                &[],
+            );
+            all_ctes.push((
+                spine_name.clone(),
+                RelNode::Aggregate {
+                    source: Box::new(spine_source),
+                    group_by: branch.group_cols.clone(),
+                    measures: Vec::new(),
+                },
+            ));
+            let mut tree = RelNode::Scan {
+                table: spine_name.clone(),
+            };
+            for m in &materialized {
+                let keys: Vec<(String, String)> = m
+                    .eff_cols
+                    .iter()
+                    .map(|c| (format!("{spine_name}.{c}"), format!("{}.{c}", m.cte_name)))
+                    .collect();
+                tree = RelNode::Join {
+                    left: Box::new(tree),
+                    right: Box::new(RelNode::Scan {
+                        table: m.cte_name.clone(),
+                    }),
+                    keys,
+                    kind: JoinKind::Left,
+                };
+            }
+            (spine_name, tree)
+        };
+
+        let mut proj_cols: Vec<(String, Expr)> = if projection_is_union {
+            common_cols
+                .iter()
+                .map(|c| {
+                    if branch.group_cols.contains(c) {
+                        (c.clone(), Expr::Column(format!("{driver_name}.{c}")))
+                    } else {
+                        (c.clone(), Expr::Null)
+                    }
+                })
+                .collect()
+        } else {
+            branch
+                .group_cols
+                .iter()
+                .map(|c| (c.clone(), Expr::Column(format!("{driver_name}.{c}"))))
+                .collect()
+        };
+        for (alias, expr) in &parts.outputs {
+            proj_cols.push((alias.clone(), rewrite_project_expr(expr, &owner_map)));
+        }
+
+        joined_tree = RelNode::Project {
+            source: Box::new(joined_tree),
+            columns: proj_cols,
+        };
+        branch_bodies.push(joined_tree);
+    }
+
+    let body = if branch_bodies.len() == 1 {
+        branch_bodies.into_iter().next().expect("one branch")
+    } else {
+        RelNode::Union {
+            inputs: branch_bodies,
+        }
+    };
+
+    Ok(RelNode::With {
+        ctes: all_ctes,
+        body: Box::new(body),
+    })
 }
 
 #[cfg(test)]
@@ -2200,5 +3119,143 @@ cube:
                 && !rendered.contains("Aggregate by [retail.dim_product.category, retail.dim_product.item_name]"),
             "excluded level Product.Item must be omitted from Aggregate group_by: {rendered}"
         );
+    }
+
+    fn shorthand_cube_yaml() -> &'static str {
+        r#"
+cube:
+  name: InventoryAndSales
+  datasource: clickhouse_prod
+  fact_table: analytics.fact_daily
+  grain: one row per store product day
+  measures:
+    - name: Sales Amount
+      column: net_sales
+      aggregation: sum
+    - name: Sales LY
+      column: net_sales
+      aggregation: sum
+      folder: Time Intelligence
+      offset: "-1 year"
+    - name: Sales LY Keyed
+      column: net_sales
+      aggregation: sum
+      offset: "-1 year"
+      offset_key: py_day_id
+    - name: Category Total
+      column: net_sales
+      aggregation: sum
+      exclude_dimensions:
+        - Product.Product Name
+    - name: Sales Share
+      calculated: true
+      expression: "[Measures].[Sales Amount] / [Measures].[Category Total]"
+    - name: Closing Stock
+      column: on_hand_qty
+      aggregation: sum
+      semi_additive: last_non_empty
+    - name: Closing Period Stock
+      column: on_hand_qty
+      aggregation: sum
+      semi_additive: last_period_day
+    - name: Opening Stock
+      column: on_hand_qty
+      aggregation: sum
+      semi_additive: first_non_empty
+  dimensions:
+    - name: Calendar
+      is_calendar: true
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: order_date
+              time_part: year
+            - name: Month
+              column: order_date
+              time_part: month
+            - name: Day
+              column: order_date
+              time_part: day
+    - name: Product
+      table: analytics.dim_product
+      join:
+        fact_column: product_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Category
+              column: category
+            - name: Product Name
+              column: name
+  roles:
+    - name: CategoryRestricted
+      row_security:
+        dimension: Product
+        predicate: "category = 'Beverages'"
+"#
+    }
+
+    #[test]
+    fn mixed_exclude_dimensions_lowers_to_cte_join_with_rls() {
+        let model = SemanticModel::load_str(shorthand_cube_yaml(), "inv.yaml").unwrap();
+        let mdx = "SELECT {[Measures].[Sales Amount], [Measures].[Category Total], [Measures].[Sales Share]} ON COLUMNS, {[Product].[Product Name].Members} ON ROWS FROM [InventoryAndSales]";
+        let ast = rolap_mdx::parse_mdx(mdx).unwrap();
+        let ir = crate::Resolver::new(&model)
+            .resolve(&ast, Some("CategoryRestricted"))
+            .unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        let rendered = plan.render();
+        assert!(rendered.contains("With"), "{rendered}");
+        assert!(rendered.contains("CTE m_0"), "{rendered}");
+        assert!(rendered.contains("CTE m_1"), "{rendered}");
+        assert!(rendered.contains("Beverages"), "RLS predicate must sit in every CTE: {rendered}");
+        assert!(rendered.contains("Left Join"), "{rendered}");
+    }
+
+    #[test]
+    fn semi_additive_modes_lower_to_window_dense_rank_ctes() {
+        let model = SemanticModel::load_str(shorthand_cube_yaml(), "inv.yaml").unwrap();
+        let mdx = "SELECT {[Measures].[Closing Stock], [Measures].[Closing Period Stock], [Measures].[Opening Stock]} ON COLUMNS, {[Calendar].[Month].Members} ON ROWS FROM [InventoryAndSales]";
+        let ast = rolap_mdx::parse_mdx(mdx).unwrap();
+        let ir = crate::Resolver::new(&model).resolve(&ast, None).unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        let rendered = plan.render();
+        assert!(rendered.contains("DENSE_RANK() OVER"), "{rendered}");
+        assert!(rendered.contains("IS NOT NULL"), "{rendered}");
+        assert!(rendered.contains("product_id"), "per-entity FK partition key must be preserved: {rendered}");
+    }
+
+    #[test]
+    fn offset_measures_lower_with_date_shift_and_offset_key() {
+        let model = SemanticModel::load_str(shorthand_cube_yaml(), "inv.yaml").unwrap();
+        let mdx = "SELECT {[Measures].[Sales Amount], [Measures].[Sales LY], [Measures].[Sales LY Keyed]} ON COLUMNS, {[Calendar].[Month].Members} ON ROWS FROM [InventoryAndSales] WHERE ([Calendar].[Year].[2026])";
+        let ast = rolap_mdx::parse_mdx(mdx).unwrap();
+        let ir = crate::Resolver::new(&model).resolve(&ast, None).unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        let rendered = plan.render();
+        assert!(rendered.contains("DateAdd(-1 Year"), "{rendered}");
+        assert!(rendered.contains("py_day_id"), "{rendered}");
+        assert!(rendered.contains("__offset_join_key"), "{rendered}");
+    }
+
+    #[test]
+    fn foodmart_offset_without_date_level_or_key_fails_closed() {
+        let mut text = include_str!("../tests/fixtures/foodmart.yaml").to_string();
+        text = text.replace(
+            "aggregation: sum\n",
+            "aggregation: sum\n      offset: \"-1 year\"\n",
+        );
+        // Only the first measure gets offset; model still loads if Time is named Time.
+        let model = SemanticModel::load_str(&text, "foodmart_off.yaml").unwrap();
+        let ast = rolap_mdx::parse_mdx(
+            "SELECT {[Measures].[Unit Sales]} ON COLUMNS, {[Time].[Month].Members} ON ROWS FROM [Sales]",
+        )
+        .unwrap();
+        let ir = crate::Resolver::new(&model).resolve(&ast, None).unwrap();
+        let err = lower(&ir, &model, &BTreeMap::new()).unwrap_err();
+        assert!(matches!(err, LowerError::UnsupportedShape(_)), "{err:?}");
     }
 }

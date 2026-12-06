@@ -27,10 +27,11 @@ use rolap_audit::{
     QueryLogEntry, QueryStatus, SystemEvent,
 };
 use rolap_cache::CacheManager;
+use rolap_semantic::rbac::UserPrincipal;
 use rolap_xmla::routes::{AppState, ExecutionPath};
 use serde_json::{json, Value};
 
-use crate::auth::{self, AuthOutcome};
+use crate::auth::{self, AuthConfig, AuthOutcome};
 use crate::logs;
 use crate::pipeline;
 use crate::validate::{validate_content, PhysicalCatalog};
@@ -76,6 +77,8 @@ pub struct ControlState {
     pub cache: Arc<CacheManager>,
     /// Governed pivot report definitions (query definition only, RLS-evaluated on open).
     pub shared_reports: SharedReportStore,
+    /// Authentication store (multi-user Basic, JWT Bearer, or legacy env creds).
+    pub auth: AuthConfig,
 }
 
 /// Build the authenticated control router.
@@ -118,11 +121,26 @@ pub fn router(state: ControlState) -> Router {
 /// `Result` itself ~128 bytes, which is needlessly expensive to move per call.
 type GateResult = Result<(), Box<Response>>;
 
-fn gate(headers: &HeaderMap) -> GateResult {
-    let creds = auth::configured();
-    match auth::check(headers, creds.as_ref()) {
-        AuthOutcome::Ok => Ok(()),
-        other => {
+fn effective_auth(state: &ControlState) -> std::borrow::Cow<'_, AuthConfig> {
+    if state.auth.has_credentials() {
+        std::borrow::Cow::Borrowed(&state.auth)
+    } else {
+        std::borrow::Cow::Owned(AuthConfig::from_legacy(auth::configured()))
+    }
+}
+
+fn gate_principal(
+    state: &ControlState,
+    headers: &HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+) -> Result<UserPrincipal, Box<Response>> {
+    if let Some(axum::Extension(principal)) = principal_ext {
+        return Ok(principal);
+    }
+    let auth_cfg = effective_auth(state);
+    match auth_cfg.check_request(headers) {
+        Ok(principal) => Ok(principal),
+        Err(other) => {
             let (status, body, challenge) = auth::rejection(&other);
             let mut resp = (status, Json(json!({ "error": body }))).into_response();
             if let Some(c) = challenge {
@@ -131,6 +149,10 @@ fn gate(headers: &HeaderMap) -> GateResult {
             Err(Box::new(resp))
         }
     }
+}
+
+fn gate_state(state: &ControlState, headers: &HeaderMap) -> GateResult {
+    gate_principal(state, headers, None).map(|_| ())
 }
 
 /// Build the catalog the server validates against: the same connector the
@@ -187,7 +209,7 @@ async fn validate_schema(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let parsed: Value = match serde_json::from_str(&body) {
@@ -1661,15 +1683,21 @@ fn table_to_csv(columns: &[Value], rows: &[Vec<Value>]) -> String {
 async fn semantic_query(
     State(state): State<ControlState>,
     headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
     body: String,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
-        return *r;
-    }
-    execute_semantic_query(&state, &body).await
+    let principal = match gate_principal(&state, &headers, principal_ext) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    execute_semantic_query(&state, &principal, &body).await
 }
 
-async fn execute_semantic_query(state: &ControlState, body: &str) -> Response {
+async fn execute_semantic_query(
+    state: &ControlState,
+    principal: &UserPrincipal,
+    body: &str,
+) -> Response {
     let req: SemanticQueryRequest = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("malformed semantic query payload: {e}")),
@@ -1718,17 +1746,11 @@ async fn execute_semantic_query(state: &ControlState, body: &str) -> Response {
         .into_response();
     }
 
-    let role = req
+    let requested_role = req
         .role
-        .clone()
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty())
-        .or_else(|| {
-            std::env::var("ROLAP_XMLA_ROLE")
-                .ok()
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty())
-        });
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
 
     let request_id = uuid::Uuid::new_v4();
     let query_id = request_id.to_string();
@@ -1750,11 +1772,12 @@ async fn execute_semantic_query(state: &ControlState, body: &str) -> Response {
     );
 
     let session_map = BTreeMap::new();
-    let outcome = rolap_xmla::execute::run_mdx_with_limits(
+    let outcome = rolap_xmla::execute::run_mdx_for_principal(
         &model,
         connector.as_ref(),
         &mdx,
-        role.as_deref(),
+        principal,
+        requested_role,
         &session_map,
         state.app.limits(),
         &query_id,
@@ -1943,15 +1966,21 @@ fn build_drillthrough_mdx(req: &SemanticDrillthroughRequest) -> Result<(String, 
 async fn semantic_drillthrough(
     State(state): State<ControlState>,
     headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
     body: String,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
-        return *r;
-    }
-    execute_semantic_drillthrough(&state, &body).await
+    let principal = match gate_principal(&state, &headers, principal_ext) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    execute_semantic_drillthrough(&state, &principal, &body).await
 }
 
-async fn execute_semantic_drillthrough(state: &ControlState, body: &str) -> Response {
+async fn execute_semantic_drillthrough(
+    state: &ControlState,
+    principal: &UserPrincipal,
+    body: &str,
+) -> Response {
     let req: SemanticDrillthroughRequest = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("malformed drillthrough payload: {e}")),
@@ -1979,17 +2008,11 @@ async fn execute_semantic_drillthrough(state: &ControlState, body: &str) -> Resp
         ));
     }
 
-    let role = req
+    let requested_role = req
         .role
-        .clone()
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty())
-        .or_else(|| {
-            std::env::var("ROLAP_XMLA_ROLE")
-                .ok()
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty())
-        });
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
 
     let request_id = uuid::Uuid::new_v4();
     let query_id = request_id.to_string();
@@ -2011,11 +2034,12 @@ async fn execute_semantic_drillthrough(state: &ControlState, body: &str) -> Resp
     );
 
     let session_map = BTreeMap::new();
-    let outcome = rolap_xmla::execute::run_drillthrough_with_limits(
+    let outcome = rolap_xmla::execute::run_drillthrough_for_principal(
         &model,
         connector.as_ref(),
         &mdx,
-        role.as_deref(),
+        principal,
+        requested_role,
         &session_map,
         state.app.limits(),
         &query_id,
@@ -2228,11 +2252,13 @@ async fn get_pivot_report(
 async fn mcp_rpc(
     State(state): State<ControlState>,
     headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
     body: String,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
-        return *r;
-    }
+    let principal = match gate_principal(&state, &headers, principal_ext) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
     let req: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -2251,7 +2277,7 @@ async fn mcp_rpc(
         }
     };
     let mcp = rolap_mcp::McpServer::new(state.app.clone(), Some(state.dispatcher.clone()));
-    let reply = mcp.handle_jsonrpc(req).await;
+    let reply = mcp.handle_jsonrpc_for_principal(req, &principal).await;
     (StatusCode::OK, Json(reply)).into_response()
 }
 
@@ -3017,6 +3043,7 @@ mod tests {
             dispatcher,
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
+            auth: AuthConfig::default(),
         };
         let app_router = router(state);
 
@@ -3069,7 +3096,9 @@ mod tests {
             dispatcher: dispatcher2,
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
+            auth: AuthConfig::default(),
         };
+        let admin = UserPrincipal::admin("test");
 
         // 2. Power Query M generation
         let m_body = json!({
@@ -3081,7 +3110,7 @@ mod tests {
             "server_url": "http://localhost:8081"
         })
         .to_string();
-        let m_resp = execute_semantic_query(&state2, &m_body).await;
+        let m_resp = execute_semantic_query(&state2, &admin, &m_body).await;
         assert_eq!(m_resp.status(), StatusCode::OK);
         let m_bytes = m_resp.into_body().collect().await.unwrap().to_bytes();
         let m_json: Value = serde_json::from_slice(&m_bytes).unwrap();
@@ -3100,7 +3129,7 @@ mod tests {
             "format": "json"
         })
         .to_string();
-        let json_resp = execute_semantic_query(&state2, &json_body).await;
+        let json_resp = execute_semantic_query(&state2, &admin, &json_body).await;
         assert_eq!(json_resp.status(), StatusCode::OK);
         let json_bytes = json_resp.into_body().collect().await.unwrap().to_bytes();
         let json_val: Value = serde_json::from_slice(&json_bytes).unwrap();
@@ -3116,7 +3145,7 @@ mod tests {
             "format": "csv"
         })
         .to_string();
-        let csv_resp = execute_semantic_query(&state2, &csv_body).await;
+        let csv_resp = execute_semantic_query(&state2, &admin, &csv_body).await;
         assert_eq!(csv_resp.status(), StatusCode::OK);
         let csv_bytes = csv_resp.into_body().collect().await.unwrap().to_bytes();
         let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
@@ -3125,10 +3154,26 @@ mod tests {
         // 5. Unknown catalog & unknown cube return 400
         let bad_cube_resp = execute_semantic_query(
             &state2,
+            &admin,
             &json!({ "cube": "DoesNotExist", "measures": ["Unit Sales"] }).to_string(),
         )
         .await;
         assert_eq!(bad_cube_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Client role escalation and omitted role on RLS cube fail closed.
+        let restricted = UserPrincipal::restricted("alice", Vec::new(), None);
+        let escal_resp = execute_semantic_query(
+            &state2,
+            &restricted,
+            &json!({
+                "cube": "Sales",
+                "role": "RegionalManager",
+                "measures": ["Unit Sales"]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(escal_resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -3173,6 +3218,7 @@ mod tests {
             dispatcher: dispatcher.clone(),
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
+            auth: AuthConfig::default(),
         };
 
         let body = json!({
@@ -3182,7 +3228,7 @@ mod tests {
             "max_rows": 2,
         })
         .to_string();
-        let resp = execute_semantic_drillthrough(&state, &body).await;
+        let resp = execute_semantic_drillthrough(&state, &UserPrincipal::admin("test"), &body).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let val: Value = serde_json::from_slice(&bytes).unwrap();
@@ -3224,6 +3270,7 @@ mod tests {
             dispatcher: dispatcher.clone(),
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
+            auth: AuthConfig::default(),
         };
 
         let payload = json!({

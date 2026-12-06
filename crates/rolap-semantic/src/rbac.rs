@@ -482,4 +482,73 @@ mod tests {
         assert!(parse_predicate("category ==").is_err());
         assert!(parse_predicate("region IN ()").is_err());
     }
+
+    fn test_cube_with_roles() -> Cube {
+        let yaml = r#"
+cubes:
+  - name: Sales
+    datasource: ch
+    fact_table: fact_sales
+    grain: order_line
+    dimensions:
+      - name: Store
+        table: dim_store
+        join:
+          fact_column: store_id
+          dim_column: id
+          relationship: many_to_one
+        hierarchies:
+          - name: Store
+            levels:
+              - name: Country
+                column: country
+    measures:
+      - name: NetSales
+        column: net_sales
+        aggregation: sum
+    roles:
+      - name: WestManager
+        row_security:
+          dimension: Store
+          predicate: "country = 'USA'"
+"#;
+        let model = crate::SemanticModel::load_str(yaml, "inline").unwrap();
+        model.cubes()[0].clone()
+    }
+
+    #[test]
+    fn authorize_role_prevents_escalation_and_fails_closed() {
+        let cube = test_cube_with_roles();
+        let locked = UserPrincipal::with_role("alice", "WestManager");
+
+        // Caller omitting role gets locked default role
+        assert_eq!(
+            authorize_role(&cube, &locked, None).unwrap().as_deref(),
+            Some("WestManager")
+        );
+        // Caller matching case-insensitive gets canonical role name
+        assert_eq!(
+            authorize_role(&cube, &locked, Some("westmanager"))
+                .unwrap()
+                .as_deref(),
+            Some("WestManager")
+        );
+        // Caller trying to escalate to another role is rejected
+        assert!(authorize_role(&cube, &locked, Some("Admin")).is_err());
+
+        // Non-admin with empty grants fails closed on a cube defining roles
+        let unprivileged = UserPrincipal::restricted("bob", vec![], None);
+        assert!(authorize_role(&cube, &unprivileged, None).is_err());
+
+        // Admin may omit role or pick a declared role, but still rejects unknown roles
+        let admin = UserPrincipal::admin("root");
+        assert_eq!(authorize_role(&cube, &admin, None).unwrap(), None);
+        assert_eq!(
+            authorize_role(&cube, &admin, Some("WestManager"))
+                .unwrap()
+                .as_deref(),
+            Some("WestManager")
+        );
+        assert!(authorize_role(&cube, &admin, Some("NoSuchRole")).is_err());
+    }
 }

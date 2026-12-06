@@ -21,7 +21,7 @@
 //! exactly (the cellset layer depends on this in Step 3.4).
 
 use rolap_connector::Capabilities;
-use rolap_ir::{AggExpr, BinOp, Expr, RelNode, RelTimePart, SortDir};
+use rolap_ir::{AggExpr, BinOp, Expr, OffsetUnit, RelNode, RelTimePart, SortDir};
 
 pub mod clickhouse;
 pub mod doris;
@@ -92,17 +92,18 @@ impl Dialect {
         matches!(self, Self::Doris | Self::StarRocks)
     }
 
-    fn render_agg(
+    fn render_agg_with_ctes(
         self,
         agg: &AggExpr,
         caps: &Capabilities,
         used: &mut Vec<String>,
+        cte_names: &[String],
     ) -> Result<String, SqlError> {
         match self {
-            Self::ClickHouse => clickhouse::render_agg(agg, caps, used),
-            Self::DuckDB => duckdb::render_agg(agg, caps, used),
-            Self::Doris => doris::render_agg(agg, caps, used),
-            Self::StarRocks => starrocks::render_agg(agg, caps, used),
+            Self::ClickHouse => clickhouse::render_agg_in_ctes(agg, caps, used, cte_names),
+            Self::DuckDB => duckdb::render_agg_in_ctes(agg, cte_names),
+            Self::Doris => doris::render_agg_in_ctes(agg, caps, used, cte_names),
+            Self::StarRocks => starrocks::render_agg_in_ctes(agg, caps, used, cte_names),
         }
     }
 }
@@ -118,32 +119,49 @@ fn mark_used(used: &mut Vec<String>, cap: &str) {
 /// `(kind, table, on-keys)` for one join in plan order.
 type JoinSpec = (rolap_ir::JoinKind, String, Vec<(String, String)>);
 
+struct WindowSpec {
+    rank_expr_sql: String,
+    rank_alias_sql: String,
+}
+
 /// One flat SELECT under construction.
 #[derive(Default)]
 struct Select {
-    /// `(expr, alias_sql)` from `Project` (absent → derived from
-    /// `Aggregate`, or `*` when neither exists). Kept as IR expressions
-    /// rather than SQL text because a `Project` above an `Aggregate`
-    /// legitimately references measure aliases (`Profit = Store Sales -
-    /// Store Cost`), and those have to be replaced with the aggregate
-    /// expressions before rendering — ClickHouse has no `HAVING`-style
-    /// SELECT-list alias scope to fall back on.
     select: Option<Vec<(Expr, String)>>,
     from: Option<String>,
-    /// `(kind, table, on-keys)` joins, in plan order.
     joins: Vec<JoinSpec>,
-    /// `(below_aggregation, predicate_sql)`: a filter visited before any
-    /// `Aggregate` sits *above* it in the tree (`HAVING`) unless the plan
-    /// has no aggregation at all — checked at render time.
     wheres: Vec<(bool, String)>,
-    /// `(ref_sql, alias_sql)` group columns.
     group_by: Vec<(String, String)>,
-    /// `(agg_sql, alias_sql)` measures.
     aggs: Vec<(String, String)>,
-    /// Measure alias → rendered aggregate SQL, so a `Project` expression can
-    /// reference a measure the `Aggregate` below computes.
     agg_exprs: Vec<(String, String)>,
     aggregated: bool,
+    distinct: bool,
+    window: Option<WindowSpec>,
+}
+
+fn compile_body(
+    node: &RelNode,
+    dialect: Dialect,
+    caps: &Capabilities,
+    used: &mut Vec<String>,
+    cte_names: &[String],
+) -> Result<String, SqlError> {
+    match node {
+        RelNode::Union { inputs } => {
+            if inputs.is_empty() {
+                return Err(SqlError::UnsupportedShape("empty Union".to_string()));
+            }
+            let mut branches = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                branches.push(format!(
+                    "({})",
+                    compile_select_with_ctes(input, dialect, caps, used, cte_names)?
+                ));
+            }
+            Ok(branches.join("\nUNION ALL\n"))
+        }
+        _ => compile_select_with_ctes(node, dialect, caps, used, cte_names),
+    }
 }
 
 fn compile_top(
@@ -152,8 +170,8 @@ fn compile_top(
     caps: &Capabilities,
     used: &mut Vec<String>,
 ) -> Result<String, SqlError> {
-    // Top-level Sort/Limit apply above a Union too
-    // (`... UNION ALL ... ORDER BY ... LIMIT ...`).
+    // Top-level Sort/Limit apply above a Union or With too
+    // (`WITH ... SELECT ... ORDER BY ... LIMIT ...`).
     let mut order: Option<Vec<(String, String)>> = None;
     let mut limit: Option<u32> = None;
     let mut node = rel;
@@ -190,17 +208,30 @@ fn compile_top(
         }
     }
     let mut sql = match node {
-        RelNode::Union { inputs } => {
-            if inputs.is_empty() {
-                return Err(SqlError::UnsupportedShape("empty Union".to_string()));
+        RelNode::With { ctes, body } => {
+            if ctes.is_empty() {
+                return Err(SqlError::UnsupportedShape("empty With".to_string()));
             }
-            let mut branches = Vec::with_capacity(inputs.len());
-            for input in inputs {
-                branches.push(format!("({})", compile_select(input, dialect, caps, used)?));
+            let mut defined: Vec<String> = Vec::with_capacity(ctes.len());
+            let mut rendered_ctes: Vec<String> = Vec::with_capacity(ctes.len());
+            for (name, sub) in ctes {
+                if defined.iter().any(|d| d == name) {
+                    return Err(SqlError::UnsupportedShape(format!(
+                        "duplicate CTE name '{name}'"
+                    )));
+                }
+                let cte_sql = compile_select_with_ctes(sub, dialect, caps, used, &defined)?;
+                rendered_ctes.push(format!(
+                    "{} AS (\n{}\n)",
+                    quote_alias_for(dialect, name),
+                    cte_sql
+                ));
+                defined.push(name.clone());
             }
-            branches.join("\nUNION ALL\n")
+            let body_sql = compile_body(body, dialect, caps, used, &defined)?;
+            format!("WITH {}\n{}", rendered_ctes.join(",\n"), body_sql)
         }
-        _ => compile_select(node, dialect, caps, used)?,
+        other => compile_body(other, dialect, caps, used, &[])?,
     };
     if let Some(keys) = order {
         let list = keys
@@ -233,21 +264,27 @@ fn has_outer_join(node: &RelNode) -> bool {
         | RelNode::Aggregate { source, .. }
         | RelNode::Project { source, .. }
         | RelNode::Sort { source, .. }
-        | RelNode::Limit { source, .. } => has_outer_join(source),
+        | RelNode::Limit { source, .. }
+        | RelNode::Distinct { source }
+        | RelNode::Window { source, .. } => has_outer_join(source),
         RelNode::Union { inputs } => inputs.iter().any(has_outer_join),
+        RelNode::With { ctes, body } => {
+            ctes.iter().any(|(_, c)| has_outer_join(c)) || has_outer_join(body)
+        }
         RelNode::Scan { .. } => false,
     }
 }
 
-fn compile_select(
+fn compile_select_with_ctes(
     rel: &RelNode,
     dialect: Dialect,
     caps: &Capabilities,
     used: &mut Vec<String>,
+    cte_names: &[String],
 ) -> Result<String, SqlError> {
     let mut sel = Select::default();
-    walk(rel, &mut sel, dialect, caps, used)?;
-    render_select(&sel, dialect)
+    walk(rel, &mut sel, dialect, caps, used, cte_names)?;
+    render_select(&sel, dialect, cte_names)
 }
 
 /// Fold one spine into a [`Select`]. `Sort`/`Limit` are rejected here — they
@@ -259,6 +296,7 @@ fn walk(
     dialect: Dialect,
     caps: &Capabilities,
     used: &mut Vec<String>,
+    cte_names: &[String],
 ) -> Result<(), SqlError> {
     match node {
         RelNode::Sort { .. } => Err(SqlError::UnsupportedShape(
@@ -267,6 +305,69 @@ fn walk(
         RelNode::Limit { .. } => Err(SqlError::UnsupportedShape(
             "Limit below plan top (subquery limiting out of scope)".to_string(),
         )),
+        RelNode::With { .. } => Err(SqlError::UnsupportedShape(
+            "nested With below plan top".to_string(),
+        )),
+        RelNode::Distinct { source } => {
+            if sel.distinct || sel.aggregated || sel.window.is_some() {
+                return Err(SqlError::UnsupportedShape(
+                    "misplaced Distinct node".to_string(),
+                ));
+            }
+            sel.distinct = true;
+            walk(source, sel, dialect, caps, used, cte_names)
+        }
+        RelNode::Window {
+            source,
+            columns,
+            rank_alias,
+            partition_by,
+            order_by,
+        } => {
+            if sel.select.is_some() || sel.aggregated || sel.window.is_some() {
+                return Err(SqlError::UnsupportedShape(
+                    "nested Window or Project".to_string(),
+                ));
+            }
+            if order_by.is_empty() {
+                return Err(SqlError::UnsupportedShape(
+                    "Window node requires non-empty ORDER BY".to_string(),
+                ));
+            }
+            sel.select = Some(
+                columns
+                    .iter()
+                    .map(|(alias, e)| (e.clone(), quote_alias_for(dialect, alias)))
+                    .collect(),
+            );
+            let order_sql = order_by
+                .iter()
+                .map(|(c, d)| {
+                    let col_sql = render_group_key_with_ctes(dialect, c, cte_names);
+                    let dir = match d {
+                        SortDir::Asc => "ASC",
+                        SortDir::Desc => "DESC",
+                    };
+                    format!("{col_sql} {dir}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let over_sql = if partition_by.is_empty() {
+                format!("DENSE_RANK() OVER (ORDER BY {order_sql})")
+            } else {
+                let part_sql = partition_by
+                    .iter()
+                    .map(|c| render_group_key_with_ctes(dialect, c, cte_names))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("DENSE_RANK() OVER (PARTITION BY {part_sql} ORDER BY {order_sql})")
+            };
+            sel.window = Some(WindowSpec {
+                rank_expr_sql: over_sql,
+                rank_alias_sql: quote_alias_for(dialect, rank_alias),
+            });
+            walk(source, sel, dialect, caps, used, cte_names)
+        }
         RelNode::Project { source, columns } => {
             if sel.select.is_some() {
                 return Err(SqlError::UnsupportedShape("nested Project".to_string()));
@@ -277,14 +378,14 @@ fn walk(
                     .map(|(alias, e)| (e.clone(), quote_alias_for(dialect, alias)))
                     .collect(),
             );
-            walk(source, sel, dialect, caps, used)
+            walk(source, sel, dialect, caps, used, cte_names)
         }
         RelNode::Aggregate {
             source,
             group_by,
             measures,
         } => {
-            if sel.aggregated {
+            if sel.aggregated || sel.distinct || sel.window.is_some() {
                 return Err(SqlError::UnsupportedShape("nested Aggregate".to_string()));
             }
             sel.aggregated = true;
@@ -292,27 +393,30 @@ fn walk(
                 .iter()
                 .map(|c| {
                     (
-                        render_group_key_for(dialect, c),
-                        quote_alias_for(dialect, c),
+                        render_group_key_with_ctes(dialect, c, cte_names),
+                        group_output_alias(dialect, c, cte_names),
                     )
                 })
                 .collect();
             let mut aggs = Vec::with_capacity(measures.len());
             let mut agg_exprs = Vec::with_capacity(measures.len());
             for m in measures {
-                let sql = dialect.render_agg(m, caps, used)?;
+                let sql = dialect.render_agg_with_ctes(m, caps, used, cte_names)?;
                 agg_exprs.push((m.alias.clone(), sql.clone()));
                 aggs.push((sql, quote_alias_for(dialect, &m.alias)));
             }
             sel.agg_exprs = agg_exprs;
             sel.aggs = aggs;
-            walk(source, sel, dialect, caps, used)
+            walk(source, sel, dialect, caps, used, cte_names)
         }
         RelNode::Filter { source, predicate } => {
-            sel.wheres.push((sel.aggregated, render_expr_for(dialect, predicate)));
-            walk(source, sel, dialect, caps, used)
+            sel.wheres.push((
+                sel.aggregated,
+                render_expr_with_ctes(dialect, predicate, cte_names),
+            ));
+            walk(source, sel, dialect, caps, used, cte_names)
         }
-        RelNode::Scan { .. } | RelNode::Join { .. } => walk_factor(node, sel, dialect),
+        RelNode::Scan { .. } | RelNode::Join { .. } => walk_factor(node, sel, dialect, cte_names),
         RelNode::Union { .. } => Err(SqlError::UnsupportedShape(
             "Union below plan top".to_string(),
         )),
@@ -324,7 +428,12 @@ fn walk(
 /// shapes the lowering emits. A `Left` join keeps every left row, so a
 /// dimension-table scan may drive `FROM` and bring the fact table in
 /// optionally (members with no facts still appear, with NULL measures).
-fn walk_factor(node: &RelNode, sel: &mut Select, dialect: Dialect) -> Result<(), SqlError> {
+fn walk_factor(
+    node: &RelNode,
+    sel: &mut Select,
+    dialect: Dialect,
+    cte_names: &[String],
+) -> Result<(), SqlError> {
     match node {
         RelNode::Scan { table } => {
             if sel.from.is_some() {
@@ -332,7 +441,7 @@ fn walk_factor(node: &RelNode, sel: &mut Select, dialect: Dialect) -> Result<(),
                     "multiple Scan roots".to_string(),
                 ));
             }
-            sel.from = Some(quote_ref_for(dialect, table));
+            sel.from = Some(render_table_ref(dialect, table, cte_names));
             Ok(())
         }
         RelNode::Join {
@@ -341,7 +450,7 @@ fn walk_factor(node: &RelNode, sel: &mut Select, dialect: Dialect) -> Result<(),
             keys,
             kind,
         } => {
-            walk_factor(left, sel, dialect)?;
+            walk_factor(left, sel, dialect, cte_names)?;
             let RelNode::Scan { table } = right.as_ref() else {
                 return Err(SqlError::UnsupportedShape(
                     "join of non-scan input".to_string(),
@@ -349,9 +458,14 @@ fn walk_factor(node: &RelNode, sel: &mut Select, dialect: Dialect) -> Result<(),
             };
             sel.joins.push((
                 *kind,
-                quote_ref_for(dialect, table),
+                render_table_ref(dialect, table, cte_names),
                 keys.iter()
-                    .map(|(l, r)| (quote_ref_for(dialect, l), quote_ref_for(dialect, r)))
+                    .map(|(l, r)| {
+                        (
+                            render_col_ref(dialect, l, cte_names),
+                            render_col_ref(dialect, r, cte_names),
+                        )
+                    })
                     .collect(),
             ));
             Ok(())
@@ -362,14 +476,14 @@ fn walk_factor(node: &RelNode, sel: &mut Select, dialect: Dialect) -> Result<(),
     }
 }
 
-fn render_select(sel: &Select, dialect: Dialect) -> Result<String, SqlError> {
-    let items: Vec<String> = match (&sel.select, sel.aggregated) {
+fn render_select(sel: &Select, dialect: Dialect, cte_names: &[String]) -> Result<String, SqlError> {
+    let mut items: Vec<String> = match (&sel.select, sel.aggregated) {
         (Some(cols), _) => cols
             .iter()
             .map(|(e, a)| {
                 format!(
                     "{} AS {a}",
-                    render_project_expr_for(dialect, e, &sel.agg_exprs)
+                    render_project_expr_with_ctes(dialect, e, &sel.agg_exprs, cte_names)
                 )
             })
             .collect(),
@@ -384,13 +498,25 @@ fn render_select(sel: &Select, dialect: Dialect) -> Result<String, SqlError> {
         }
         (None, false) => vec!["*".to_string()],
     };
+    if let Some(w) = &sel.window {
+        items.push(format!("{} AS {}", w.rank_expr_sql, w.rank_alias_sql));
+    }
     let from = sel
         .from
         .as_ref()
         .ok_or_else(|| SqlError::UnsupportedShape("plan without Scan".to_string()))?;
-    let mut sql = format!("SELECT {}", items.join(", "));
+    let kw = if sel.distinct {
+        "SELECT DISTINCT"
+    } else {
+        "SELECT"
+    };
+    let mut sql = format!("{kw} {}", items.join(", "));
     sql.push_str(&format!("\nFROM {from}"));
     for (kind, table, keys) in &sel.joins {
+        if keys.is_empty() {
+            sql.push_str(&format!("\nCROSS JOIN {table}"));
+            continue;
+        }
         let cond = keys
             .iter()
             .map(|(l, r)| format!("{l} = {r}"))
@@ -429,6 +555,46 @@ fn render_select(sel: &Select, dialect: Dialect) -> Result<String, SqlError> {
 }
 
 // ── Shared rendering ─────────────────────────────────────────────────
+
+fn split_cte_col<'a>(name: &'a str, cte_names: &[String]) -> Option<(&'a str, &'a str)> {
+    let mut best: Option<(&'a str, &'a str)> = None;
+    for cte in cte_names {
+        if let Some(rest) = name.strip_prefix(cte.as_str()).and_then(|s| s.strip_prefix('.')) {
+            if best.is_none_or(|(b, _)| cte.len() > b.len()) {
+                best = Some((cte.as_str(), rest));
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn render_col_ref(dialect: Dialect, name: &str, cte_names: &[String]) -> String {
+    if let Some((cte, col)) = split_cte_col(name, cte_names) {
+        format!(
+            "{}.{}",
+            quote_alias_for(dialect, cte),
+            quote_alias_for(dialect, col)
+        )
+    } else {
+        quote_ref_for(dialect, name)
+    }
+}
+
+fn render_table_ref(dialect: Dialect, table: &str, cte_names: &[String]) -> String {
+    if cte_names.iter().any(|c| c == table) {
+        quote_alias_for(dialect, table)
+    } else {
+        quote_ref_for(dialect, table)
+    }
+}
+
+fn group_output_alias(dialect: Dialect, key: &str, cte_names: &[String]) -> String {
+    if let Some((_, col)) = split_cte_col(key, cte_names) {
+        quote_alias_for(dialect, col)
+    } else {
+        quote_alias_for(dialect, key)
+    }
+}
 
 /// Quote a dotted reference part-by-part (`"a"."b"."c"` for ClickHouse/DuckDB,
 /// `` `a`.`b`.`c` `` for Doris/StarRocks).
@@ -499,7 +665,57 @@ fn render_time_part_for(dialect: Dialect, part: RelTimePart, col_sql: &str) -> S
     }
 }
 
+fn render_date_add_for(dialect: Dialect, amount: i32, unit: OffsetUnit, expr_sql: &str) -> String {
+    match dialect {
+        Dialect::ClickHouse => {
+            let fn_name = match unit {
+                OffsetUnit::Year => "addYears",
+                OffsetUnit::Quarter => "addQuarters",
+                OffsetUnit::Month => "addMonths",
+                OffsetUnit::Week => "addWeeks",
+                OffsetUnit::Day => "addDays",
+            };
+            format!("{fn_name}({expr_sql}, {amount})")
+        }
+        Dialect::DuckDB => {
+            let unit_word = match unit {
+                OffsetUnit::Year => "year",
+                OffsetUnit::Quarter => "quarter",
+                OffsetUnit::Month => "month",
+                OffsetUnit::Week => "week",
+                OffsetUnit::Day => "day",
+            };
+            let op = if amount < 0 { "-" } else { "+" };
+            let abs_n = amount.unsigned_abs();
+            format!("({expr_sql} {op} INTERVAL '{abs_n} {unit_word}')")
+        }
+        Dialect::Doris | Dialect::StarRocks => {
+            let unit_kw = match unit {
+                OffsetUnit::Year => "YEAR",
+                OffsetUnit::Quarter => "QUARTER",
+                OffsetUnit::Month => "MONTH",
+                OffsetUnit::Week => "WEEK",
+                OffsetUnit::Day => "DAY",
+            };
+            let fn_name = if amount < 0 { "DATE_SUB" } else { "DATE_ADD" };
+            let abs_n = amount.unsigned_abs();
+            format!("{fn_name}({expr_sql}, INTERVAL {abs_n} {unit_kw})")
+        }
+    }
+}
+
 pub(crate) fn render_group_key_for(dialect: Dialect, key: &str) -> String {
+    render_group_key_with_ctes(dialect, key, &[])
+}
+
+fn render_group_key_with_ctes(dialect: Dialect, key: &str, cte_names: &[String]) -> String {
+    if let Some((cte, col)) = split_cte_col(key, cte_names) {
+        return format!(
+            "{}.{}",
+            quote_alias_for(dialect, cte),
+            quote_alias_for(dialect, col)
+        );
+    }
     let (base, part) = RelTimePart::split_key(key);
     let col_sql = quote_ref_for(dialect, base);
     match part {
@@ -509,15 +725,22 @@ pub(crate) fn render_group_key_for(dialect: Dialect, key: &str) -> String {
 }
 
 fn render_expr(e: &Expr) -> String {
-    render_expr_for(Dialect::ClickHouse, e)
+    render_expr_with_ctes(Dialect::ClickHouse, e, &[])
 }
 
-fn render_expr_for(dialect: Dialect, e: &Expr) -> String {
+fn render_expr_with_ctes(dialect: Dialect, e: &Expr, cte_names: &[String]) -> String {
     match e {
-        Expr::Column(c) => quote_ref_for(dialect, c),
+        Expr::Column(c) => render_col_ref(dialect, c, cte_names),
         Expr::TimePart { part, expr } => {
-            let inner = render_expr_for(dialect, expr);
+            let inner = render_expr_with_ctes(dialect, expr, cte_names);
             render_time_part_for(dialect, *part, &inner)
+        }
+        Expr::IsNotNull(inner) => {
+            format!("({} IS NOT NULL)", render_expr_with_ctes(dialect, inner, cte_names))
+        }
+        Expr::DateAdd { amount, unit, expr } => {
+            let inner = render_expr_with_ctes(dialect, expr, cte_names);
+            render_date_add_for(dialect, *amount, *unit, &inner)
         }
         Expr::Str(s) => format!("'{}'", s.replace('\'', "''")),
         Expr::Num(n) => format!("{n}"),
@@ -526,44 +749,64 @@ fn render_expr_for(dialect: Dialect, e: &Expr) -> String {
         Expr::List(items) => {
             let inner = items
                 .iter()
-                .map(|x| render_expr_for(dialect, x))
+                .map(|x| render_expr_with_ctes(dialect, x, cte_names))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("({inner})")
         }
         Expr::Binary { left, op, right } => {
-            let l = render_expr_for(dialect, left);
-            let r = render_expr_for(dialect, right);
+            let l = render_expr_with_ctes(dialect, left, cte_names);
+            let r = render_expr_with_ctes(dialect, right, cte_names);
             if *op == BinOp::In {
                 format!("({l} IN {r})")
             } else {
                 format!("({l} {} {r})", render_binop(*op))
             }
         }
-        Expr::Paren(inner) => format!("({})", render_expr_for(dialect, inner)),
+        Expr::Paren(inner) => format!("({})", render_expr_with_ctes(dialect, inner, cte_names)),
     }
 }
 
 /// Render a `Project` expression, expanding measure aliases to the aggregate
 /// SQL the `Aggregate` below it computes.
-fn render_project_expr_for(dialect: Dialect, e: &Expr, aggs: &[(String, String)]) -> String {
+fn render_project_expr_with_ctes(
+    dialect: Dialect,
+    e: &Expr,
+    aggs: &[(String, String)],
+    cte_names: &[String],
+) -> String {
     match e {
         Expr::Column(c) => match aggs.iter().find(|(alias, _)| alias == c) {
             Some((_, sql)) => sql.clone(),
-            None => render_group_key_for(dialect, c),
+            None => render_group_key_with_ctes(dialect, c, cte_names),
         },
+        Expr::TimePart { part, expr } => {
+            let inner = render_project_expr_with_ctes(dialect, expr, aggs, cte_names);
+            render_time_part_for(dialect, *part, &inner)
+        }
+        Expr::IsNotNull(inner) => format!(
+            "({} IS NOT NULL)",
+            render_project_expr_with_ctes(dialect, inner, aggs, cte_names)
+        ),
+        Expr::DateAdd { amount, unit, expr } => {
+            let inner = render_project_expr_with_ctes(dialect, expr, aggs, cte_names);
+            render_date_add_for(dialect, *amount, *unit, &inner)
+        }
         Expr::Binary { left, op, right } => {
-            let l = render_project_expr_for(dialect, left, aggs);
-            let r = render_project_expr_for(dialect, right, aggs);
+            let l = render_project_expr_with_ctes(dialect, left, aggs, cte_names);
+            let r = render_project_expr_with_ctes(dialect, right, aggs, cte_names);
             if *op == BinOp::In {
                 format!("({l} IN {r})")
             } else {
                 format!("({l} {} {r})", render_binop(*op))
             }
         }
-        Expr::Paren(inner) => format!("({})", render_project_expr_for(dialect, inner, aggs)),
+        Expr::Paren(inner) => format!(
+            "({})",
+            render_project_expr_with_ctes(dialect, inner, aggs, cte_names)
+        ),
         // Scalars and lists carry no column references.
-        other => render_expr_for(dialect, other),
+        other => render_expr_with_ctes(dialect, other, cte_names),
     }
 }
 
@@ -1020,5 +1263,102 @@ mod tests {
         let mysql = sqlparser::dialect::MySqlDialect {};
         sqlparser::parser::Parser::parse_sql(&mysql, &sr)
             .unwrap_or_else(|e| panic!("unparsable starrocks SQL: {e}\n{sr}"));
+    }
+
+    #[test]
+    fn with_cte_window_distinct_and_date_add_compile_across_all_dialects() {
+        let plan = RelNode::With {
+            ctes: vec![
+                rolap_ir::CteDef {
+                    name: "cte_0".to_string(),
+                    query: Box::new(RelNode::Window {
+                        source: Box::new(RelNode::Aggregate {
+                            source: Box::new(RelNode::Scan {
+                                table: "analytics.fact_daily".to_string(),
+                            }),
+                            group_by: vec![
+                                "analytics.fact_daily.order_date@month".to_string(),
+                                "analytics.fact_daily.order_date".to_string(),
+                            ],
+                            measures: vec![AggExpr {
+                                alias: "Closing Stock".to_string(),
+                                aggregation: Aggregation::Sum,
+                                column: Some("analytics.fact_daily.on_hand_qty".to_string()),
+                            }],
+                        }),
+                        partition_by: vec!["analytics.fact_daily.order_date@month".to_string()],
+                        order_by: vec![rolap_ir::OrderBy {
+                            column: "analytics.fact_daily.order_date".to_string(),
+                            desc: true,
+                        }],
+                        rank_alias: "_rn".to_string(),
+                        rank_filter: Some(1),
+                        select: vec![
+                            "analytics.fact_daily.order_date@month".to_string(),
+                            "Closing Stock".to_string(),
+                        ],
+                    }),
+                },
+                rolap_ir::CteDef {
+                    name: "cte_1".to_string(),
+                    query: Box::new(RelNode::Filter {
+                        source: Box::new(RelNode::Distinct {
+                            source: Box::new(RelNode::Scan {
+                                table: "analytics.fact_daily".to_string(),
+                            }),
+                            columns: vec!["analytics.fact_daily.order_date".to_string()],
+                        }),
+                        predicate: Expr::Binary {
+                            left: Box::new(Expr::DateAdd {
+                                expr: Box::new(Expr::Column(
+                                    "analytics.fact_daily.order_date".to_string(),
+                                )),
+                                amount: -1,
+                                unit: rolap_ir::OffsetUnit::Year,
+                            }),
+                            op: BinOp::Eq,
+                            right: Box::new(Expr::Column("cte_0.prior_date".to_string())),
+                        },
+                    }),
+                },
+            ],
+            body: Box::new(RelNode::Aggregate {
+                source: Box::new(RelNode::Join {
+                    left: Box::new(RelNode::Scan {
+                        table: "cte_0".to_string(),
+                    }),
+                    right: Box::new(RelNode::Scan {
+                        table: "cte_1".to_string(),
+                    }),
+                    keys: vec![],
+                    kind: JoinKind::Inner,
+                }),
+                group_by: vec!["cte_0.analytics.fact_daily.order_date@month".to_string()],
+                measures: vec![AggExpr {
+                    alias: "Closing Stock".to_string(),
+                    aggregation: Aggregation::Sum,
+                    column: Some("cte_0.Closing Stock".to_string()),
+                }],
+            }),
+        };
+
+        for backend in ["clickhouse", "duckdb", "doris", "starrocks"] {
+            let sql = compile(&plan, backend, &caps_exact()).unwrap();
+            assert!(sql.starts_with("WITH "), "{backend}: {sql}");
+            assert!(sql.contains("DENSE_RANK() OVER"), "{backend}: {sql}");
+            assert!(sql.contains("SELECT DISTINCT"), "{backend}: {sql}");
+            assert!(sql.contains("CROSS JOIN"), "{backend}: {sql}");
+            let parse_res = match backend {
+                "doris" | "starrocks" => sqlparser::parser::Parser::parse_sql(
+                    &sqlparser::dialect::MySqlDialect {},
+                    &sql,
+                ),
+                _ => sqlparser::parser::Parser::parse_sql(
+                    &sqlparser::dialect::GenericDialect {},
+                    sql.strip_suffix("\nSETTINGS join_use_nulls = 1").unwrap_or(&sql),
+                ),
+            };
+            parse_res.unwrap_or_else(|e| panic!("unparsable {backend} SQL: {e}\n{sql}"));
+        }
     }
 }

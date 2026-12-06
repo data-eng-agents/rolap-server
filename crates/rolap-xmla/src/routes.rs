@@ -16,11 +16,12 @@ use axum::{
     http::{header, StatusCode},
     response::Response,
     routing::post,
-    Router,
+    Extension, Router,
 };
 use rolap_audit::{NoopSink, QueryLogSink};
 use rolap_connector::DatabaseConnector;
 use rolap_ir::{route_cube, ExecutionPath, RoutingPolicy};
+use rolap_semantic::rbac::UserPrincipal;
 use rolap_semantic::{
     CatalogRegistry, DatasourceConfig, DatasourceRegistry, DatasourceSummary, SemanticModel,
 };
@@ -229,6 +230,8 @@ pub struct AppState {
     connectors: Arc<RwLock<HashMap<String, Arc<dyn DatabaseConnector + Send + Sync>>>>,
     /// Hybrid Path A/B routing guardrails.
     routing_policy: RoutingPolicy,
+    /// Optional fallback principal when requests do not pass through auth middleware.
+    default_principal: Option<UserPrincipal>,
 }
 
 impl AppState {
@@ -264,6 +267,7 @@ impl AppState {
             datasources: DatasourceRegistry::new(),
             connectors: Arc::new(RwLock::new(HashMap::new())),
             routing_policy: RoutingPolicy::default(),
+            default_principal: None,
         }
     }
 
@@ -282,6 +286,12 @@ impl AppState {
     /// Configure Path A / Path B federation guardrails.
     pub fn with_routing_policy(mut self, policy: RoutingPolicy) -> Self {
         self.routing_policy = policy;
+        self
+    }
+
+    /// Configure fallback principal used when no auth middleware attaches an extension.
+    pub fn with_default_principal(mut self, principal: UserPrincipal) -> Self {
+        self.default_principal = Some(principal);
         self
     }
 
@@ -569,13 +579,32 @@ pub fn default_schema_path() -> PathBuf {
 /// Build the XMLA router.
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/xmla", post(handle_xmla))
+        .route("/xmla", post(handle_xmla_route))
         .with_state(state)
 }
 
-/// POST /xmla — dispatch Discover vs Execute.
+async fn handle_xmla_route(
+    State(state): State<AppState>,
+    principal: Option<Extension<UserPrincipal>>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response<Body> {
+    handle_xmla_with_principal(state, principal.map(|Extension(p)| p), headers, body).await
+}
+
+/// POST /xmla — dispatch Discover vs Execute (library entrypoint).
 pub async fn handle_xmla(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response<Body> {
+    handle_xmla_with_principal(state, None, headers, body).await
+}
+
+/// POST /xmla — dispatch Discover vs Execute under an explicit [`UserPrincipal`].
+pub async fn handle_xmla_with_principal(
+    state: AppState,
+    principal: Option<UserPrincipal>,
     headers: axum::http::HeaderMap,
     body: String,
 ) -> Response<Body> {
@@ -585,9 +614,6 @@ pub async fn handle_xmla(
         .unwrap_or("")
         .trim_matches('"');
 
-    // Log what the client asked for. The handler has no other logging, so a
-    // rejection here is otherwise invisible - MSOLAP reports "Bad Request"
-    // while the server log shows nothing after the authenticated request.
     let detail = if action.contains("Discover") {
         format!(
             "RequestType={}",
@@ -614,7 +640,7 @@ pub async fn handle_xmla(
         return log_response(resp, action);
     }
     if action.contains("Execute") {
-        let resp = execute_handler(state, body, session).await;
+        let resp = execute_handler(state, principal, body, session).await;
         return log_response(resp, action);
     }
     Response::builder()
@@ -772,15 +798,22 @@ async fn discover_handler(
     }
 }
 
-async fn execute_handler(state: AppState, body: String, session: Option<String>) -> Response<Body> {
+async fn execute_handler(
+    state: AppState,
+    principal_opt: Option<UserPrincipal>,
+    body: String,
+    session: Option<String>,
+) -> Response<Body> {
     let statement = extract_tag(&body, "Statement").unwrap_or_default();
     let session_map = std::collections::BTreeMap::new();
     let request_id = uuid::Uuid::new_v4();
     let started_at = chrono::Utc::now();
     let started = Instant::now();
 
-    let role = resolve_role(
-        role_from_request(&body),
+    let requested_role = role_from_request(&body);
+    let effective_principal = resolve_effective_principal(
+        principal_opt,
+        state.default_principal.clone(),
         std::env::var("ROLAP_XMLA_ROLE").ok(),
     );
 
@@ -845,11 +878,12 @@ async fn execute_handler(state: AppState, body: String, session: Option<String>)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DRILLTHROUGH"));
 
     if is_drillthrough {
-        let dt_outcome = execute::run_drillthrough_with_limits(
+        let dt_outcome = execute::run_drillthrough_for_principal(
             &model,
             connector.as_ref(),
             &statement,
-            role.as_deref(),
+            &effective_principal,
+            requested_role.as_deref(),
             &session_map,
             &state.limits,
             &query_id,
@@ -922,11 +956,12 @@ async fn execute_handler(state: AppState, body: String, session: Option<String>)
         };
     }
 
-    let outcome = execute::run_mdx_with_limits(
+    let outcome = execute::run_mdx_for_principal(
         &model,
         connector.as_ref(),
         &statement,
-        role.as_deref(),
+        &effective_principal,
+        requested_role.as_deref(),
         &session_map,
         &state.limits,
         &query_id,
@@ -1170,15 +1205,31 @@ fn catalog_from_request(xml: &str) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
-/// Combine the request's role with the deployment default
-/// (`ROLAP_XMLA_ROLE`): request wins, environment fills in for a request
-/// that names none, and two absent values mean admin (no restriction).
+/// Resolve the effective [`UserPrincipal`] for an XMLA request.
 ///
-/// Splitting the environment read out of this function keeps it a pure
-/// mapping: the tests do not mutate the process environment, which would
-/// race every other test in this binary that reads it.
-fn resolve_role(requested: Option<String>, deployment: Option<String>) -> Option<String> {
-    requested.or_else(|| deployment.filter(|r| !r.trim().is_empty()))
+/// Server deployments always pass `authenticated` via the auth middleware.
+/// Unauthenticated library invocations fall back to `state_default`, else a
+/// role-locked principal from `ROLAP_XMLA_ROLE`, else a non-admin principal
+/// (failing closed on any cube with `roles:`).
+fn resolve_effective_principal(
+    authenticated: Option<UserPrincipal>,
+    state_default: Option<UserPrincipal>,
+    deployment_role: Option<String>,
+) -> UserPrincipal {
+    if let Some(p) = authenticated {
+        return p;
+    }
+    if let Some(p) = state_default {
+        return p;
+    }
+    if let Some(r) = deployment_role.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return UserPrincipal::with_role("xmla", r);
+    }
+    if std::env::var("ROLAP_ALLOW_UNRESTRICTED_ADMIN").is_ok_and(|v| v.trim() == "1") {
+        UserPrincipal::admin("xmla")
+    } else {
+        UserPrincipal::restricted("anonymous", Vec::new(), None)
+    }
 }
 
 /// Map an ExecuteError to a SOAP fault + HTTP status.
@@ -1549,7 +1600,8 @@ mod tests {
             Arc::new(FakeConnector),
             default_schema_path(),
             Instant::now(),
-        );
+        )
+        .with_default_principal(UserPrincipal::admin("test"));
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "SOAPAction",
@@ -1588,7 +1640,8 @@ mod tests {
             Arc::new(FakeConnector),
             default_schema_path(),
             Instant::now(),
-        );
+        )
+        .with_default_principal(UserPrincipal::admin("test"));
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "SOAPAction",
@@ -1810,6 +1863,7 @@ mod tests {
             default_schema_path(),
             Instant::now(),
         )
+        .with_default_principal(UserPrincipal::admin("test"))
     }
 
     /// One XMLA call, with the SOAPAction the client would send.
@@ -2133,29 +2187,85 @@ mod tests {
         );
     }
 
-    /// The deployment default (`ROLAP_XMLA_ROLE`) restricts requests that
-    /// name no role; unset means admin. A request that names a role must
-    /// never be silently replaced by the environment value.
     #[test]
-    fn resolve_role_prefers_the_request_then_the_deployment_default() {
-        let admin = resolve_role(None, None);
-        assert_eq!(admin, None, "no role anywhere means no restriction");
+    fn resolve_effective_principal_fails_closed_and_locks_roles() {
+        // Without authenticated principal, state default, or env role, principal is non-admin.
+        let anonymous = resolve_effective_principal(None, None, None);
+        assert!(!anonymous.is_admin);
+        assert!(anonymous.allowed_roles.is_empty());
 
-        let deployed = resolve_role(None, Some("RegionalManager".to_string()));
-        assert_eq!(deployed.as_deref(), Some("RegionalManager"));
+        // Deployment role locks principal strictly to that role.
+        let deployed = resolve_effective_principal(None, None, Some("RegionalManager".to_string()));
+        assert!(!deployed.is_admin);
+        assert_eq!(deployed.default_role.as_deref(), Some("RegionalManager"));
+        assert_eq!(deployed.allowed_roles, vec!["RegionalManager".to_string()]);
 
-        let requested = resolve_role(
-            Some("SalesManager".to_string()),
+        // Authenticated principal always wins over state default or deployment env.
+        let authed = resolve_effective_principal(
+            Some(UserPrincipal::with_role("alice", "Analyst")),
+            Some(UserPrincipal::admin("fallback")),
             Some("RegionalManager".to_string()),
         );
-        assert_eq!(
-            requested.as_deref(),
-            Some("SalesManager"),
-            "the client's explicit role must win over the deployment default"
+        assert_eq!(authed.username, "alice");
+        assert_eq!(authed.allowed_roles, vec!["Analyst".to_string()]);
+        assert!(!authed.is_admin);
+    }
+
+    #[tokio::test]
+    async fn xmla_rejects_client_role_escalation_and_omitted_role_on_rls_cube() {
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            Arc::new(FakeConnector),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            "\"urn:schemas-microsoft-com:xml-analysis:Execute\""
+                .parse()
+                .unwrap(),
         );
 
-        // A blank environment value is as good as unset.
-        assert_eq!(resolve_role(None, Some("  ".to_string())), None);
+        // Omitting <Roles> as a non-admin with no role grant on an RLS cube fails closed.
+        let body = format!(
+            r#"<Execute xmlns="{XL}"><Command><Statement>SELECT {{[Measures].[Unit Sales]}} ON COLUMNS FROM [Sales]</Statement></Command></Execute>"#
+        );
+        let resp = handle_xmla_with_principal(
+            state.clone(),
+            Some(UserPrincipal::restricted("bob", Vec::new(), None)),
+            headers.clone(),
+            body.clone(),
+        )
+        .await;
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains("<faultstring>"), "must fault: {text}");
+
+        // Trying to claim an unauthorized <Roles> tag is also rejected.
+        let escalated = format!(
+            r#"<Execute xmlns="{XL}"><Command><Statement>SELECT {{[Measures].[Unit Sales]}} ON COLUMNS FROM [Sales]</Statement></Command><Properties><PropertyList><Name>Roles</Name><Value>RegionalManager</Value></PropertyList></Properties></Execute>"#
+        );
+        let resp = handle_xmla_with_principal(
+            state,
+            Some(UserPrincipal::with_role("alice", "OtherRole")),
+            headers,
+            escalated,
+        )
+        .await;
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains("<faultstring>"), "must reject escalation: {text}");
     }
 
     #[test]
@@ -2231,7 +2341,8 @@ mod tests {
             primary_conn.clone(),
             default_schema_path(),
             Instant::now(),
-        );
+        )
+        .with_default_principal(UserPrincipal::admin("test"));
         state.register_datasource(
             DatasourceConfig {
                 name: "doris_fin".to_string(),

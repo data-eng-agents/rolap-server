@@ -19,6 +19,7 @@ use chrono::Utc;
 use rolap_audit::{
     EventDispatcher, EventStatus, EventType, QueryLogEntry, QueryStatus, SystemEvent,
 };
+use rolap_semantic::rbac::UserPrincipal;
 use rolap_xmla::execute::{self, ExecuteError};
 use rolap_xmla::routes::{AppState, ExecutionPath};
 use serde::Deserialize;
@@ -31,6 +32,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub struct McpServer {
     app: AppState,
     dispatcher: Option<Arc<EventDispatcher>>,
+    default_principal: Option<UserPrincipal>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,7 +86,33 @@ struct DrillthroughCubeArgs {
 
 impl McpServer {
     pub fn new(app: AppState, dispatcher: Option<Arc<EventDispatcher>>) -> Self {
-        Self { app, dispatcher }
+        Self {
+            app,
+            dispatcher,
+            default_principal: None,
+        }
+    }
+
+    pub fn with_default_principal(mut self, principal: UserPrincipal) -> Self {
+        self.default_principal = Some(principal);
+        self
+    }
+
+    fn fallback_principal(&self) -> UserPrincipal {
+        if let Some(p) = &self.default_principal {
+            return p.clone();
+        }
+        if let Ok(role) = std::env::var("ROLAP_XMLA_ROLE") {
+            let trimmed = role.trim();
+            if !trimmed.is_empty() {
+                return UserPrincipal::with_role("mcp", trimmed);
+            }
+        }
+        if std::env::var("ROLAP_ALLOW_UNRESTRICTED_ADMIN").is_ok_and(|v| v.trim() == "1") {
+            UserPrincipal::admin("mcp")
+        } else {
+            UserPrincipal::restricted("mcp-anonymous", Vec::new(), None)
+        }
     }
 
     pub fn tool_definitions() -> Value {
@@ -193,6 +221,15 @@ impl McpServer {
     }
 
     pub async fn handle_jsonrpc(&self, req: Value) -> Value {
+        let principal = self.fallback_principal();
+        self.handle_jsonrpc_for_principal(req, &principal).await
+    }
+
+    pub async fn handle_jsonrpc_for_principal(
+        &self,
+        req: Value,
+        principal: &UserPrincipal,
+    ) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -224,13 +261,14 @@ impl McpServer {
                     "tools": Self::tool_definitions()
                 }
             }),
-            "tools/call" => self.handle_tool_call(id, params).await,
+            "tools/call" => self.handle_tool_call(id, params, principal).await,
             other => rpc_error(id, -32601, format!("method not found: {other}")),
         }
     }
 
     async fn dispatch_event(
         &self,
+        actor_name: &str,
         tool: &str,
         target: impl Into<String>,
         status: EventStatus,
@@ -239,7 +277,7 @@ impl McpServer {
     ) {
         if let Some(dispatcher) = &self.dispatcher {
             let mut ev = SystemEvent::new(EventType::McpToolCalled, status)
-                .actor(format!("mcp:{tool}"))
+                .actor(format!("mcp:{actor_name}:{tool}"))
                 .target(target.into())
                 .detail(detail.into());
             if let Some(req_id) = request_id {
@@ -249,7 +287,7 @@ impl McpServer {
         }
     }
 
-    async fn handle_tool_call(&self, id: Value, params: Value) -> Value {
+    async fn handle_tool_call(&self, id: Value, params: Value, principal: &UserPrincipal) -> Value {
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -261,16 +299,16 @@ impl McpServer {
             .unwrap_or_else(|| json!({}));
 
         match name {
-            "list_cubes" => self.tool_list_cubes(id, args).await,
-            "describe_cube" => self.tool_describe_cube(id, args).await,
-            "query_cube" => self.tool_query_cube(id, args).await,
-            "drillthrough_cube" => self.tool_drillthrough_cube(id, args).await,
+            "list_cubes" => self.tool_list_cubes(id, args, principal).await,
+            "describe_cube" => self.tool_describe_cube(id, args, principal).await,
+            "query_cube" => self.tool_query_cube(id, args, principal).await,
+            "drillthrough_cube" => self.tool_drillthrough_cube(id, args, principal).await,
             "" => rpc_error(id, -32602, "tools/call requires 'name'".to_string()),
             other => rpc_error(id, -32602, format!("unknown MCP tool '{other}'")),
         }
     }
 
-    async fn tool_list_cubes(&self, id: Value, args: Value) -> Value {
+    async fn tool_list_cubes(&self, id: Value, args: Value, principal: &UserPrincipal) -> Value {
         let catalog_filter = args
             .get("catalog")
             .and_then(Value::as_str)
@@ -309,13 +347,21 @@ impl McpServer {
 
         if catalog_filter.is_some() && catalogs_out.is_empty() {
             let msg = format!("unknown catalog '{}'", catalog_filter.unwrap_or_default());
-            self.dispatch_event("list_cubes", "catalog", EventStatus::Error, None, &msg)
-                .await;
+            self.dispatch_event(
+                &principal.username,
+                "list_cubes",
+                "catalog",
+                EventStatus::Error,
+                None,
+                &msg,
+            )
+            .await;
             return rpc_error(id, -32602, msg);
         }
 
         let payload = json!({ "catalogs": catalogs_out });
         self.dispatch_event(
+            &principal.username,
             "list_cubes",
             catalog_filter.unwrap_or("*"),
             EventStatus::Ok,
@@ -326,7 +372,7 @@ impl McpServer {
         tool_ok(id, payload)
     }
 
-    async fn tool_describe_cube(&self, id: Value, args: Value) -> Value {
+    async fn tool_describe_cube(&self, id: Value, args: Value, principal: &UserPrincipal) -> Value {
         let catalog = args
             .get("catalog")
             .and_then(Value::as_str)
@@ -347,8 +393,15 @@ impl McpServer {
         };
         let Some(cube) = model.cube(cube_name) else {
             let msg = format!("unknown cube '{cube_name}'");
-            self.dispatch_event("describe_cube", cube_name, EventStatus::Error, None, &msg)
-                .await;
+            self.dispatch_event(
+                &principal.username,
+                "describe_cube",
+                cube_name,
+                EventStatus::Error,
+                None,
+                &msg,
+            )
+            .await;
             return rpc_error(id, -32602, msg);
         };
 
@@ -405,6 +458,7 @@ impl McpServer {
         });
 
         self.dispatch_event(
+            &principal.username,
             "describe_cube",
             &cube.name,
             EventStatus::Ok,
@@ -415,7 +469,7 @@ impl McpServer {
         tool_ok(id, payload)
     }
 
-    async fn tool_query_cube(&self, id: Value, args: Value) -> Value {
+    async fn tool_query_cube(&self, id: Value, args: Value, principal: &UserPrincipal) -> Value {
         let parsed: QueryCubeArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(e) => return rpc_error(id, -32602, format!("invalid query_cube args: {e}")),
@@ -442,7 +496,11 @@ impl McpServer {
             return rpc_error(id, -32602, format!("unknown cube '{cube_name}'"));
         }
 
-        let role = normalize_role(parsed.role.as_deref());
+        let requested_role = parsed
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let request_id = Uuid::new_v4();
         let query_id = request_id.to_string();
         let started_at = Utc::now();
@@ -462,11 +520,12 @@ impl McpServer {
             connector.clone(),
         );
         let session = BTreeMap::new();
-        let outcome = execute::run_mdx_with_limits(
+        let outcome = execute::run_mdx_for_principal(
             &model,
             connector.as_ref(),
             &mdx,
-            role.as_deref(),
+            principal,
+            requested_role,
             &session,
             self.app.limits(),
             &query_id,
@@ -497,6 +556,7 @@ impl McpServer {
                     res.sql,
                 );
                 self.dispatch_event(
+                    &principal.username,
                     "query_cube",
                     format!("{catalog_name}.{cube_name}"),
                     EventStatus::Ok,
@@ -523,6 +583,7 @@ impl McpServer {
             Err(err) => {
                 let msg = sanitize_execute_error(&err);
                 self.dispatch_event(
+                    &principal.username,
                     "query_cube",
                     format!("{catalog_name}.{cube_name}"),
                     EventStatus::Error,
@@ -542,7 +603,12 @@ impl McpServer {
         }
     }
 
-    async fn tool_drillthrough_cube(&self, id: Value, args: Value) -> Value {
+    async fn tool_drillthrough_cube(
+        &self,
+        id: Value,
+        args: Value,
+        principal: &UserPrincipal,
+    ) -> Value {
         let parsed: DrillthroughCubeArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(e) => return rpc_error(id, -32602, format!("invalid drillthrough_cube args: {e}")),
@@ -570,7 +636,11 @@ impl McpServer {
             return rpc_error(id, -32602, format!("unknown cube '{cube_name}'"));
         }
 
-        let role = normalize_role(parsed.role.as_deref());
+        let requested_role = parsed
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let request_id = Uuid::new_v4();
         let query_id = request_id.to_string();
         let started_at = Utc::now();
@@ -590,11 +660,12 @@ impl McpServer {
             connector.clone(),
         );
         let session = BTreeMap::new();
-        let outcome = execute::run_drillthrough_with_limits(
+        let outcome = execute::run_drillthrough_for_principal(
             &model,
             connector.as_ref(),
             &mdx,
-            role.as_deref(),
+            principal,
+            requested_role,
             &session,
             self.app.limits(),
             &query_id,
@@ -641,6 +712,7 @@ impl McpServer {
         match outcome {
             Ok(tab) => {
                 self.dispatch_event(
+                    &principal.username,
                     "drillthrough_cube",
                     format!("{catalog_name}.{cube_name}"),
                     EventStatus::Ok,
@@ -668,6 +740,7 @@ impl McpServer {
             Err(err) => {
                 let msg = sanitize_execute_error(&err);
                 self.dispatch_event(
+                    &principal.username,
                     "drillthrough_cube",
                     format!("{catalog_name}.{cube_name}"),
                     EventStatus::Error,
@@ -690,24 +763,12 @@ impl McpServer {
 
 fn sanitize_execute_error(err: &ExecuteError) -> String {
     match err {
-        // Avoid exposing internal SQL text on permission/resolution errors.
+        // Avoid exposing internal SQL text or predicate fields on permission denials.
         ExecuteError::Resolve(msg) if msg.to_ascii_lowercase().contains("access denied") => {
             "access denied for role".to_string()
         }
         other => other.to_string(),
     }
-}
-
-fn normalize_role(role: Option<&str>) -> Option<String> {
-    role.map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            std::env::var("ROLAP_XMLA_ROLE")
-                .ok()
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty())
-        })
 }
 
 fn tool_ok(id: Value, payload: Value) -> Value {
@@ -1035,6 +1096,7 @@ cube:
         .unwrap();
 
         let (server, dispatcher) = test_server(vec![batch]);
+        let server = server.with_default_principal(UserPrincipal::with_role("test-agent", "USOnly"));
         let qresp = server
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0",
@@ -1093,5 +1155,50 @@ cube:
 
         let events = dispatcher.recent(10, Some("mcp_tool_called"), None);
         assert_eq!(events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_omitted_role_and_role_escalation_on_rls_cube() {
+        let (server, _) = test_server(Vec::new());
+        // Anonymous/unprivileged caller omitting role on an RLS-protected cube fails closed.
+        let omitted_resp = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_cube",
+                    "arguments": {
+                        "cube": "Sales",
+                        "measures": ["Unit Sales"]
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(omitted_resp["error"]["code"], -32602);
+
+        // Restricted caller trying to claim an ungranted role fails closed.
+        let restricted = UserPrincipal::with_role("bob", "OtherRole");
+        let escal_resp = server
+            .handle_jsonrpc_for_principal(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "query_cube",
+                        "arguments": {
+                            "cube": "Sales",
+                            "role": "USOnly",
+                            "measures": ["Unit Sales"]
+                        }
+                    }
+                }),
+                &restricted,
+            )
+            .await;
+        assert_eq!(escal_resp["error"]["code"], -32602);
+        let msg = escal_resp["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.to_ascii_lowercase().contains("access denied"), "{msg}");
     }
 }

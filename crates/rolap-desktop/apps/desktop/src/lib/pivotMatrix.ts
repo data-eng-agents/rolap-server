@@ -37,9 +37,18 @@ export interface PivotAxisHeader {
   coordinates: string[]
 }
 
+export interface PivotMeasureMeta {
+  name: string
+  aggregation?: string | null
+  calculated?: boolean
+  expression?: string | null
+  semi_additive?: string | null
+}
+
 export interface PivotColumnHeader extends PivotAxisHeader {
   measure: string
   displayLabel: string
+  additive: boolean
 }
 
 export interface PivotCrossTabMatrix {
@@ -48,9 +57,19 @@ export interface PivotCrossTabMatrix {
   rowHeaders: PivotAxisHeader[]
   colHeaders: PivotColumnHeader[]
   cells: (number | null)[][]
-  rowTotals: number[]
-  colTotals: number[]
-  grandTotal: number
+  rowTotals: (number | null)[]
+  colTotals: (number | null)[]
+  grandTotal: number | null
+  hasNonAdditiveMeasures: boolean
+}
+
+export function isAdditiveMeasure(meta?: PivotMeasureMeta | null): boolean {
+  if (!meta) return true
+  if (meta.semi_additive && meta.semi_additive.trim() !== '') return false
+  if (meta.calculated) return false
+  if (meta.expression && meta.expression.trim() !== '') return false
+  const agg = (meta.aggregation ?? 'sum').trim().toLowerCase()
+  return agg === '' || agg === 'sum' || agg === 'count'
 }
 
 function escapeMdxBracket(raw: string): string {
@@ -241,23 +260,94 @@ function toNumber(v: unknown): number | null {
   return null
 }
 
+interface CellAccumulator {
+  values: number[]
+  additive: boolean
+  aggregation: string
+}
+
+function lookupMeasureMeta(
+  measureName: string,
+  catalog: PivotMeasureMeta[],
+): PivotMeasureMeta | undefined {
+  const clean = measureName
+    .trim()
+    .replace(/^\[Measures\]\.\s*/i, '')
+    .replace(/^\[|\]$/g, '')
+  const exact = catalog.find(
+    (m) => m.name.trim().toLowerCase() === clean.toLowerCase(),
+  )
+  if (exact) return exact
+  const norm = normalizeColKey(clean)
+  return catalog.find((m) => normalizeColKey(m.name) === norm)
+}
+
+function resolveCollapsedCell(acc: CellAccumulator | undefined): number | null {
+  if (!acc || acc.values.length === 0) return null
+  if (acc.additive) {
+    return acc.values.reduce((sum, v) => sum + v, 0)
+  }
+  if (acc.values.length === 1) {
+    return acc.values[0]
+  }
+  // Exact re-aggregation is only mathematically sound for plain MIN/MAX;
+  // AVG, COUNT_DISTINCT, semi-additive, and calculated ratios cannot be
+  // reconstructed once fine-grain weights/distinct sets are collapsed.
+  if (acc.aggregation === 'min') {
+    return Math.min(...acc.values)
+  }
+  if (acc.aggregation === 'max') {
+    return Math.max(...acc.values)
+  }
+  return null
+}
+
+/**
+ * Indicates whether a horizontal row total column is semantically valid:
+ * only when all columns belong to a single purely additive measure.
+ */
+export function hasAdditiveRowTotals(matrix: PivotCrossTabMatrix): boolean {
+  if (matrix.colHeaders.length <= 1) return false
+  const distinctMeasures = new Set(matrix.colHeaders.map((c) => c.measure))
+  if (distinctMeasures.size !== 1) return false
+  return matrix.colHeaders.every((c) => c.additive)
+}
+
 /**
  * Reshapes flat tabular backend results into a 2D cross-tab matrix with
- * distinct column headers, row headers, row totals, column totals, and
- * drillthrough coordinates per cell.
+ * distinct column headers, row headers, additivity-aware row/column totals,
+ * and drillthrough coordinates per cell.
  */
 export function buildCrossTabMatrix(
   columns: TabularColumn[],
   rows: unknown[][],
   config: PivotZoneConfig,
+  measureCatalog: PivotMeasureMeta[] = [],
 ): PivotCrossTabMatrix {
   const { rowIndices, colIndices, measureIndices } = resolveColumnIndices(columns, config)
   const rowFieldLabels = config.rows.map((r) => r.level || r.dimension)
   const multiMeasure = measureIndices.length > 1
 
+  const measureSemantics = new Map<
+    string,
+    { additive: boolean; aggregation: string }
+  >()
+  for (const mi of measureIndices) {
+    const meta = lookupMeasureMeta(mi.measure, measureCatalog)
+    const additive = isAdditiveMeasure(meta)
+    const rawAgg = (meta?.aggregation ?? 'sum').trim().toLowerCase()
+    const aggregation =
+      meta?.semi_additive && meta.semi_additive.trim() !== ''
+        ? 'semi_additive'
+        : meta?.calculated || (meta?.expression && meta.expression.trim() !== '')
+          ? 'calculated'
+          : rawAgg || 'sum'
+    measureSemantics.set(mi.measure, { additive, aggregation })
+  }
+
   const rowMap = new Map<string, PivotAxisHeader>()
   const colMap = new Map<string, PivotColumnHeader>()
-  const cellSums = new Map<string, number>()
+  const cellAccs = new Map<string, CellAccumulator>()
 
   for (const rawRow of rows) {
     const rowLabels =
@@ -285,6 +375,10 @@ export function buildCrossTabMatrix(
     })
 
     for (const mi of measureIndices) {
+      const sem = measureSemantics.get(mi.measure) ?? {
+        additive: true,
+        aggregation: 'sum',
+      }
       const colLabels = colDimLabels.length > 0
         ? (multiMeasure ? [...colDimLabels, mi.measure] : colDimLabels)
         : [mi.measure]
@@ -296,6 +390,7 @@ export function buildCrossTabMatrix(
           measure: mi.measure,
           displayLabel: colLabels.join(' · '),
           coordinates: colDimCoords,
+          additive: sem.additive,
         })
       }
 
@@ -303,7 +398,16 @@ export function buildCrossTabMatrix(
         const val = toNumber(rawRow[mi.idx])
         if (val !== null) {
           const cellKey = `${rowKey}\u0001${colKey}`
-          cellSums.set(cellKey, (cellSums.get(cellKey) ?? 0) + val)
+          let acc = cellAccs.get(cellKey)
+          if (!acc) {
+            acc = {
+              values: [],
+              additive: sem.additive,
+              aggregation: sem.aggregation,
+            }
+            cellAccs.set(cellKey, acc)
+          }
+          acc.values.push(val)
         }
       }
     }
@@ -315,15 +419,49 @@ export function buildCrossTabMatrix(
   const cells: (number | null)[][] = rowHeaders.map((rh) =>
     colHeaders.map((ch) => {
       const key = `${rh.key}\u0001${ch.key}`
-      return cellSums.has(key) ? (cellSums.get(key) as number) : null
+      return resolveCollapsedCell(cellAccs.get(key))
     }),
   )
 
-  const rowTotals = cells.map((r) => r.reduce<number>((acc, v) => acc + (v ?? 0), 0))
-  const colTotals = colHeaders.map((_, ci) =>
-    cells.reduce<number>((acc, r) => acc + (r[ci] ?? 0), 0),
-  )
-  const grandTotal = rowTotals.reduce((acc, v) => acc + v, 0)
+  const distinctMeasures = new Set(colHeaders.map((c) => c.measure))
+  const singleAdditiveMeasure =
+    distinctMeasures.size === 1 && colHeaders.every((c) => c.additive)
+
+  const rowTotals: (number | null)[] = cells.map((r) => {
+    if (!singleAdditiveMeasure || colHeaders.length === 0) return null
+    let hasValue = false
+    let sum = 0
+    for (const v of r) {
+      if (v !== null) {
+        hasValue = true
+        sum += v
+      }
+    }
+    return hasValue ? sum : null
+  })
+
+  const colTotals: (number | null)[] = colHeaders.map((ch, ci) => {
+    if (!ch.additive) return null
+    let hasValue = false
+    let sum = 0
+    for (const r of cells) {
+      const v = r[ci]
+      if (v !== null) {
+        hasValue = true
+        sum += v
+      }
+    }
+    return hasValue ? sum : null
+  })
+
+  const grandTotal: number | null = singleAdditiveMeasure
+    ? rowTotals.reduce<number | null>((acc, v) => {
+        if (v === null) return acc
+        return (acc ?? 0) + v
+      }, null)
+    : null
+
+  const hasNonAdditiveMeasures = colHeaders.some((c) => !c.additive)
 
   return {
     cube: config.cube,
@@ -334,6 +472,7 @@ export function buildCrossTabMatrix(
     rowTotals,
     colTotals,
     grandTotal,
+    hasNonAdditiveMeasures,
   }
 }
 
@@ -347,10 +486,10 @@ function escapeCsvCell(val: unknown): string {
 }
 
 /**
- * Exports a cross-tab matrix as RFC 4180 CSV including row totals and grand totals.
+ * Exports a cross-tab matrix as RFC 4180 CSV including additivity-aware totals.
  */
 export function buildPivotCsv(matrix: PivotCrossTabMatrix): string {
-  const showRowTotal = matrix.colHeaders.length > 1
+  const showRowTotal = hasAdditiveRowTotals(matrix)
   const header = [
     ...matrix.rowFieldLabels,
     ...matrix.colHeaders.map((c) => c.displayLabel),
@@ -363,7 +502,7 @@ export function buildPivotCsv(matrix: PivotCrossTabMatrix): string {
     const row = [
       ...rh.labels,
       ...rowCells.map((v) => (v === null ? '' : v)),
-      ...(showRowTotal ? [matrix.rowTotals[ri] ?? 0] : []),
+      ...(showRowTotal ? [matrix.rowTotals[ri] ?? ''] : []),
     ]
     lines.push(row.map(escapeCsvCell).join(','))
   })
@@ -373,8 +512,8 @@ export function buildPivotCsv(matrix: PivotCrossTabMatrix): string {
     const totalRow = [
       'Total',
       ...Array.from({ length: padding }, () => ''),
-      ...matrix.colTotals,
-      ...(showRowTotal ? [matrix.grandTotal] : []),
+      ...matrix.colTotals.map((v) => (v === null ? '' : v)),
+      ...(showRowTotal ? [matrix.grandTotal ?? ''] : []),
     ]
     lines.push(totalRow.map(escapeCsvCell).join(','))
   }
@@ -464,7 +603,7 @@ function columnLetters(colIndex: number): string {
 }
 
 function renderSheetXml(matrix: PivotCrossTabMatrix): string {
-  const showRowTotal = matrix.colHeaders.length > 1
+  const showRowTotal = hasAdditiveRowTotals(matrix)
   const header = [
     ...matrix.rowFieldLabels,
     ...matrix.colHeaders.map((c) => c.displayLabel),
@@ -477,7 +616,7 @@ function renderSheetXml(matrix: PivotCrossTabMatrix): string {
     allRows.push([
       ...rh.labels,
       ...rowCells,
-      ...(showRowTotal ? [matrix.rowTotals[ri] ?? 0] : []),
+      ...(showRowTotal ? [matrix.rowTotals[ri] ?? null] : []),
     ])
   })
   if (matrix.rowHeaders.length > 1) {

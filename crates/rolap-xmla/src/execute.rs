@@ -10,10 +10,25 @@
 
 use arrow::record_batch::RecordBatch;
 use rolap_connector::Capabilities;
+use rolap_semantic::rbac::UserPrincipal;
 use rolap_semantic::SemanticModel;
 
 use crate::cellset::{self, Cellset};
 use crate::mddataset;
+
+/// Merge caller-supplied `$session.*` attributes with server-authoritative
+/// [`UserPrincipal::session_map()`], ensuring `$user.*` claims from the
+/// authenticated principal cannot be overwritten by client parameters.
+pub fn merge_principal_session(
+    principal: &UserPrincipal,
+    extra: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut merged = extra.clone();
+    // Strip any untrusted `$user.*` injected by client parameters before applying principal claims.
+    merged.retain(|k, _| !k.starts_with("$user."));
+    merged.extend(principal.session_map());
+    merged
+}
 
 /// Execute failures, mapped to SOAP faults by the route.
 #[derive(Debug, thiserror::Error)]
@@ -139,6 +154,62 @@ pub async fn run_mdx_with_limits(
     })
 }
 
+/// Identity-bound pipeline: authorizes `requested_role` against `principal`
+/// and fails closed on unauthorized escalation or omitted roles on
+/// RLS-protected cubes (`AUD-P0-1`, `ADR-0001`).
+pub async fn run_mdx_for_principal(
+    model: &SemanticModel,
+    connector: &dyn rolap_connector::DatabaseConnector,
+    mdx: &str,
+    principal: &UserPrincipal,
+    requested_role: Option<&str>,
+    session: &std::collections::BTreeMap<String, String>,
+    limits: &rolap_governor::Limits,
+    query_id: &str,
+) -> Result<QueryResult, ExecuteError> {
+    let ast =
+        rolap_mdx::parse_mdx(mdx.trim()).map_err(|e| ExecuteError::Parse(format!("{e:?}")))?;
+    let (ir, _effective_role) = rolap_ir::Resolver::new(model)
+        .resolve_for_principal(&ast, principal, requested_role)
+        .map_err(|e| ExecuteError::Resolve(e.to_string()))?;
+    let merged_session = merge_principal_session(principal, session);
+    let plan = rolap_ir::lower(&ir, model, &merged_session)
+        .map_err(|e| ExecuteError::Lower(e.to_string()))?;
+    rolap_governor::check_cardinality(&plan.root, limits)
+        .map_err(|e| ExecuteError::Governance(e.to_string()))?;
+    let caps: Capabilities = connector.capabilities();
+    let sql = rolap_sql::compile(&plan.root, connector.name(), &caps)
+        .map_err(|e| ExecuteError::Compile(e.to_string()))?;
+    let exec_sql = if caps.supports_query_comment_tags {
+        if let Ok(req_uuid) = uuid::Uuid::parse_str(query_id.trim()) {
+            std::borrow::Cow::Owned(rolap_audit::tag_sql_with_request_id(&sql, req_uuid))
+        } else {
+            std::borrow::Cow::Borrowed(sql.as_str())
+        }
+    } else {
+        std::borrow::Cow::Borrowed(sql.as_str())
+    };
+    let batches = rolap_governor::execute_governed(connector, exec_sql.as_ref(), query_id, limits)
+        .await
+        .map_err(|e| match e {
+            rolap_governor::Error::CrossjoinCardinality { .. } => {
+                ExecuteError::Governance(e.to_string())
+            }
+            rolap_governor::Error::Timeout(limit) => ExecuteError::Governance(format!(
+                "query exceeded the {} second limit",
+                limit.as_secs_f64()
+            )),
+            rolap_governor::Error::Execution(m) => ExecuteError::Execute(m),
+        })?;
+    let cellset = cellset::materialize(&plan, &batches)
+        .map_err(|e| ExecuteError::Materialize(e.to_string()))?;
+    Ok(QueryResult {
+        cellset,
+        batches,
+        sql: Some(sql),
+    })
+}
+
 /// Encode a query result as MDDataSet XML (inner `<root>` content).
 pub fn encode_result(result: &QueryResult) -> String {
     mddataset::encode(&result.cellset)
@@ -228,6 +299,76 @@ pub async fn run_drillthrough_with_limits(
         .map_err(|e| ExecuteError::Resolve(e.to_string()))?;
     let plan =
         rolap_ir::lower(&ir, model, session).map_err(|e| ExecuteError::Lower(e.to_string()))?;
+    rolap_governor::check_cardinality(&plan.root, limits)
+        .map_err(|e| ExecuteError::Governance(e.to_string()))?;
+    let caps: Capabilities = connector.capabilities();
+    let sql = rolap_sql::compile(&plan.root, connector.name(), &caps)
+        .map_err(|e| ExecuteError::Compile(e.to_string()))?;
+    let exec_sql = if caps.supports_query_comment_tags {
+        if let Ok(req_uuid) = uuid::Uuid::parse_str(query_id.trim()) {
+            std::borrow::Cow::Owned(rolap_audit::tag_sql_with_request_id(&sql, req_uuid))
+        } else {
+            std::borrow::Cow::Borrowed(sql.as_str())
+        }
+    } else {
+        std::borrow::Cow::Borrowed(sql.as_str())
+    };
+    let batches = rolap_governor::execute_governed(connector, exec_sql.as_ref(), query_id, limits)
+        .await
+        .map_err(|e| match e {
+            rolap_governor::Error::CrossjoinCardinality { .. } => {
+                ExecuteError::Governance(e.to_string())
+            }
+            rolap_governor::Error::Timeout(limit) => ExecuteError::Governance(format!(
+                "query exceeded the {} second limit",
+                limit.as_secs_f64()
+            )),
+            rolap_governor::Error::Execution(m) => ExecuteError::Execute(m),
+        })?;
+    Ok(batches_to_tabular(
+        plan.cube_name,
+        &batches,
+        effective_limit,
+        Some(sql),
+    ))
+}
+
+/// Identity-bound `DRILLTHROUGH [MAXROWS N]` pipeline with `ADR-0001` RLS
+/// enforced for the authenticated `principal`.
+pub async fn run_drillthrough_for_principal(
+    model: &SemanticModel,
+    connector: &dyn rolap_connector::DatabaseConnector,
+    mdx: &str,
+    principal: &UserPrincipal,
+    requested_role: Option<&str>,
+    session: &std::collections::BTreeMap<String, String>,
+    limits: &rolap_governor::Limits,
+    query_id: &str,
+) -> Result<TabularResult, ExecuteError> {
+    let trimmed = mdx.trim();
+    let stmt = match rolap_mdx::parse_mdx_statement(trimmed)
+        .map_err(|e| ExecuteError::Parse(format!("{e:?}")))?
+    {
+        rolap_mdx::MdxStatement::Drillthrough(dt) => rolap_mdx::MdxStatement::Drillthrough(dt),
+        rolap_mdx::MdxStatement::Select(select) => {
+            rolap_mdx::MdxStatement::Drillthrough(rolap_mdx::DrillthroughStatement {
+                max_rows: Some(1_000),
+                select,
+            })
+        }
+    };
+    let effective_limit = match &stmt {
+        rolap_mdx::MdxStatement::Drillthrough(dt) => {
+            Some(dt.max_rows.unwrap_or(1_000).clamp(1, 10_000) as usize)
+        }
+        _ => Some(1_000),
+    };
+    let (ir, _effective_role) = rolap_ir::Resolver::new(model)
+        .resolve_statement_for_principal(&stmt, principal, requested_role)
+        .map_err(|e| ExecuteError::Resolve(e.to_string()))?;
+    let merged_session = merge_principal_session(principal, session);
+    let plan = rolap_ir::lower(&ir, model, &merged_session)
+        .map_err(|e| ExecuteError::Lower(e.to_string()))?;
     rolap_governor::check_cardinality(&plan.root, limits)
         .map_err(|e| ExecuteError::Governance(e.to_string()))?;
     let caps: Capabilities = connector.capabilities();

@@ -53,6 +53,33 @@ pub enum RelNode {
     Limit { source: Box<RelNode>, n: u32 },
     /// UNION ALL of subplans (mixed-level set literals like subtotals).
     Union { inputs: Vec<RelNode> },
+    /// `SELECT DISTINCT` wrapper over a `Project` node.
+    Distinct { source: Box<RelNode> },
+    /// Window ranking projection (`DENSE_RANK() OVER (...) AS rank_alias`) for
+    /// per-entity semi-additive snapshot evaluation.
+    Window {
+        source: Box<RelNode>,
+        columns: Vec<(String, Expr)>,
+        rank_alias: String,
+        partition_by: Vec<String>,
+        order_by: Vec<(String, SortDir)>,
+    },
+    /// Common Table Expression DAG (`WITH cte AS (...), ... <body>`).
+    With {
+        ctes: Vec<(String, RelNode)>,
+        body: Box<RelNode>,
+    },
+}
+
+/// Calendar shift unit for [`Expr::DateAdd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetUnit {
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
 }
 
 /// Sort direction for [`RelNode::Sort`].
@@ -127,6 +154,14 @@ pub enum Expr {
     },
     /// Parenthesized sub-expression (rendering aid).
     Paren(Box<Expr>),
+    /// `IS NOT NULL` predicate for non-empty semi-additive filtering.
+    IsNotNull(Box<Expr>),
+    /// Calendar interval shift (`DateAdd(amount, unit, expr)`).
+    DateAdd {
+        amount: i32,
+        unit: OffsetUnit,
+        expr: Box<Expr>,
+    },
 }
 
 /// Binary operators supported by the relational IR.
@@ -414,6 +449,40 @@ fn render_node(node: &RelNode, depth: usize) -> String {
             }
             out
         }
+        RelNode::Distinct { source } => {
+            format!("{pad}Distinct\n{}", render_node(source, depth + 1))
+        }
+        RelNode::Window {
+            source,
+            columns,
+            rank_alias,
+            partition_by,
+            order_by,
+        } => {
+            let cs = columns
+                .iter()
+                .map(|(a, e)| format!("{} AS {a}", render_expr(e)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let pb = partition_by.join(", ");
+            let ob = order_by
+                .iter()
+                .map(|(c, d)| format!("{c} {d:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{pad}Window [{cs}, DENSE_RANK() OVER (PARTITION BY [{pb}] ORDER BY [{ob}]) AS {rank_alias}]\n{}",
+                render_node(source, depth + 1)
+            )
+        }
+        RelNode::With { ctes, body } => {
+            let mut out = format!("{pad}With\n");
+            for (name, sub) in ctes {
+                out.push_str(&format!("{pad}  CTE {name}:\n{}", render_node(sub, depth + 2)));
+            }
+            out.push_str(&render_node(body, depth + 1));
+            out
+        }
     }
 }
 
@@ -438,5 +507,9 @@ fn render_expr(e: &Expr) -> String {
             }
         }
         Expr::Paren(inner) => format!("({})", render_expr(inner)),
+        Expr::IsNotNull(inner) => format!("({} IS NOT NULL)", render_expr(inner)),
+        Expr::DateAdd { amount, unit, expr } => {
+            format!("DateAdd({amount} {unit:?}, {})", render_expr(expr))
+        }
     }
 }

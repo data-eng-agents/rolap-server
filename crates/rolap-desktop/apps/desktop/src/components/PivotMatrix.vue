@@ -22,6 +22,7 @@ import {
   buildPivotMdx,
   buildXlsxBytes,
   encodePivotShareState,
+  hasAdditiveRowTotals,
   type PivotCrossTabMatrix,
   type PivotFieldRef,
   type PivotFilterSpec,
@@ -286,7 +287,12 @@ async function runPivot() {
 
     generatedSql.value = res.sql ?? null
     executionTimeMs.value = res.elapsed_ms
-    matrix.value = buildCrossTabMatrix(res.columns, res.rows, currentConfig.value)
+    matrix.value = buildCrossTabMatrix(
+      res.columns,
+      res.rows,
+      currentConfig.value,
+      currentCube.value?.measures ?? [],
+    )
     pivotLog.trackInteraction('run-pivot', {
       target: currentConfig.value.cube,
       metadata: { rowCount: res.row_count, elapsedMs: res.elapsed_ms },
@@ -807,7 +813,7 @@ function openGeneratedMdx() {
                     {{ ch.displayLabel }}
                   </th>
                   <th
-                    v-if="matrix.colHeaders.length > 1"
+                    v-if="hasAdditiveRowTotals(matrix)"
                     class="px-3 py-2 text-right text-[11px] font-semibold uppercase tracking-wider text-foreground"
                   >
                     Total
@@ -843,10 +849,10 @@ function openGeneratedMdx() {
                     </button>
                   </td>
                   <td
-                    v-if="matrix.colHeaders.length > 1"
+                    v-if="hasAdditiveRowTotals(matrix)"
                     class="bg-surface-1 px-3 py-1.5 text-right font-semibold tabular-nums text-foreground"
                   >
-                    {{ formatNumber(matrix.rowTotals[rIdx] ?? 0) }}
+                    {{ formatNumber(matrix.rowTotals[rIdx] ?? null) }}
                   </td>
                 </tr>
               </tbody>
@@ -866,7 +872,7 @@ function openGeneratedMdx() {
                     {{ formatNumber(tot) }}
                   </td>
                   <td
-                    v-if="matrix.colHeaders.length > 1"
+                    v-if="hasAdditiveRowTotals(matrix)"
                     class="px-3 py-2 text-right tabular-nums text-primary"
                   >
                     {{ formatNumber(matrix.grandTotal) }}

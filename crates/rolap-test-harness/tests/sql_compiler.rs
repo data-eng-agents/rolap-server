@@ -203,3 +203,77 @@ fn slicer_and_security_compile_to_where() {
     // Security predicate survives compilation (ADR-0001 through codegen).
     assert!(sql.contains("JOIN"), "{sql}");
 }
+
+#[test]
+fn shorthand_cte_window_and_offset_compile_across_all_dialects() {
+    let yaml = r#"
+cube:
+  name: InventoryAndSales
+  datasource: clickhouse_prod
+  fact_table: analytics.fact_daily
+  grain: one row per store product day
+  measures:
+    - name: Sales Amount
+      column: net_sales
+      aggregation: sum
+    - name: Sales LY
+      column: net_sales
+      aggregation: sum
+      offset: "-1 year"
+    - name: Category Total
+      column: net_sales
+      aggregation: sum
+      exclude_dimensions:
+        - Product.Product Name
+    - name: Sales Share
+      calculated: true
+      expression: "[Measures].[Sales Amount] / [Measures].[Category Total]"
+    - name: Closing Stock
+      column: on_hand_qty
+      aggregation: sum
+      semi_additive: last_non_empty
+  dimensions:
+    - name: Calendar
+      is_calendar: true
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: order_date
+              time_part: year
+            - name: Month
+              column: order_date
+              time_part: month
+            - name: Day
+              column: order_date
+              time_part: day
+    - name: Product
+      table: analytics.dim_product
+      join:
+        fact_column: product_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Product
+          levels:
+            - name: Category
+              column: category
+            - name: Product Name
+              column: name
+"#;
+    let model = SemanticModel::load_str(yaml, "inv.yaml").unwrap();
+    let queries = [
+        "SELECT {[Measures].[Sales Amount], [Measures].[Category Total], [Measures].[Sales Share]} ON COLUMNS, {[Product].[Product Name].Members} ON ROWS FROM [InventoryAndSales]",
+        "SELECT {[Measures].[Sales Amount], [Measures].[Sales LY], [Measures].[Closing Stock]} ON COLUMNS, {[Calendar].[Month].Members} ON ROWS FROM [InventoryAndSales] WHERE ([Calendar].[Year].[2026])",
+    ];
+    for mdx in queries {
+        let ast = rolap_mdx::parse_mdx(mdx).unwrap();
+        let ir = Resolver::new(&model).resolve(&ast, None).unwrap();
+        let plan = rolap_ir::lower(&ir, &model, &BTreeMap::new()).unwrap();
+        for backend in ["clickhouse", "duckdb", "doris", "starrocks"] {
+            let sql = rolap_sql::compile(&plan.root, backend, &clickhouse_caps()).unwrap();
+            assert!(sql.starts_with("WITH "), "{backend}: {sql}");
+            assert!(sql.contains("SELECT "), "{backend}: {sql}");
+        }
+    }
+}

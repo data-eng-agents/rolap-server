@@ -68,6 +68,26 @@ pub struct CatalogFileEntry {
     pub schema: String,
 }
 
+/// One authenticated user identity declared in `rolap.toml` (`[[users]]`).
+///
+/// Passwords never live in `rolap.toml`: `password_ref` names an env var
+/// (`env:ALICE_PASS`) resolved at startup.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UserFileEntry {
+    pub username: String,
+    #[serde(default)]
+    pub password_ref: Option<String>,
+    #[serde(default)]
+    pub allowed_roles: Vec<String>,
+    #[serde(default)]
+    pub default_role: Option<String>,
+    #[serde(default)]
+    pub is_admin: bool,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
 /// The `rolap.toml` body, every field optional.
 ///
 /// A file that names only `bind` must not reset everything else to a default,
@@ -103,6 +123,9 @@ pub struct FileConfig {
     /// Additional XMLA catalogs beyond the primary schema file.
     #[serde(default)]
     pub catalogs: Vec<CatalogFileEntry>,
+    /// Multi-user principals with server-bound RBAC grants (`[[users]]`).
+    #[serde(default)]
+    pub users: Vec<UserFileEntry>,
 }
 
 /// Values that came from the command line.
@@ -138,6 +161,7 @@ pub struct Settings {
     pub audit_retention_days: Option<u32>,
     pub datasources: Vec<DatasourceFileEntry>,
     pub catalogs: Vec<CatalogFileEntry>,
+    pub users: Vec<UserFileEntry>,
 }
 
 impl Default for Settings {
@@ -156,6 +180,7 @@ impl Default for Settings {
             audit_retention_days: None,
             datasources: Vec::new(),
             catalogs: Vec::new(),
+            users: Vec::new(),
         }
     }
 }
@@ -265,6 +290,7 @@ pub fn resolve(
             .or(file.audit_retention_days),
         datasources: file.datasources.clone(),
         catalogs: file.catalogs.clone(),
+        users: file.users.clone(),
     }
 }
 
@@ -458,6 +484,23 @@ pub fn load_tls_config(
     cert_path: &str,
     key_path: &str,
 ) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    load_tls_config_with_alpn(cert_path, key_path, vec![b"http/1.1".to_vec()])
+}
+
+/// Load a rustls server config for the PG-Wire TLS (`SSLRequest`) upgrade path.
+/// Does not advertise HTTP/1.1 ALPN so Postgres drivers complete native TLS handshakes.
+pub fn load_pgwire_tls_config(
+    cert_path: &str,
+    key_path: &str,
+) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    load_tls_config_with_alpn(cert_path, key_path, Vec::new())
+}
+
+fn load_tls_config_with_alpn(
+    cert_path: &str,
+    key_path: &str,
+    alpn: Vec<Vec<u8>>,
+) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let cert_file = std::fs::File::open(cert_path)
         .map_err(|e| anyhow::anyhow!("cannot open ROLAP_TLS_CERT {cert_path}: {e}"))?;
     let mut cert_reader = std::io::BufReader::new(cert_file);
@@ -484,7 +527,7 @@ pub fn load_tls_config(
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .map_err(|e| anyhow::anyhow!("invalid TLS certificate/key pair ({cert_path}): {e}"))?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = alpn;
     Ok(Arc::new(config))
 }
 
@@ -520,6 +563,22 @@ pub fn problems(settings: &Settings) -> Vec<String> {
             Err(err) => out.push(format!("bind policy: {err}")),
         },
         Err(err) => out.push(format!("listen address: {err}")),
+    }
+
+    if let Some(pg_raw) = settings.pgwire_bind.as_deref() {
+        match pg_raw.parse::<SocketAddr>() {
+            Ok(pg_addr) => {
+                if let Err(err) = bind_policy(
+                    pg_addr,
+                    settings.tls_cert.as_deref(),
+                    settings.tls_key.as_deref(),
+                    settings.trust_proxy,
+                ) {
+                    out.push(format!("pgwire bind policy: {err}"));
+                }
+            }
+            Err(err) => out.push(format!("pgwire listen address `{pg_raw}`: {err}")),
+        }
     }
 
     if let Err(err) = probe_writable(&db_parent(&settings.db_path)) {

@@ -9,6 +9,10 @@ description = "Composition root: wires rolap-xmla, rolap-ir, rolap-semantic, rol
 name = "rolap-server"
 path = "src/main.rs"
 
+[features]
+default = []
+postgres = ["rolap-audit/postgres"]
+
 [dependencies]
 tokio = { workspace = true }
 axum = { workspace = true }

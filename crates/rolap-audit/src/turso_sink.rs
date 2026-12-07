@@ -288,7 +288,7 @@ impl QueryLogSink for TursoSink {
                 entry.started_at.to_rfc3339(),
                 entry.duration_ms,
                 entry.row_count,
-                serde_json::to_string(&entry.status).unwrap_or_default(),
+                entry.status.as_str().to_string(),
                 entry.error_message.clone(),
             ),
         )
@@ -369,15 +369,15 @@ impl TursoSink {
     /// is exactly the bug that makes a UI show "page 1 of 3" and then render
     /// nothing.
     ///
-    /// `?2` compares the *stored* status, which `record` writes as
-    /// `serde_json::to_string` - i.e. with quotes (`"success"`). Existing rows
-    /// keep matching without a migration.
+    /// `?2` compares the normalized bare status (`trim(status, '"')`), matching
+    /// both new unquoted rows (`success`) and legacy JSON-quoted rows
+    /// (`"success"`) seamlessly without a table migration.
     const WHERE: &'static str = " (?1 = '' OR (
                 lower(mdx_text) LIKE ?1 ESCAPE '\\'
              OR lower(coalesce(compiled_sql, '')) LIKE ?1 ESCAPE '\\'
              OR lower(cube) LIKE ?1 ESCAPE '\\'
              OR lower(coalesce(error_message, '')) LIKE ?1 ESCAPE '\\'))
-           AND (?2 = '' OR status = ?2)
+           AND (?2 = '' OR trim(status, '\"') = ?2)
            AND (?3 = '' OR cube = ?3)
            AND (?4 = '' OR user_id = ?4)
            AND (?5 = '' OR started_at >= ?5)
@@ -405,7 +405,7 @@ impl TursoSink {
             search,
             filter
                 .status
-                .map(|s| serde_json::to_string(&s).unwrap_or_default())
+                .map(|s| s.as_str().to_string())
                 .unwrap_or_default(),
             filter.cube.clone().unwrap_or_default(),
             filter.user_id.map(|u| u.to_string()).unwrap_or_default(),
@@ -535,7 +535,7 @@ fn row_to_entry(row: &turso::Row) -> QueryLogEntry {
         duration_ms: int(8),
         row_count: int(9),
         status: text(10)
-            .and_then(|s| serde_json::from_str::<QueryStatus>(&s).ok())
+            .and_then(|s| QueryStatus::parse(s.trim_matches('"')))
             .unwrap_or(QueryStatus::Error),
         error_message: text(11),
     }
@@ -717,10 +717,10 @@ impl TursoSink {
             .query(
                 "SELECT \
                     COUNT(*), \
-                    SUM(CASE WHEN status = '\"success\"' THEN 1 ELSE 0 END), \
-                    SUM(CASE WHEN status = '\"error\"' THEN 1 ELSE 0 END), \
-                    SUM(CASE WHEN status = '\"cancelled\"' THEN 1 ELSE 0 END), \
-                    SUM(CASE WHEN status = '\"governor_rejected\"' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN trim(status, '\"') = 'success' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN trim(status, '\"') = 'error' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN trim(status, '\"') = 'cancelled' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN trim(status, '\"') = 'governor_rejected' THEN 1 ELSE 0 END), \
                     AVG(duration_ms), \
                     MAX(started_at) \
                  FROM query_log",

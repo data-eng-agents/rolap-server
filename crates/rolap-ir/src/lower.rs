@@ -645,15 +645,14 @@ fn needs_cte_shorthand_lowering(parts: &PlanParts<'_>) -> bool {
         }
     }
     if measures.iter().any(|m| {
-        m.semi_additive.is_some() || m.offset.is_some() || m.offset_key.is_some()
+        m.semi_additive.is_some()
+            || m.offset.is_some()
+            || m.offset_key.is_some()
+            || !m.exclude_dimensions.is_empty()
     }) {
         return true;
     }
-    if measures.len() <= 1 {
-        return false;
-    }
-    let first_excl = &measures[0].exclude_dimensions;
-    measures.iter().skip(1).any(|m| &m.exclude_dimensions != first_excl)
+    false
 }
 
 struct LowerCtx<'a> {
@@ -2435,6 +2434,18 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
                                     let fk = format!("{}.{}", cube.fact_table, j.fact_column);
                                     if !entity_keys.contains(&fk) {
                                         entity_keys.push(fk);
+                                    }
+                                } else if let Some(lvl) = d
+                                    .hierarchies
+                                    .first()
+                                    .and_then(|h| h.levels.last())
+                                    .filter(|l| l.time_part.is_none())
+                                {
+                                    // Degenerate non-calendar dimension lives on the fact table
+                                    // directly (e.g. account_id): preserve per-entity partitioning.
+                                    let deg = format!("{}.{}", cube.fact_table, lvl.column);
+                                    if !entity_keys.contains(&deg) {
+                                        entity_keys.push(deg);
                                     }
                                 }
                             }

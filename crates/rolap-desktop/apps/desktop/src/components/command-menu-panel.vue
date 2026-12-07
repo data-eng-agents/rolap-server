@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { Search, FileText, Sun, Moon, Monitor, GitBranch, List, PieChart } from '@lucide/vue'
+import { Search, FileText, Sun, Moon, Monitor, GitBranch, List, PieChart, Sparkles, Database, Wand2, Bug } from '@lucide/vue'
 import { useThemeStore, type ThemeMode } from '@/stores/theme'
 import {
   DialogRoot as Dialog,
@@ -20,13 +20,17 @@ const searchInput = ref<HTMLInputElement | null>(null)
 
 const pages = [
   { name: 'Dashboard', path: '/', icon: FileText },
-  { name: 'Connections', path: '/connections', icon: FileText },
+  { name: 'Setup Guide', path: '/onboarding', icon: Sparkles },
+  { name: 'Connections', path: '/connections', icon: Database },
+  { name: 'New Connection Wizard', path: '/connections/new', icon: Database },
   { name: 'Schema', path: '/schema', icon: FileText },
+  { name: 'New Cube Wizard', path: '/cubes/new', icon: Wand2 },
   { name: 'Explorer', path: '/explorer', icon: GitBranch },
   { name: 'Filter', path: '/filter', icon: List },
   { name: 'Profile', path: '/profile', icon: PieChart },
-  { name: 'Query Console', path: '/query', icon: FileText },
-  { name: 'XMLA Explorer', path: '/xmla', icon: FileText },
+  { name: 'Query Console & Pivot', path: '/query', icon: FileText },
+  { name: 'XMLA & AI Studio', path: '/xmla', icon: FileText },
+  { name: 'Logs & Audit', path: '/logs', icon: Bug },
   { name: 'Settings', path: '/settings', icon: FileText },
 ]
 

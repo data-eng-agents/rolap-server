@@ -1701,10 +1701,14 @@ fn batches_to_table(
 }
 
 fn csv_escape_field(raw: &str) -> String {
-    if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
-        format!("\"{}\"", raw.replace('"', "\"\""))
+    let safe = match raw.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => std::borrow::Cow::Owned(format!("'{raw}")),
+        _ => std::borrow::Cow::Borrowed(raw),
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
-        raw.to_string()
+        safe.into_owned()
     }
 }
 
@@ -2279,16 +2283,19 @@ async fn execute_semantic_drillthrough(
 
     match outcome {
         Ok(tab) => {
-            state.dispatcher.dispatch(
-                SystemEvent::new(EventType::DrillthroughExecuted, EventStatus::Ok)
-                    .actor("control_plane")
-                    .target(format!("{catalog_name}.{cube_name}"))
-                    .request_id(request_id)
-                    .detail(format!(
-                        "rows={} max_rows={} truncated={}",
-                        tab.row_count, effective_max_rows, tab.truncated
-                    )),
-            );
+            state
+                .dispatcher
+                .dispatch_and_persist(
+                    SystemEvent::new(EventType::DrillthroughExecuted, EventStatus::Ok)
+                        .actor("control_plane")
+                        .target(format!("{catalog_name}.{cube_name}"))
+                        .request_id(request_id)
+                        .detail(format!(
+                            "rows={} max_rows={} truncated={}",
+                            tab.row_count, effective_max_rows, tab.truncated
+                        )),
+                )
+                .await;
             let mut resp = Json(json!({
                 "request_id": query_id,
                 "catalog": catalog_name,
@@ -2310,13 +2317,16 @@ async fn execute_semantic_drillthrough(
             resp
         }
         Err(err) => {
-            state.dispatcher.dispatch(
-                SystemEvent::new(EventType::DrillthroughExecuted, EventStatus::Error)
-                    .actor("control_plane")
-                    .target(format!("{catalog_name}.{cube_name}"))
-                    .request_id(request_id)
-                    .detail(err.to_string()),
-            );
+            state
+                .dispatcher
+                .dispatch_and_persist(
+                    SystemEvent::new(EventType::DrillthroughExecuted, EventStatus::Error)
+                        .actor("control_plane")
+                        .target(format!("{catalog_name}.{cube_name}"))
+                        .request_id(request_id)
+                        .detail(err.to_string()),
+                )
+                .await;
             let status = match &err {
                 rolap_xmla::execute::ExecuteError::Parse(_)
                 | rolap_xmla::execute::ExecuteError::Resolve(_)

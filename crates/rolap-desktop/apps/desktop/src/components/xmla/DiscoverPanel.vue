@@ -54,12 +54,6 @@ const loading = ref(false)
 const viewMode = ref<'xml' | 'pretty'>('pretty')
 const toast = useToast()
 
-const escapeHtml = (text: string) => {
-  const div = document.createElement('div')
-  div.textContent = text
-  return div.innerHTML
-}
-
 const formatXml = (xml: string) => {
   let formatted = ''
   let indent = ''
@@ -77,7 +71,7 @@ const formatXml = (xml: string) => {
       formatted += indent + '<' + node + '>\n'
     }
   })
-  return escapeHtml(formatted.trim())
+  return formatted.trim()
 }
 
 const executeDiscover = async () => {
@@ -228,7 +222,7 @@ onMounted(executeDiscover)
           <div v-else-if="!result" class="text-center text-muted-foreground py-12">
             Choose a Discover request type and press Discover.
           </div>
-          <pre v-else class="whitespace-pre-wrap font-mono text-sm bg-muted/50 p-4 rounded" v-html="viewMode === 'pretty' ? formatXml(result) : escapeHtml(result)" />
+          <pre v-else class="whitespace-pre-wrap font-mono text-sm bg-muted/50 p-4 rounded">{{ viewMode === 'pretty' ? formatXml(result) : result }}</pre>
         </div>
       </Card>
     </div>

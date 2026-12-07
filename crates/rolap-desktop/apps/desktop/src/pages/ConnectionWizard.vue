@@ -362,7 +362,7 @@ onMounted(() => {
             <Input id="wiz-conn-user" v-model="form.user" placeholder="rolap" />
           </div>
           <div class="space-y-1.5">
-            <Label for="wiz-conn-pw">Password (stored securely in local config)</Label>
+            <Label for="wiz-conn-pw">Password (stored in local OlapAssist.yaml — prefer read-only role)</Label>
             <Input
               id="wiz-conn-pw"
               type="password"

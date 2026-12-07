@@ -278,9 +278,21 @@ impl<'a> CubeSqlTranslator<'a> {
         }
 
         if norm.contains("information_schema.columns") {
+            let table_filter = extract_info_schema_eq(&norm, "table_name");
+            let schema_filter = extract_info_schema_eq(&norm, "table_schema");
             let mut rows = Vec::new();
             for cat in self.app.catalogs().list() {
+                if let Some(ref sf) = schema_filter {
+                    if !cat.name.eq_ignore_ascii_case(sf) {
+                        continue;
+                    }
+                }
                 for cube in cat.model.cubes() {
+                    if let Some(ref tf) = table_filter {
+                        if !cube.name.eq_ignore_ascii_case(tf) {
+                            continue;
+                        }
+                    }
                     for dim in &cube.dimensions {
                         for hier in &dim.hierarchies {
                             for lvl in &hier.levels {
@@ -474,7 +486,7 @@ pub fn translate_cube_sql(app: &AppState, raw_sql: &str) -> Result<TranslatedPla
             }
             continue;
         }
-        if let Some(m_name) = resolve_measure_expr(cube, &item.expr) {
+        if let Some(m_name) = resolve_measure_expr(cube, &item.expr)? {
             let out_name = item.alias.clone().unwrap_or_else(|| m_name.clone());
             if !selected_measures.contains(&m_name) {
                 selected_measures.push(m_name.clone());
@@ -1124,31 +1136,51 @@ fn parse_agg_call(expr: &str) -> Option<(Aggregation, String)> {
     Some((agg, clean_arg))
 }
 
-fn resolve_measure_expr(cube: &Cube, expr: &str) -> Option<String> {
+fn extract_info_schema_eq(norm_sql: &str, col_name: &str) -> Option<String> {
+    let idx = norm_sql.find(col_name)?;
+    let rest = norm_sql[idx + col_name.len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('\'')?;
+    let end = rest.find('\'')?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn resolve_measure_expr(cube: &Cube, expr: &str) -> Result<Option<String>, PgError> {
     if let Some((agg, arg)) = parse_agg_call(expr) {
         let arg_norm = norm_key(&arg);
         if let Some(m) = cube.measures.iter().find(|m| {
-            norm_key(&m.name) == arg_norm
-                || m.column
-                    .as_deref()
-                    .is_some_and(|c| norm_key(c) == arg_norm && m.aggregation == Some(agg))
+            m.aggregation == Some(agg)
+                && (norm_key(&m.name) == arg_norm
+                    || m.column.as_deref().is_some_and(|c| norm_key(c) == arg_norm))
         }) {
-            return Some(m.name.clone());
+            return Ok(Some(m.name.clone()));
         }
-        if let Some(m) = cube
-            .measures
-            .iter()
-            .find(|m| m.column.as_deref().is_some_and(|c| norm_key(c) == arg_norm))
-        {
-            return Some(m.name.clone());
+        if let Some(m) = cube.measures.iter().find(|m| {
+            norm_key(&m.name) == arg_norm
+                || m.column.as_deref().is_some_and(|c| norm_key(c) == arg_norm)
+        }) {
+            return Err(PgError::unsupported(format!(
+                "aggregate mismatch for '{}': measure '{}' is defined as {:?}, not {:?}",
+                expr.trim(),
+                m.name,
+                m.aggregation,
+                agg
+            )));
         }
+        return Ok(None);
     }
 
     let raw_norm = norm_key(&unquote_ident(expr));
-    cube.measures
+    Ok(cube
+        .measures
         .iter()
         .find(|m| norm_key(&m.name) == raw_norm)
-        .map(|m| m.name.clone())
+        .map(|m| m.name.clone()))
 }
 
 fn resolve_dim_expr(cube: &Cube, expr: &str) -> Option<(String, Option<String>, String)> {

@@ -1,8 +1,11 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import DefaultLayout from '@/layouts/default.vue'
 import Index from '@/pages/Index.vue'
+import OnboardingWizard from '@/pages/OnboardingWizard.vue'
 import Connections from '@/pages/Connections.vue'
+import ConnectionWizard from '@/pages/ConnectionWizard.vue'
 import Schema from '@/pages/Schema.vue'
+import CubeWizardPage from '@/pages/CubeWizardPage.vue'
 import Explorer from '@/pages/Explorer.vue'
 import Filter from '@/pages/Filter.vue'
 import Profile from '@/pages/Profile.vue'
@@ -35,8 +38,11 @@ export const routes = [
     component: DefaultLayout,
     children: [
       { path: '', name: 'dashboard', component: Index, meta: { title: 'dashboard' } },
+      { path: 'onboarding', name: 'onboarding', component: OnboardingWizard, meta: { title: 'setup guide' } },
       { path: 'connections', name: 'connections', component: Connections, meta: { title: 'connections' } },
+      { path: 'connections/new', name: 'connection-wizard', component: ConnectionWizard, meta: { title: 'new connection' } },
       { path: 'schema', name: 'schema', component: Schema, meta: { title: 'schema' } },
+      { path: 'cubes/new', name: 'cube-wizard', component: CubeWizardPage, meta: { title: 'new cube' } },
       { path: 'explorer', name: 'explorer', component: Explorer, meta: { title: 'explorer' } },
       { path: 'filter', name: 'filter', component: Filter, meta: { title: 'filter' } },
       { path: 'profile', name: 'profile', component: Profile, meta: { title: 'profile' } },

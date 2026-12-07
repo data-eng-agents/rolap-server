@@ -24,7 +24,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use rolap_audit::{
     CentralAuditManager, EventDispatcher, EventFilter, EventStatus, EventType, QueryFilter,
-    QueryLogEntry, QueryStatus, SystemEvent,
+    QueryLogEntry, QueryStatus, SharedReportSink, StoredPivotReport, SystemEvent,
 };
 use rolap_cache::CacheManager;
 use rolap_semantic::rbac::UserPrincipal;
@@ -36,28 +36,92 @@ use crate::logs;
 use crate::pipeline;
 use crate::validate::{validate_content, PhysicalCatalog};
 
-/// Thread-safe in-memory store for shared Pivot report definitions.
+/// Thread-safe store for shared Pivot report definitions backed by
+/// [`SharedReportSink`] when configured (falling back to in-memory for tests).
 ///
 /// Stores query layout metadata ONLY — zero cached result rows — so every
 /// user opening a share link re-evaluates the underlying MDX under their own
 /// RLS role (ADR-0001).
 #[derive(Clone, Default)]
-pub struct SharedReportStore(Arc<tokio::sync::RwLock<BTreeMap<String, PivotReportRecord>>>);
+pub struct SharedReportStore {
+    memory: Arc<tokio::sync::RwLock<BTreeMap<String, PivotReportRecord>>>,
+    sink: Option<Arc<dyn SharedReportSink>>,
+}
 
 impl SharedReportStore {
-    pub async fn insert(&self, record: PivotReportRecord) {
-        self.0.write().await.insert(record.id.clone(), record);
+    pub fn with_sink(sink: Arc<dyn SharedReportSink>) -> Self {
+        Self {
+            memory: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
+            sink: Some(sink),
+        }
     }
 
-    pub async fn get(&self, id: &str) -> Option<PivotReportRecord> {
-        self.0.read().await.get(id).cloned()
+    pub async fn insert(&self, record: PivotReportRecord) -> Result<(), String> {
+        if let Some(sink) = &self.sink {
+            let config_json = serde_json::to_string(&record.config)
+                .map_err(|e| format!("serialize pivot report config: {e}"))?;
+            let stored = StoredPivotReport {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                catalog: record.config.catalog.clone(),
+                cube: record.config.cube.clone(),
+                role: record.config.role.clone(),
+                config_json,
+                created_at: record.created_at,
+            };
+            sink.save_report(&stored)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.memory.write().await.insert(record.id.clone(), record);
+        Ok(())
     }
 
-    pub async fn list(&self) -> Vec<PivotReportRecord> {
-        let guard = self.0.read().await;
+    pub async fn get(&self, id: &str) -> Result<Option<PivotReportRecord>, String> {
+        if let Some(cached) = self.memory.read().await.get(id).cloned() {
+            return Ok(Some(cached));
+        }
+        if let Some(sink) = &self.sink {
+            if let Some(stored) = sink.get_report(id).await.map_err(|e| e.to_string())? {
+                let config: PivotReportConfig = serde_json::from_str(&stored.config_json)
+                    .map_err(|e| format!("decode stored pivot report config: {e}"))?;
+                let record = PivotReportRecord {
+                    id: stored.id,
+                    name: stored.name,
+                    config,
+                    created_at: stored.created_at,
+                };
+                self.memory
+                    .write()
+                    .await
+                    .insert(record.id.clone(), record.clone());
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn list(&self) -> Result<Vec<PivotReportRecord>, String> {
+        if let Some(sink) = &self.sink {
+            let stored_list = sink.list_reports().await.map_err(|e| e.to_string())?;
+            let mut items = Vec::with_capacity(stored_list.len());
+            for stored in stored_list {
+                let config: PivotReportConfig = serde_json::from_str(&stored.config_json)
+                    .map_err(|e| format!("decode stored pivot report config: {e}"))?;
+                items.push(PivotReportRecord {
+                    id: stored.id,
+                    name: stored.name,
+                    config,
+                    created_at: stored.created_at,
+                });
+            }
+            items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            return Ok(items);
+        }
+        let guard = self.memory.read().await;
         let mut items: Vec<PivotReportRecord> = guard.values().cloned().collect();
         items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        items
+        Ok(items)
     }
 }
 
@@ -79,6 +143,8 @@ pub struct ControlState {
     pub shared_reports: SharedReportStore,
     /// Authentication store (multi-user Basic, JWT Bearer, or legacy env creds).
     pub auth: AuthConfig,
+    /// Evaluated commercial entitlement state (informational / enterprise gating only; ADR-0025).
+    pub license: rolap_license::LicenseEvaluation,
 }
 
 /// Build the authenticated control router.
@@ -258,7 +324,7 @@ async fn validate_schema(
 /// Fail-safe: the new model is fully parsed and validated *before* the swap, so
 /// a broken file can never become the model the query path serves.
 async fn reload_schema(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let path = state.app.schema_path().to_path_buf();
@@ -310,7 +376,7 @@ async fn reload_schema(State(state): State<ControlState>, headers: HeaderMap) ->
 
 /// `GET /schema/list` — wire-compatible with what `SchemaPanel.vue` parses.
 async fn list_schemas(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let model = state.app.model_snapshot();
@@ -324,7 +390,7 @@ async fn list_schemas(State(state): State<ControlState>, headers: HeaderMap) -> 
 
 /// `GET /server/info` — wire-compatible with what `ServerStatus.vue` parses.
 async fn server_info(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     Json(json!({
@@ -337,6 +403,7 @@ async fn server_info(State(state): State<ControlState>, headers: HeaderMap) -> R
         "schema_path": state.app.schema_path().display().to_string(),
         "cube_count": state.app.model_snapshot().cubes().len(),
         "active_queries": state.app.in_flight().count(),
+        "license": state.license.summary(),
     }))
     .into_response()
 }
@@ -397,7 +464,7 @@ async fn list_queries(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let filter = match filter_from(&params) {
@@ -431,7 +498,7 @@ async fn purge_queries(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let scope = match purge_scope(&params) {
@@ -521,7 +588,7 @@ async fn list_events(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let filter = match event_filter_from(&params) {
@@ -551,7 +618,7 @@ async fn recent_events(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let limit = match parse_bounded(&params, "limit", 50, 1, 500) {
@@ -588,7 +655,7 @@ async fn stream_events(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let limit = match parse_bounded(&params, "limit", 20, 0, 200) {
@@ -639,7 +706,7 @@ async fn purge_events(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let scope = match purge_scope(&params) {
@@ -658,7 +725,7 @@ async fn purge_events(
 
 /// `GET /logs/summary` — combined query + system_events + active queries + cache stats.
 async fn audit_summary(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let summary = match state.audit.summary().await {
@@ -676,7 +743,7 @@ async fn audit_summary(State(state): State<ControlState>, headers: HeaderMap) ->
 
 /// `GET /queries/active` — currently executing XMLA queries.
 async fn list_active_queries(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let active = state.app.in_flight().list();
@@ -693,7 +760,7 @@ async fn cancel_active_query(
     headers: HeaderMap,
     Path(request_id): Path<String>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let uuid = match uuid::Uuid::parse_str(request_id.trim()) {
@@ -756,7 +823,7 @@ async fn cancel_active_query(
 
 /// `GET /cache/stats` — snapshot L0-L3 cache statistics.
 async fn cache_stats(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     Json(state.cache.stats()).into_response()
@@ -768,7 +835,7 @@ async fn cache_invalidate(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let parsed: Value = if body.trim().is_empty() {
@@ -867,7 +934,7 @@ fn datasources_payload(app: &AppState) -> Value {
 
 /// `GET /catalogs` — list registered XMLA catalogs and their cubes.
 async fn list_catalogs(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     Json(catalogs_payload(&state.app)).into_response()
@@ -875,7 +942,7 @@ async fn list_catalogs(State(state): State<ControlState>, headers: HeaderMap) ->
 
 /// `GET /datasources` — list registered datasources without credential secrets.
 async fn list_datasources(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     Json(datasources_payload(&state.app)).into_response()
@@ -932,7 +999,7 @@ async fn list_catalog_tables(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let datasource = params
@@ -1067,7 +1134,7 @@ async fn list_catalog_columns(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let datasource = params
@@ -1180,7 +1247,7 @@ async fn preview_catalog_table(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let datasource = params
@@ -1763,6 +1830,77 @@ async fn execute_semantic_query(
         _ => connector.name().to_string(),
     };
 
+    let session_map = BTreeMap::new();
+    // Authorize BEFORE any L3 cache lookup (`ADR-0001`): unauthorized or
+    // omitted-role requests fail closed and never probe cached results.
+    let scope = match rolap_xmla::execute::authorize_and_scope(
+        &model,
+        &catalog_name,
+        &mdx,
+        principal,
+        requested_role,
+        &session_map,
+        "semantic_tabular",
+        req.limit,
+        Some(state.cache.as_ref()),
+    ) {
+        Ok((_ir, scope)) => scope,
+        Err(err) => {
+            rolap_xmla::audit::record(rolap_xmla::audit::ExecuteAudit {
+                sink: state.app.query_log(),
+                user_id: state.app.audit_user(),
+                tenant_id: state.app.audit_tenant(),
+                backend: Some(backend),
+                request_id,
+                mdx: &mdx,
+                started_at,
+                started,
+                outcome: Err(&err),
+            })
+            .await;
+            return semantic_execute_error_response(&err, request_id, &query_id);
+        }
+    };
+
+    let rkey = rolap_cache::ResultCacheKey {
+        catalog: catalog_name.clone(),
+        cube: scope.cube_name.clone(),
+        mdx_hash: scope.mdx_hash,
+        role: scope.role_scope.clone(),
+        backend: backend.clone(),
+    };
+    if let Some(cached) = state.cache.get_result(&rkey) {
+        if let Ok(table) = serde_json::from_str::<CachedSemanticTable>(&cached.cellset_xml) {
+            rolap_xmla::audit::record_success(
+                state.app.query_log(),
+                state.app.audit_user(),
+                state.app.audit_tenant(),
+                Some(backend.clone()),
+                request_id,
+                scope.cube_name.clone(),
+                &mdx,
+                table.sql.clone(),
+                started_at,
+                started,
+                table.row_count,
+            )
+            .await;
+            return render_semantic_table_response(
+                format,
+                request_id,
+                &query_id,
+                &catalog_name,
+                &cube_name,
+                &backend,
+                &mdx,
+                table.sql,
+                table.columns,
+                table.rows,
+                table.row_count,
+            );
+        }
+    }
+
     let _in_flight_guard = state.app.in_flight().register_with_connector(
         request_id,
         cube_name.clone(),
@@ -1771,7 +1909,6 @@ async fn execute_semantic_query(
         connector.clone(),
     );
 
-    let session_map = BTreeMap::new();
     let outcome = rolap_xmla::execute::run_mdx_for_principal(
         &model,
         connector.as_ref(),
@@ -1802,65 +1939,122 @@ async fn execute_semantic_query(
         Ok(result) => {
             let (columns, rows) = batches_to_table(&result.batches, req.limit);
             let row_count = rows.len();
-            match format {
-                SemanticOutputFormat::Csv => {
-                    let csv = table_to_csv(&columns, &rows);
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
-                        .header(rolap_xmla::audit::REQUEST_ID_HEADER, query_id)
-                        .body(axum::body::Body::from(csv))
-                        .unwrap()
-                }
-                SemanticOutputFormat::Json => {
-                    let mut resp = Json(json!({
-                        "request_id": query_id,
-                        "catalog": catalog_name,
-                        "cube": cube_name,
-                        "dialect": backend,
-                        "mdx": mdx,
-                        "sql": result.sql,
-                        "columns": columns,
-                        "rows": rows,
-                        "row_count": row_count,
-                    }))
-                    .into_response();
-                    if let Ok(hdr_val) = request_id.to_string().parse() {
-                        resp.headers_mut()
-                            .insert(rolap_xmla::audit::REQUEST_ID_HEADER, hdr_val);
-                    }
-                    resp
-                }
-                SemanticOutputFormat::PowerQueryM => unreachable!("handled above"),
-            }
-        }
-        Err(err) => {
-            let status = match &err {
-                rolap_xmla::execute::ExecuteError::Parse(_)
-                | rolap_xmla::execute::ExecuteError::Resolve(_)
-                | rolap_xmla::execute::ExecuteError::Lower(_)
-                | rolap_xmla::execute::ExecuteError::Governance(_) => StatusCode::BAD_REQUEST,
-                rolap_xmla::execute::ExecuteError::Compile(_)
-                | rolap_xmla::execute::ExecuteError::Execute(_)
-                | rolap_xmla::execute::ExecuteError::Materialize(_) => {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
+            let table = CachedSemanticTable {
+                columns,
+                rows,
+                row_count,
+                sql: result.sql,
             };
-            let mut resp = (
-                status,
-                Json(json!({
-                    "error": err.to_string(),
-                    "request_id": query_id,
-                })),
+            if let Ok(encoded) = serde_json::to_string(&table) {
+                state.cache.put_result(
+                    rkey,
+                    rolap_cache::CachedQueryResult::from_xml(
+                        encoded,
+                        table.sql.clone(),
+                        table.row_count,
+                    ),
+                );
+            }
+            render_semantic_table_response(
+                format,
+                request_id,
+                &query_id,
+                &catalog_name,
+                &cube_name,
+                &backend,
+                &mdx,
+                table.sql,
+                table.columns,
+                table.rows,
+                table.row_count,
             )
-                .into_response();
+        }
+        Err(err) => semantic_execute_error_response(&err, request_id, &query_id),
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedSemanticTable {
+    columns: Vec<Value>,
+    rows: Vec<Vec<Value>>,
+    row_count: usize,
+    sql: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_semantic_table_response(
+    format: SemanticOutputFormat,
+    request_id: uuid::Uuid,
+    query_id: &str,
+    catalog_name: &str,
+    cube_name: &str,
+    backend: &str,
+    mdx: &str,
+    sql: Option<String>,
+    columns: Vec<Value>,
+    rows: Vec<Vec<Value>>,
+    row_count: usize,
+) -> Response {
+    match format {
+        SemanticOutputFormat::Csv => {
+            let csv = table_to_csv(&columns, &rows);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+                .header(rolap_xmla::audit::REQUEST_ID_HEADER, query_id)
+                .body(axum::body::Body::from(csv))
+                .unwrap()
+        }
+        SemanticOutputFormat::Json => {
+            let mut resp = Json(json!({
+                "request_id": query_id,
+                "catalog": catalog_name,
+                "cube": cube_name,
+                "dialect": backend,
+                "mdx": mdx,
+                "sql": sql,
+                "columns": columns,
+                "rows": rows,
+                "row_count": row_count,
+            }))
+            .into_response();
             if let Ok(hdr_val) = request_id.to_string().parse() {
                 resp.headers_mut()
                     .insert(rolap_xmla::audit::REQUEST_ID_HEADER, hdr_val);
             }
             resp
         }
+        SemanticOutputFormat::PowerQueryM => unreachable!("handled above"),
     }
+}
+
+fn semantic_execute_error_response(
+    err: &rolap_xmla::execute::ExecuteError,
+    request_id: uuid::Uuid,
+    query_id: &str,
+) -> Response {
+    let status = match err {
+        rolap_xmla::execute::ExecuteError::Parse(_)
+        | rolap_xmla::execute::ExecuteError::Resolve(_)
+        | rolap_xmla::execute::ExecuteError::Lower(_)
+        | rolap_xmla::execute::ExecuteError::Governance(_) => StatusCode::BAD_REQUEST,
+        rolap_xmla::execute::ExecuteError::Compile(_)
+        | rolap_xmla::execute::ExecuteError::Execute(_)
+        | rolap_xmla::execute::ExecuteError::Materialize(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let mut resp = (
+        status,
+        Json(json!({
+            "error": err.to_string(),
+            "request_id": query_id,
+        })),
+    )
+        .into_response();
+    if let Ok(hdr_val) = request_id.to_string().parse() {
+        resp.headers_mut()
+            .insert(rolap_xmla::audit::REQUEST_ID_HEADER, hdr_val);
+    }
+    resp
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -2185,7 +2379,13 @@ async fn execute_create_pivot_report(state: &ControlState, body: &str) -> Respon
         config,
         created_at: Utc::now(),
     };
-    state.shared_reports.insert(record.clone()).await;
+    if let Err(err) = state.shared_reports.insert(record.clone()).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to persist pivot report: {err}") })),
+        )
+            .into_response();
+    }
 
     state
         .dispatcher
@@ -2206,7 +2406,7 @@ async fn create_pivot_report(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     execute_create_pivot_report(&state, &body).await
@@ -2214,10 +2414,19 @@ async fn create_pivot_report(
 
 /// `GET /pivot/reports` — list saved/shared pivot report definitions.
 async fn list_pivot_reports(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
-    let reports = state.shared_reports.list().await;
+    let reports = match state.shared_reports.list().await {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to list pivot reports: {err}") })),
+            )
+                .into_response();
+        }
+    };
     Json(json!({
         "reports": reports,
         "count": reports.len(),
@@ -2231,7 +2440,7 @@ async fn get_pivot_report(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let trimmed = id.trim();
@@ -2239,10 +2448,15 @@ async fn get_pivot_report(
         return bad_request(format!("report id must be a canonical UUID (got '{trimmed}')"));
     }
     match state.shared_reports.get(trimmed).await {
-        Some(record) => Json(record).into_response(),
-        None => (
+        Ok(Some(record)) => Json(record).into_response(),
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("pivot report '{trimmed}' not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to load pivot report: {err}") })),
         )
             .into_response(),
     }
@@ -2297,7 +2511,7 @@ enum PurgeScope {
 /// An empty list is not an error: a fresh install has not written a line yet,
 /// and the manager shows "no log files" rather than a red banner.
 async fn list_app_log_files(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     let dir = &state.log_dir;
@@ -2334,7 +2548,7 @@ async fn read_app_log(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = gate(&headers) {
+    if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
 
@@ -3044,6 +3258,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
+            license: rolap_license::LicenseEvaluation::default(),
         };
         let app_router = router(state);
 
@@ -3097,6 +3312,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
+            license: rolap_license::LicenseEvaluation::default(),
         };
         let admin = UserPrincipal::admin("test");
 
@@ -3219,6 +3435,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
+            license: rolap_license::LicenseEvaluation::default(),
         };
 
         let body = json!({
@@ -3271,6 +3488,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
+            license: rolap_license::LicenseEvaluation::default(),
         };
 
         let payload = json!({
@@ -3292,13 +3510,200 @@ mod tests {
         assert_eq!(val["config"]["cube"], "Sales");
         assert!(val.get("rows").is_none(), "shared link stores definition only, no cached result rows");
 
-        let fetched = state.shared_reports.get(&id).await.expect("stored report");
+        let fetched = state
+            .shared_reports
+            .get(&id)
+            .await
+            .expect("get succeeds")
+            .expect("stored report");
         assert_eq!(fetched.config.values, vec!["Unit Sales".to_string()]);
-        assert_eq!(state.shared_reports.list().await.len(), 1);
+        assert_eq!(
+            state.shared_reports.list().await.expect("list succeeds").len(),
+            1
+        );
 
         let events = dispatcher.recent(10, Some("pivot_report_shared"), None);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status, EventStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn semantic_query_caches_l3_isolates_roles_and_respects_cache_invalidate() {
+        use arrow::array::{Float64Array, StringArray};
+        use arrow::datatypes::{Field, Schema};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingTabularStubConnector {
+            batches: Vec<RecordBatch>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl rolap_connector::DatabaseConnector for CountingTabularStubConnector {
+            async fn execute(
+                &self,
+                _sql: &str,
+            ) -> Result<Vec<arrow::record_batch::RecordBatch>, rolap_connector::Error> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.batches.clone())
+            }
+            fn capabilities(&self) -> rolap_connector::Capabilities {
+                rolap_connector::Capabilities {
+                    dialect_id: "clickhouse",
+                    ..rolap_connector::Capabilities::default()
+                }
+            }
+            fn name(&self) -> &'static str {
+                "clickhouse"
+            }
+            async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+                Ok(())
+            }
+        }
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("Time_Year", DataType::Utf8, true),
+            Field::new("Unit_Sales", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(StringArray::from(vec!["1997"])),
+                Arc::new(Float64Array::from(vec![125.5])),
+            ],
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(CountingTabularStubConnector {
+                batches: vec![batch],
+                calls: calls.clone(),
+            });
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let cache = Arc::new(CacheManager::default());
+        let app = AppState::new(Arc::new(model), conn)
+            .with_query_log(audit.clone())
+            .with_cache(cache.clone());
+        let catalog_name = app.primary_catalog_name();
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit,
+            dispatcher,
+            cache: cache.clone(),
+            shared_reports: SharedReportStore::default(),
+            auth: AuthConfig::default(),
+            license: rolap_license::LicenseEvaluation::default(),
+        };
+
+        let body = json!({
+            "cube": "Sales",
+            "measures": ["Unit Sales"],
+            "dimensions": [{ "dimension": "Time", "level": "Year" }],
+            "format": "json"
+        })
+        .to_string();
+
+        let admin = UserPrincipal::admin("admin");
+        let reg = UserPrincipal::with_role("reg", "RegionalManager");
+
+        // 1. Admin miss -> executes once.
+        let r1 = execute_semantic_query(&state, &admin, &body).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Admin repeat -> hits L3 cache (no connector execution).
+        let r2 = execute_semantic_query(&state, &admin, &body).await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. RegionalManager must NOT read Admin's L3 entry -> executes again.
+        let r3 = execute_semantic_query(&state, &reg, &body).await;
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4. RegionalManager repeat -> hits its own L3 entry.
+        let r4 = execute_semantic_query(&state, &reg, &body).await;
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.stats().l3_results.hits, 2);
+
+        // 5. Cube cache invalidation clears L3 -> next admin query re-executes.
+        cache.invalidate_cube(&catalog_name, "Sales");
+        let r5 = execute_semantic_query(&state, &admin, &body).await;
+        assert_eq!(r5.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn shared_report_store_persists_across_reopen() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rolap-server-reports-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("control.db");
+        let db_str = db_path.to_string_lossy().to_string();
+
+        let record_id = uuid::Uuid::new_v4().to_string();
+        let record = PivotReportRecord {
+            id: record_id.clone(),
+            name: "Weekly Regional Revenue".to_string(),
+            config: PivotReportConfig {
+                catalog: Some("FoodMart".to_string()),
+                cube: "Sales".to_string(),
+                role: Some("RegionalManager".to_string()),
+                rows: vec![SemanticDimensionRef {
+                    dimension: "Store".to_string(),
+                    hierarchy: None,
+                    level: "Store Country".to_string(),
+                }],
+                columns: Vec::new(),
+                values: vec!["Unit Sales".to_string()],
+                filters: Vec::new(),
+            },
+            created_at: Utc::now(),
+        };
+
+        {
+            let sink = Arc::new(
+                rolap_audit::TursoSink::open(&db_str)
+                    .await
+                    .expect("open turso sink"),
+            );
+            let store = SharedReportStore::with_sink(sink);
+            store.insert(record.clone()).await.expect("insert report");
+        }
+
+        // Simulate server restart with a fresh empty memory map backed by the same DB.
+        {
+            let sink2 = Arc::new(
+                rolap_audit::TursoSink::open(&db_str)
+                    .await
+                    .expect("reopen turso sink"),
+            );
+            let store2 = SharedReportStore::with_sink(sink2);
+            let loaded = store2
+                .get(&record_id)
+                .await
+                .expect("get after reopen")
+                .expect("report must survive restart");
+            assert_eq!(loaded.name, "Weekly Regional Revenue");
+            assert_eq!(loaded.config.cube, "Sales");
+            assert_eq!(loaded.config.role.as_deref(), Some("RegionalManager"));
+            let all = store2.list().await.expect("list after reopen");
+            assert_eq!(all.len(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

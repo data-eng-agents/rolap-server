@@ -19,6 +19,7 @@ use axum::{
     Extension, Router,
 };
 use rolap_audit::{NoopSink, QueryLogSink};
+use rolap_cache::CacheManager;
 use rolap_connector::DatabaseConnector;
 use rolap_ir::{route_cube, ExecutionPath, RoutingPolicy};
 use rolap_semantic::rbac::UserPrincipal;
@@ -232,6 +233,8 @@ pub struct AppState {
     routing_policy: RoutingPolicy,
     /// Optional fallback principal when requests do not pass through auth middleware.
     default_principal: Option<UserPrincipal>,
+    /// Shared L0-L3 query/plan/member/schema cache (`AUD-P0-5`).
+    cache: Arc<CacheManager>,
 }
 
 impl AppState {
@@ -268,7 +271,19 @@ impl AppState {
             connectors: Arc::new(RwLock::new(HashMap::new())),
             routing_policy: RoutingPolicy::default(),
             default_principal: None,
+            cache: Arc::new(CacheManager::default()),
         }
+    }
+
+    /// Attach a shared L0-L3 [`CacheManager`] (shared with the control plane).
+    pub fn with_cache(mut self, cache: Arc<CacheManager>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Borrow the state's L0-L3 cache manager.
+    pub fn cache(&self) -> &Arc<CacheManager> {
+        &self.cache
     }
 
     /// Attach the durable query log.
@@ -331,7 +346,9 @@ impl AppState {
         if name == primary {
             self.replace_model(model.clone());
         }
-        self.catalogs.register_or_replace(name, model, schema_path);
+        self.catalogs
+            .register_or_replace(name.clone(), model, schema_path);
+        self.cache.invalidate_catalog(&name);
     }
 
     /// Register a physical datasource and optionally bind its live connector.
@@ -400,6 +417,8 @@ impl AppState {
             datasources: DatasourceRegistry::new(),
             connectors: Arc::new(RwLock::new(HashMap::new())),
             routing_policy: RoutingPolicy::default(),
+            default_principal: None,
+            cache: Arc::new(CacheManager::default()),
         }
     }
 
@@ -429,15 +448,19 @@ impl AppState {
         }
     }
 
-    /// Swap in a new primary model.
+    /// Swap in a new primary model and invalidate stale cached metadata/plans/results.
     pub fn replace_model(&self, model: SemanticModel) {
         let primary = self.primary_catalog_name();
         *self
             .model
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = model.clone();
-        self.catalogs
-            .register_or_replace(primary, model, Some(self.schema_path.clone()));
+        self.catalogs.register_or_replace(
+            primary.clone(),
+            model,
+            Some(self.schema_path.clone()),
+        );
+        self.cache.invalidate_catalog(&primary);
     }
 
     pub fn connector(&self) -> &Arc<dyn DatabaseConnector + Send + Sync> {
@@ -636,7 +659,7 @@ pub async fn handle_xmla_with_principal(
     let session = session_header(&body);
 
     if action.contains("Discover") {
-        let resp = discover_handler(state, body, session).await;
+        let resp = discover_handler(state, principal, body, session).await;
         return log_response(resp, action);
     }
     if action.contains("Execute") {
@@ -749,6 +772,7 @@ fn extract_session_id(header: &str) -> Option<&str> {
 
 async fn discover_handler(
     state: AppState,
+    principal_opt: Option<UserPrincipal>,
     body: String,
     session: Option<String>,
 ) -> Response<Body> {
@@ -770,13 +794,31 @@ async fn discover_handler(
     let (connector, _) = state.resolve_execution_target(&model, cube_hint);
     let catalog_names = state.catalog_names();
     let catalog_refs: Vec<&str> = catalog_names.iter().map(String::as_str).collect();
+    let effective_principal = resolve_effective_principal(
+        principal_opt,
+        state.default_principal.clone(),
+        std::env::var("ROLAP_XMLA_ROLE").ok(),
+    );
+    let discovery_role = if effective_principal.is_admin {
+        "admin".to_string()
+    } else if let Some(def) = &effective_principal.default_role {
+        def.clone()
+    } else {
+        format!(
+            "user:{}:{}",
+            effective_principal.username,
+            effective_principal.allowed_roles.join(",")
+        )
+    };
     let session = session.as_deref();
-    match discover::rowset_with_catalogs(
+    match discover::rowset_with_catalogs_and_cache(
         &model,
         &catalog_refs,
         connector.as_ref(),
         &request_type,
         &restrictions,
+        Some(state.cache.as_ref()),
+        &discovery_role,
     )
     .await
     {
@@ -956,8 +998,16 @@ async fn execute_handler(
         };
     }
 
-    let outcome = execute::run_mdx_for_principal(
+    let effective_catalog = catalog_prop
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| state.primary_catalog_name());
+
+    let outcome = execute::run_mdx_for_principal_with_cache(
         &model,
+        &effective_catalog,
         connector.as_ref(),
         &statement,
         &effective_principal,
@@ -965,26 +1015,28 @@ async fn execute_handler(
         &session_map,
         &state.limits,
         &query_id,
+        Some(state.cache.as_ref()),
     )
     .await;
     drop(_in_flight_guard);
-    // Recorded for successes and failures alike. A query that never compiled is
-    // precisely the one you want in the log, and it has no `compiled_sql`.
-    crate::audit::record(crate::audit::ExecuteAudit {
-        sink: &state.query_log,
-        user_id: state.audit_user,
-        tenant_id: state.audit_tenant,
-        backend: backend.clone(),
-        request_id,
-        mdx: &statement,
-        started_at,
-        started,
-        outcome: outcome.as_ref(),
-    })
-    .await;
+
     match outcome {
-        Ok(result) => {
-            let xml = soap::execute_response(&execute::encode_result(&result), session.as_deref());
+        Ok(res) => {
+            crate::audit::record_success(
+                &state.query_log,
+                state.audit_user,
+                state.audit_tenant,
+                backend,
+                request_id,
+                res.cube_name.clone(),
+                &statement,
+                res.sql.clone(),
+                started_at,
+                started,
+                res.row_count,
+            )
+            .await;
+            let xml = soap::execute_response(&res.root_xml, session.as_deref());
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/xml")
@@ -993,12 +1045,25 @@ async fn execute_handler(
             // Power BI parse `<ExecuteResponse><return><root>` against the XMLA
             // schema, and they ignore unknown response headers. Putting it in
             // the body would risk the compatibility promise for no gain.
-            if let Some(sql) = result.sql.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(sql) = res.sql.as_deref().filter(|s| !s.is_empty()) {
                 builder = builder.header(SQL_HEADER, crate::sqlheader::encode(sql));
             }
             builder.body(Body::from(xml)).unwrap()
         }
         Err(e) => {
+            let audit_err: Result<&execute::QueryResult, &execute::ExecuteError> = Err(&e);
+            crate::audit::record(crate::audit::ExecuteAudit {
+                sink: &state.query_log,
+                user_id: state.audit_user,
+                tenant_id: state.audit_tenant,
+                backend,
+                request_id,
+                mdx: &statement,
+                started_at,
+                started,
+                outcome: audit_err,
+            })
+            .await;
             let (status, fault) = fault_for(&e, session.as_deref());
             Response::builder()
                 .status(status)
@@ -2412,5 +2477,75 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(duckdb_conn.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn xmla_execute_caches_l3_isolates_roles_and_session_attrs_and_invalidates_on_reload() {
+        let conn = Arc::new(NamedConnector::new("clickhouse"));
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            conn.clone(),
+            default_schema_path(),
+            Instant::now(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            "\"urn:schemas-microsoft-com:xml-analysis:Execute\""
+                .parse()
+                .unwrap(),
+        );
+        let mdx_body = r#"<Execute xmlns="urn:schemas-microsoft-com:xml-analysis"><Command><Statement>SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]</Statement></Command></Execute>"#.to_string();
+
+        let usa_principal = UserPrincipal::with_role("alice", "RegionalManager")
+            .with_session_attr("store_country", "USA");
+        let canada_principal = UserPrincipal::with_role("carol", "RegionalManager")
+            .with_session_attr("store_country", "Canada");
+
+        // 1. First query executes on backend (cache miss).
+        let resp1 = handle_xmla_with_principal(
+            state.clone(),
+            Some(usa_principal.clone()),
+            headers.clone(),
+            mdx_body.clone(),
+        )
+        .await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(conn.calls(), 1);
+
+        // 2. Identical principal/query hits L3 cache (backend NOT called again).
+        let resp2 = handle_xmla_with_principal(
+            state.clone(),
+            Some(usa_principal.clone()),
+            headers.clone(),
+            mdx_body.clone(),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(conn.calls(), 1);
+        assert_eq!(state.cache().stats().l3_results.hits, 1);
+
+        // 3. Same role with different $user.* session attribute MUST NOT hit USA's cache entry.
+        let resp3 = handle_xmla_with_principal(
+            state.clone(),
+            Some(canada_principal),
+            headers.clone(),
+            mdx_body.clone(),
+        )
+        .await;
+        assert_eq!(resp3.status(), StatusCode::OK);
+        assert_eq!(conn.calls(), 2, "different $user.* claims must never share cache entries");
+
+        // 4. Replacing the model invalidates the catalog cache, forcing fresh execution.
+        state.replace_model(model());
+        let resp4 = handle_xmla_with_principal(
+            state.clone(),
+            Some(usa_principal),
+            headers,
+            mdx_body,
+        )
+        .await;
+        assert_eq!(resp4.status(), StatusCode::OK);
+        assert_eq!(conn.calls(), 3, "replace_model must invalidate catalog cache");
     }
 }

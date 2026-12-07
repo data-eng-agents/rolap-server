@@ -476,9 +476,14 @@ export function buildCrossTabMatrix(
   }
 }
 
+function sanitizeFormulaText(raw: string): string {
+  return /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+}
+
 function escapeCsvCell(val: unknown): string {
   if (val === null || val === undefined) return ''
-  const str = String(val)
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val)
+  const str = sanitizeFormulaText(String(val))
   if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
     return `"${str.replace(/"/g, '""')}"`
   }
@@ -642,7 +647,7 @@ function renderSheetXml(matrix: PivotCrossTabMatrix): string {
             return `<c r="${ref}" s="${style}"><v>${val}</v></c>`
           }
           const style = isHeaderOrTotal ? ' s="1"' : ''
-          return `<c r="${ref}"${style} t="inlineStr"><is><t>${escapeXml(String(val))}</t></is></c>`
+          return `<c r="${ref}"${style} t="inlineStr"><is><t>${escapeXml(sanitizeFormulaText(String(val)))}</t></is></c>`
         })
         .filter(Boolean)
         .join('')

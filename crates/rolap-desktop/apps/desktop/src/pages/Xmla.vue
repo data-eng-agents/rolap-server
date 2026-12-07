@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
-import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check } from '@lucide/vue'
+import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check, Wand2 } from '@lucide/vue'
 import Select from '@/components/ui/select.vue'
 import Button from '@/components/ui/button.vue'
 import DiscoverPanel from '@/components/xmla/DiscoverPanel.vue'
@@ -16,6 +16,7 @@ const store = useSchemaStore()
 const tab = ref<Tab>('discover')
 const serverUrl = ref('http://127.0.0.1:8081')
 const copiedKey = ref<string | null>(null)
+const activeCubeSample = ref<{ cube: string; measure: string; dimLevel: string } | null>(null)
 
 // The graph follows whichever schema file is active in the store, so the
 // canvas and the Schema Studio editor never disagree about what is loaded.
@@ -56,10 +57,13 @@ const mcpClaudeConfig = computed(() =>
 
 const pgWireUri = computed(() => `postgresql://rolap@${serverHost.value}:5433/FoodMart`)
 
-const pgWireEnvCmd = computed(
-  () =>
-    `ROLAP_PGWIRE_BIND=127.0.0.1:5433 rolap-server run\n\n-- Query any defined semantic cube as a governed PostgreSQL view:\nSELECT Time.Year, SUM(Unit_Sales) AS Unit_Sales\nFROM Sales\nWHERE Country = 'USA'\nGROUP BY Time.Year\nLIMIT 20;`,
-)
+const pgWireEnvCmd = computed(() => {
+  const sample = activeCubeSample.value
+  const selectCol = sample?.dimLevel || 'Time.Year'
+  const measureCol = (sample?.measure || 'Unit_Sales').replace(/\s+/g, '_')
+  const cubeName = sample?.cube || 'Sales'
+  return `ROLAP_PGWIRE_BIND=127.0.0.1:5433 rolap-server run\n\n-- Query any defined semantic cube as a governed PostgreSQL view:\nSELECT ${selectCol}, SUM(${measureCol}) AS ${measureCol}\nFROM ${cubeName}\nGROUP BY ${selectCol}\nLIMIT 20;`
+})
 
 const tabs: Array<{ id: Tab; label: string; icon: typeof Server }> = [
   { id: 'discover', label: 'Discover', icon: Server },
@@ -123,6 +127,40 @@ async function copySnippet(key: string, text: string, target: string) {
   }
 }
 
+watch(
+  activePath,
+  async (path) => {
+    if (!path) {
+      activeCubeSample.value = null
+      return
+    }
+    try {
+      const graph = await invoke<{
+        cubes?: Array<{
+          name: string
+          measures?: Array<{ name: string }>
+          dimensions?: Array<{ name: string; hierarchies?: Array<{ levels?: Array<{ name: string }> }> }>
+        }>
+      }>('get_cube_graph', { path })
+      const cube = graph.cubes?.[0]
+      if (!cube) {
+        activeCubeSample.value = null
+        return
+      }
+      const dim = cube.dimensions?.[0]
+      const lvl = dim?.hierarchies?.[0]?.levels?.[0]
+      activeCubeSample.value = {
+        cube: cube.name,
+        measure: cube.measures?.[0]?.name || 'sales_amount',
+        dimLevel: dim && lvl ? `${dim.name}.${lvl.name.replace(/\s+/g, '_')}` : 'store.Store_Name',
+      }
+    } catch {
+      activeCubeSample.value = null
+    }
+  },
+  { immediate: true },
+)
+
 onMounted(async () => {
   if (store.files.length === 0) {
     try {
@@ -183,12 +221,20 @@ onMounted(async () => {
         <div>
           <p class="text-sm font-medium">Schema editing lives in Schema Studio</p>
           <p class="text-sm text-muted-foreground mt-1">
-            Editing, validation, archiving and deploy are handled there — one place, no duplication.
+            Editing, validation, archiving and deploy are handled there — or use the New Cube Wizard without writing YAML.
           </p>
         </div>
-        <RouterLink to="/schema">
-          <Button variant="outline" size="sm" class="h-8 px-2 text-xs">Open Schema Studio</Button>
-        </RouterLink>
+        <div class="flex flex-wrap items-center justify-center gap-2">
+          <RouterLink to="/schema">
+            <Button variant="outline" size="sm" class="h-8 px-2.5 text-xs">Open Schema Studio</Button>
+          </RouterLink>
+          <RouterLink to="/cubes/new">
+            <Button size="sm" class="h-8 gap-1.5 px-2.5 text-xs">
+              <Wand2 class="h-3.5 w-3.5" />
+              New Cube Wizard
+            </Button>
+          </RouterLink>
+        </div>
       </div>
     </div>
 

@@ -438,6 +438,189 @@ pub fn parse_predicate(input: &str) -> Result<Predicate, String> {
     Ok(pred)
 }
 
+/// Authenticated user identity and server-bound role/session claims resolved
+/// by the transport authentication layer (`ROLAP_USERS_JSON`, `[[users]]`,
+/// bearer JWT, PG-Wire user table, or legacy `ROLAP_USERNAME` + `ROLAP_XMLA_ROLE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPrincipal {
+    pub username: String,
+    pub allowed_roles: Vec<String>,
+    pub default_role: Option<String>,
+    pub is_admin: bool,
+    pub session_attrs: std::collections::BTreeMap<String, String>,
+}
+
+impl UserPrincipal {
+    /// Construct an unrestricted administrative principal.
+    pub fn admin(username: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            allowed_roles: Vec::new(),
+            default_role: None,
+            is_admin: true,
+            session_attrs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Construct a non-admin principal locked to a single role.
+    pub fn with_role(username: impl Into<String>, role: impl Into<String>) -> Self {
+        let role = role.into();
+        Self {
+            username: username.into(),
+            allowed_roles: vec![role.clone()],
+            default_role: Some(role),
+            is_admin: false,
+            session_attrs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Construct a non-admin principal with an explicit allowlist and optional default role.
+    pub fn restricted(
+        username: impl Into<String>,
+        allowed_roles: Vec<String>,
+        default_role: Option<String>,
+    ) -> Self {
+        Self {
+            username: username.into(),
+            allowed_roles,
+            default_role,
+            is_admin: false,
+            session_attrs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Attach a server-bound user session attribute (prefixed with `$user.` in [`Self::session_map`]).
+    pub fn with_session_attr(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.session_attrs.insert(key.into(), value.into());
+        self
+    }
+
+    /// Return the authoritative `$user.*` attribute map for IR lowering.
+    pub fn session_map(&self) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for (k, v) in &self.session_attrs {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = if trimmed.starts_with("$user.") {
+                trimmed.to_string()
+            } else {
+                format!("$user.{trimmed}")
+            };
+            out.insert(key, v.clone());
+        }
+        out
+    }
+}
+
+/// Resolve and authorize the effective cube role for `principal`.
+///
+/// Security invariants (`AUD-P0-1`, `ADR-0001`):
+/// - A client-requested role is never trusted for non-admin principals unless
+///   it is present in `principal.allowed_roles` (case-insensitive).
+/// - Both admin and non-admin callers are rejected if an explicit
+///   `requested_role` does not exist on `cube.roles`.
+/// - When `requested_role` is absent:
+///   - Admins execute with `Ok(None)` (unrestricted).
+///   - Restricted principals resolve `principal.default_role` (if in `allowed_roles`)
+///     or the sole/first permitted role in `principal.allowed_roles`.
+///   - If a restricted principal has no permitted role and `cube.roles` is non-empty,
+///     authorization **fails closed** with `Err`.
+///   - On a cube declaring zero roles (`cube.roles.is_empty()`), a restricted
+///     principal with no role grant runs with `Ok(None)`.
+pub fn authorize_role(
+    cube: &Cube,
+    principal: &UserPrincipal,
+    requested_role: Option<&str>,
+) -> Result<Option<String>, String> {
+    let canonical_cube_role = |candidate: &str| -> Option<String> {
+        cube.roles
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(candidate))
+            .map(|r| r.name.clone())
+    };
+
+    let req = requested_role.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(req_name) = req {
+        if !principal.is_admin
+            && !principal
+                .allowed_roles
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(req_name))
+        {
+            return Err(format!(
+                "principal '{}' is not permitted to assume role '{}'",
+                principal.username, req_name
+            ));
+        }
+        let canon = canonical_cube_role(req_name).ok_or_else(|| {
+            format!(
+                "role '{}' is not defined on cube '{}'",
+                req_name, cube.name
+            )
+        })?;
+        return Ok(Some(canon));
+    }
+
+    if principal.is_admin {
+        return Ok(None);
+    }
+
+    let default_candidate = principal
+        .default_role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let chosen = if let Some(def) = default_candidate {
+        if !principal
+            .allowed_roles
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(def))
+        {
+            return Err(format!(
+                "principal '{}' default role '{}' is not in allowed_roles",
+                principal.username, def
+            ));
+        }
+        Some(def)
+    } else if principal.allowed_roles.len() == 1 {
+        Some(principal.allowed_roles[0].as_str())
+    } else {
+        principal
+            .allowed_roles
+            .first()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+
+    if let Some(role_name) = chosen {
+        let canon = canonical_cube_role(role_name).ok_or_else(|| {
+            format!(
+                "role '{}' granted to '{}' is not defined on cube '{}'",
+                role_name, principal.username, cube.name
+            )
+        })?;
+        return Ok(Some(canon));
+    }
+
+    if !cube.roles.is_empty() {
+        return Err(format!(
+            "principal '{}' has no authorized role for RLS-protected cube '{}'",
+            principal.username, cube.name
+        ));
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,32 +668,32 @@ mod tests {
 
     fn test_cube_with_roles() -> Cube {
         let yaml = r#"
-cubes:
-  - name: Sales
-    datasource: ch
-    fact_table: fact_sales
-    grain: order_line
-    dimensions:
-      - name: Store
-        table: dim_store
-        join:
-          fact_column: store_id
-          dim_column: id
-          relationship: many_to_one
-        hierarchies:
-          - name: Store
-            levels:
-              - name: Country
-                column: country
-    measures:
-      - name: NetSales
-        column: net_sales
-        aggregation: sum
-    roles:
-      - name: WestManager
-        row_security:
-          dimension: Store
-          predicate: "country = 'USA'"
+cube:
+  name: Sales
+  datasource: ch
+  fact_table: fact_sales
+  grain: order_line
+  dimensions:
+    - name: Store
+      table: dim_store
+      join:
+        fact_column: store_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Store
+          levels:
+            - name: Country
+              column: country
+  measures:
+    - name: NetSales
+      column: net_sales
+      aggregation: sum
+  roles:
+    - name: WestManager
+      row_security:
+        dimension: Store
+        predicate: "country = 'USA'"
 "#;
         let model = crate::SemanticModel::load_str(yaml, "inline").unwrap();
         model.cubes()[0].clone()
@@ -537,7 +720,7 @@ cubes:
         assert!(authorize_role(&cube, &locked, Some("Admin")).is_err());
 
         // Non-admin with empty grants fails closed on a cube defining roles
-        let unprivileged = UserPrincipal::restricted("bob", vec![], None);
+        let unprivileged = UserPrincipal::restricted("bob", Vec::new(), None);
         assert!(authorize_role(&cube, &unprivileged, None).is_err());
 
         // Admin may omit role or pick a declared role, but still rejects unknown roles
@@ -550,5 +733,11 @@ cubes:
             Some("WestManager")
         );
         assert!(authorize_role(&cube, &admin, Some("NoSuchRole")).is_err());
+
+        // Unrestricted cube allows non-admin with empty grants when no role is requested
+        let mut open_cube = cube;
+        open_cube.roles.clear();
+        assert_eq!(authorize_role(&open_cube, &unprivileged, None).unwrap(), None);
+        assert!(authorize_role(&open_cube, &admin, Some("NoSuchRole")).is_err());
     }
 }

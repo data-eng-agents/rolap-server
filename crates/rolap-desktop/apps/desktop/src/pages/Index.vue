@@ -3,13 +3,14 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   Server, Boxes, Activity, RefreshCw, ArrowUpRight, Terminal,
-  CircleCheck, CircleAlert, Sparkles, ExternalLink,
+  CircleCheck, CircleAlert, Sparkles, ExternalLink, Wand2, CheckCircle2,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import { invoke } from '@/lib/tauri'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import { useQueryTabsStore } from '@/stores/queryTabs'
 import { mapQueryPage, queryStatusLabel, type QueryEntry, type QueryHistoryWire } from '@/lib/queryLog'
+import { computeOnboardingSteps } from '@/lib/wizardFlows'
 import {
   buildLogCorrelationRoute,
   mapAuditSummary,
@@ -68,6 +69,22 @@ const loading = ref(true)
 
 const recentQueries = computed(() =>
   mergeRecentQueries(queryTabs.history, serverQueries.value, 6),
+)
+
+const onboardingSummary = computed(() =>
+  computeOnboardingSteps({
+    databaseCount: serverInfo.value?.databases.length ?? 0,
+    cubeCount: serverInfo.value?.cubes ?? 0,
+    queryCount: recentQueries.value.length,
+    serverConnected: Boolean(serverInfo.value?.connected),
+  }),
+)
+
+const needsOnboarding = computed(
+  () =>
+    !loading.value &&
+    Boolean(serverInfo.value) &&
+    ((serverInfo.value?.databases.length ?? 0) === 0 || (serverInfo.value?.cubes ?? 0) === 0),
 )
 
 const fetchServerInfo = async () => {
@@ -213,11 +230,9 @@ watch(() => serverInfo.value, syncBreadcrumbs, { deep: true })
             <p class="text-sm font-semibold">
               {{ serverInfo?.connected ? 'Control plane online' : 'Control plane unreachable' }}
             </p>
-            <span
-              class="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide"
-              :class="serverInfo?.connected ? 'border-success/30 text-success' : 'border-destructive/30 text-destructive'"
-            >
-              {{ serverInfo?.connected ? 'Healthy' : 'Offline' }}
+            <span class="inline-flex items-center gap-1.5 text-[11px] font-medium" :class="serverInfo?.connected ? 'text-success' : 'text-destructive'">
+              <span class="h-1.5 w-1.5 rounded-full" :class="serverInfo?.connected ? 'bg-success' : 'bg-destructive'" />
+              {{ serverInfo?.connected ? 'Online' : 'Offline' }}
             </span>
           </div>
           <p class="mt-0.5 truncate text-xs text-fg-tertiary">
@@ -240,11 +255,11 @@ watch(() => serverInfo.value, syncBreadcrumbs, { deep: true })
           </p>
         </div>
         <div class="flex items-center gap-2">
-          <Button variant="outline" size="sm" class="h-7 gap-1.5 px-2.5 text-xs" @click="router.push('/settings')">
-            <Sparkles class="h-3.5 w-3.5" />
-            Configure
+          <Button variant="outline" size="sm" class="h-7 gap-1.5 whitespace-nowrap px-2.5 text-xs" @click="router.push('/onboarding')">
+            <Wand2 class="h-3.5 w-3.5" />
+            Setup guide
           </Button>
-          <Button size="sm" class="h-7 gap-1.5 px-2.5 text-xs" @click="router.push('/query')">
+          <Button size="sm" class="h-7 gap-1.5 whitespace-nowrap px-2.5 text-xs" @click="router.push('/query')">
             <Terminal class="h-3.5 w-3.5" />
             Open console
           </Button>
@@ -272,13 +287,51 @@ watch(() => serverInfo.value, syncBreadcrumbs, { deep: true })
       </div>
     </section>
 
+    <!-- Guided setup checklist when warehouse or semantic cubes are missing -->
+    <section v-if="needsOnboarding" class="rounded-xl border bg-surface px-5 py-4 shadow-panel">
+      <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b">
+        <div>
+          <h2 class="text-xs font-semibold">Getting started checklist</h2>
+          <p class="text-[11px] text-fg-tertiary">
+            Connect a warehouse and generate your first semantic cube in minutes — no YAML required.
+          </p>
+        </div>
+        <Button size="sm" class="h-7 gap-1.5 whitespace-nowrap px-2.5 text-xs" @click="router.push('/onboarding')">
+          <Sparkles class="h-3.5 w-3.5" />
+          Open Setup Guide
+        </Button>
+      </div>
+      <div class="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+        <button
+          v-for="(step, idx) in onboardingSummary.steps"
+          :key="step.id"
+          type="button"
+          @click="router.push(step.route)"
+          class="flex items-start gap-2.5 rounded-lg border bg-surface-2/50 p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-2"
+        >
+          <CheckCircle2 v-if="step.status === 'done'" class="mt-0.5 h-4 w-4 shrink-0 text-success" />
+          <span
+            v-else
+            class="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-border text-[10px] font-semibold text-fg-secondary"
+          >
+            {{ idx + 1 }}
+          </span>
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-xs font-medium">{{ step.title }}</div>
+            <div class="mt-0.5 line-clamp-2 text-[11px] text-fg-tertiary">{{ step.description }}</div>
+          </div>
+        </button>
+      </div>
+    </section>
+
     <!-- Quick starts -->
-    <div class="grid gap-3 md:grid-cols-3">
+    <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
       <button
         v-for="action in [
-          { label: 'Query console', hint: 'Write MDX against the active cube', icon: Terminal, to: '/query' },
-          { label: 'Schema studio', hint: 'Edit, validate and deploy models', icon: Boxes, to: '/schema' },
-          { label: 'XMLA studio', hint: 'Inspect Discover rowsets and Excel wiring', icon: Server, to: '/xmla' },
+          { label: 'Setup guide', hint: 'Step-by-step warehouse & cube onboarding', icon: Sparkles, to: '/onboarding' },
+          { label: 'New cube wizard', hint: 'Design a cube from table or SQL — no YAML', icon: Boxes, to: '/cubes/new' },
+          { label: 'Query & pivot', hint: 'Drag-and-drop Visual Pivot or write MDX', icon: Terminal, to: '/query' },
+          { label: 'XMLA & AI studio', hint: 'Inspect Discover rowsets, Excel & MCP endpoints', icon: Server, to: '/xmla' },
         ]"
         :key="action.label"
         @click="router.push(action.to)"

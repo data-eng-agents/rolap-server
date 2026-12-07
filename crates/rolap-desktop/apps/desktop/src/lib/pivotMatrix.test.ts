@@ -259,4 +259,33 @@ describe('pivotMatrix', () => {
     // Additive column (Unit Sales) still keeps its vertical column total (150 + 30 = 180)
     assert.deepEqual(matrix.colTotals, [180, null, null, null, null, null, null])
   })
+
+  it('neutralizes formula injection in CSV and XLSX text cells while keeping negative numbers numeric', () => {
+    const matrix = buildCrossTabMatrix(
+      [
+        { name: 'Brand', type: 'string' },
+        { name: 'Unit Sales', type: 'number' },
+      ],
+      [
+        ['=CMD()', -25],
+        ['+HYPERLINK()', 50],
+      ],
+      {
+        cube: 'Sales',
+        rows: [{ dimension: 'Product', level: 'Brand' }],
+        columns: [],
+        values: ['Unit Sales'],
+        filters: [],
+      },
+    )
+
+    const csv = buildPivotCsv(matrix)
+    assert.equal(csv, "Brand,Unit Sales\r\n'=CMD(),-25\r\n'+HYPERLINK(),50\r\nTotal,25")
+
+    const xlsxAscii = new TextDecoder().decode(buildXlsxBytes({ sheetName: 'Pivot', matrix }))
+    assert.ok(xlsxAscii.includes('&apos;=CMD()'))
+    assert.ok(xlsxAscii.includes('&apos;+HYPERLINK()'))
+    assert.ok(xlsxAscii.includes('<v>-25</v>'))
+  })
 })
+

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   FileText, Save, RefreshCw, CheckCircle, History, Plus, Search,
   AlertTriangle, XCircle, Upload, Copy, Box, SquareDimensions, GitBranch, Database, Wand2,
@@ -8,6 +8,8 @@ import {
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
+import Label from '@/components/ui/label.vue'
+import Dialog from '@/components/ui/dialog.vue'
 import ScrollArea from '@/components/ui/scroll-area.vue'
 import { useToast } from '@/composables/useToast'
 import { invoke } from '@/lib/tauri'
@@ -19,11 +21,16 @@ import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
 const route = useRoute()
+const router = useRouter()
 const store = useSchemaStore()
 const toast = useToast()
 const { setBreadcrumbs } = useBreadcrumbs()
 
 const wizardOpen = ref(false)
+const newFileDialogOpen = ref(false)
+const newFilePath = ref('schemas/examples/new_cube.yaml')
+const newCubeName = ref('NewCube')
+const creatingFile = ref(false)
 
 const search = ref('')
 const searchInput = ref<InstanceType<typeof Input> | null>(null)
@@ -228,16 +235,30 @@ const doDeploy = async () => {
   }
 }
 
-const doNewFile = async () => {
-  const name = prompt('New schema file path (e.g. schemas/examples/new_cube.yaml):')
-  if (!name) return
-  const content = `cube:\n  name: NewCube\n  datasource: clickhouse_prod\n  fact_table: schema.fact_table\n  grain: "one row per ..."\n  measures: []\n  dimensions: []\n  roles: []\n`
+const doNewFile = () => {
+  newFilePath.value = 'schemas/examples/new_cube.yaml'
+  newCubeName.value = 'NewCube'
+  newFileDialogOpen.value = true
+}
+
+const confirmCreateNewFile = async () => {
+  const name = newFilePath.value.trim()
+  const cube = newCubeName.value.trim() || 'NewCube'
+  if (!name) {
+    toast.error('Schema file path is required')
+    return
+  }
+  const content = `cube:\n  name: ${cube}\n  datasource: clickhouse_prod\n  fact_table: schema.fact_table\n  grain: "one row per ..."\n  measures: []\n  dimensions: []\n  roles: []\n`
+  creatingFile.value = true
   try {
     await store.createFile(name, content)
     editorContent.value = content
+    newFileDialogOpen.value = false
     toast.success('Created')
   } catch (e: any) {
     toast.error(String(e?.message ?? e))
+  } finally {
+    creatingFile.value = false
   }
 }
 
@@ -452,18 +473,27 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <div v-else-if="!modelLoading" class="mt-3 pt-3 border-t text-xs text-muted-foreground flex items-center justify-between gap-2">
+      <div v-else-if="!modelLoading" class="mt-3 pt-3 border-t text-xs text-muted-foreground flex flex-wrap items-center justify-between gap-2">
         <span class="flex items-center gap-1.5">
           <Database class="h-3.5 w-3.5" />
           No cubes declared in this file yet.
         </span>
-        <button
-          type="button"
-          class="font-medium text-primary hover:underline whitespace-nowrap shrink-0"
-          @click="wizardOpen = true"
-        >
-          Launch Cube Wizard
-        </button>
+        <div class="flex items-center gap-3">
+          <button
+            type="button"
+            class="font-medium text-primary hover:underline whitespace-nowrap shrink-0"
+            @click="router.push('/cubes/new')"
+          >
+            Open Full Cube Wizard
+          </button>
+          <button
+            type="button"
+            class="font-medium text-foreground hover:underline whitespace-nowrap shrink-0"
+            @click="wizardOpen = true"
+          >
+            Quick Modal Wizard
+          </button>
+        </div>
       </div>
     </Card>
 
@@ -593,5 +623,31 @@ onUnmounted(() => {
       </Card>
     </div>
     <CubeWizard v-model:open="wizardOpen" @created="onWizardCreated" />
+
+    <Dialog v-model:open="newFileDialogOpen" title="Create Schema YAML">
+      <form @submit.prevent="confirmCreateNewFile" class="space-y-3 p-4">
+        <div class="space-y-1.5">
+          <Label for="new-schema-path">Schema file path</Label>
+          <Input id="new-schema-path" v-model="newFilePath" placeholder="schemas/examples/new_cube.yaml" />
+        </div>
+        <div class="space-y-1.5">
+          <Label for="new-cube-name">Initial cube name</Label>
+          <Input id="new-cube-name" v-model="newCubeName" placeholder="NewCube" />
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+          <button
+            type="button"
+            class="text-xs font-medium text-primary hover:underline"
+            @click="newFileDialogOpen = false; router.push('/cubes/new')"
+          >
+            Prefer guided Cube Wizard (no YAML)?
+          </button>
+          <div class="flex items-center gap-2">
+            <Button type="button" variant="outline" size="sm" @click="newFileDialogOpen = false">Cancel</Button>
+            <Button type="submit" size="sm" :disabled="creatingFile || !newFilePath.trim()">Create</Button>
+          </div>
+        </div>
+      </form>
+    </Dialog>
   </div>
 </template>

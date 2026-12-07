@@ -17,6 +17,7 @@ use arrow::array::{
     Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, UInt16Array,
     UInt32Array, UInt64Array,
 };
+use rolap_cache::{CacheManager, CachedMemberList, MemberCacheKey};
 use rolap_connector::{DatabaseConnector, Error};
 use rolap_semantic::{Aggregation, Cube, SemanticModel};
 
@@ -133,6 +134,29 @@ pub async fn rowset_with_catalogs(
     connector: &dyn DatabaseConnector,
     request_type: &str,
     restrictions: &[(&str, &str)],
+) -> Result<String, DiscoverError> {
+    rowset_with_catalogs_and_cache(
+        model,
+        catalogs,
+        connector,
+        request_type,
+        restrictions,
+        None,
+        "",
+    )
+    .await
+}
+
+/// Build the rowset XML for `request_type` with optional L1 `MemberCacheKey` caching
+/// scoped by `(catalog, cube, hierarchy, dialect::level, role)`.
+pub async fn rowset_with_catalogs_and_cache(
+    model: &SemanticModel,
+    catalogs: &[&str],
+    connector: &dyn DatabaseConnector,
+    request_type: &str,
+    restrictions: &[(&str, &str)],
+    cache: Option<&CacheManager>,
+    effective_role: &str,
 ) -> Result<String, DiscoverError> {
     let mut effective_catalogs: Vec<&str> = catalogs
         .iter()
@@ -309,7 +333,16 @@ pub async fn rowset_with_catalogs(
         "MDSCHEMA_HIERARCHIES" => hierarchies(&mut out, cube, active_catalog),
         "MDSCHEMA_LEVELS" => levels(&mut out, cube, active_catalog),
         "MDSCHEMA_MEMBERS" => {
-            members(&mut out, cube, active_catalog, restrictions, connector).await?
+            members(
+                &mut out,
+                cube,
+                active_catalog,
+                restrictions,
+                connector,
+                cache,
+                effective_role,
+            )
+            .await?
         }
         "MDSCHEMA_PROPERTIES" => member_properties(&mut out, restrictions),
         "MDSCHEMA_SETS" => sets(&mut out, cube),
@@ -1823,6 +1856,8 @@ async fn members(
     catalog: &str,
     restrictions: &[(&str, &str)],
     connector: &dyn DatabaseConnector,
+    cache: Option<&CacheManager>,
+    effective_role: &str,
 ) -> Result<(), DiscoverError> {
     out.push_str(MEMBERS_XSD);
 
@@ -1837,55 +1872,88 @@ async fn members(
             if let Some(dim) = dimension {
                 if let Some(hierarchy) = dim.hierarchies.first() {
                     if let Some(level) = hierarchy.levels.first() {
-                        let table_ref = dim.effective_table(&cube.fact_table);
-                        let col_expr = match (level.time_part, connector.name()) {
-                            (Some(rolap_semantic::TimePart::Year), "clickhouse") => {
-                                format!("toYear({})", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Quarter), "clickhouse") => {
-                                format!("concat('Q', toString(toQuarter({})))", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Month), "clickhouse") => {
-                                format!("formatDateTime({}, '%Y-%m')", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Day), "clickhouse") => {
-                                format!("formatDateTime({}, '%Y-%m-%d')", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Year), "duckdb") => {
-                                format!("CAST(EXTRACT(YEAR FROM {}) AS INTEGER)", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Quarter), "duckdb") => {
-                                format!(
-                                    "concat('Q', CAST(EXTRACT(QUARTER FROM {}) AS VARCHAR))",
-                                    level.column
-                                )
-                            }
-                            (Some(rolap_semantic::TimePart::Month), "duckdb") => {
-                                format!("strftime({}, '%Y-%m')", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Day), "duckdb") => {
-                                format!("strftime({}, '%Y-%m-%d')", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Year), _) => {
-                                format!("YEAR({})", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Quarter), _) => {
-                                format!("CONCAT('Q', QUARTER({}))", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Month), _) => {
-                                format!("DATE_FORMAT({}, '%Y-%m')", level.column)
-                            }
-                            (Some(rolap_semantic::TimePart::Day), _) => {
-                                format!("DATE_FORMAT({}, '%Y-%m-%d')", level.column)
-                            }
-                            (None, _) => level.column.clone(),
+                        let mkey = MemberCacheKey {
+                            catalog: catalog.to_string(),
+                            cube: cube.name.clone(),
+                            hierarchy: hierarchy.name.clone(),
+                            level: format!("{}::{}", connector.name(), level.name),
+                            role: effective_role.to_string(),
                         };
-                        let sql = format!("SELECT DISTINCT {col_expr} FROM {table_ref}");
-                        let batches: Vec<arrow::record_batch::RecordBatch> = connector
-                            .execute(&sql)
-                            .await
-                            .map_err(|e| DiscoverError::Connector(e.to_string()))?;
-                        let children: usize = batches.iter().map(|b| b.column(0).len()).sum();
+                        let values: Vec<String> = if let Some(cached) =
+                            cache.and_then(|c| c.get_members(&mkey))
+                        {
+                            cached.members
+                        } else {
+                            let table_ref = dim.effective_table(&cube.fact_table);
+                            let col_expr = match (level.time_part, connector.name()) {
+                                (Some(rolap_semantic::TimePart::Year), "clickhouse") => {
+                                    format!("toYear({})", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Quarter), "clickhouse") => {
+                                    format!("concat('Q', toString(toQuarter({})))", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Month), "clickhouse") => {
+                                    format!("formatDateTime({}, '%Y-%m')", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Day), "clickhouse") => {
+                                    format!("formatDateTime({}, '%Y-%m-%d')", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Year), "duckdb") => {
+                                    format!("CAST(EXTRACT(YEAR FROM {}) AS INTEGER)", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Quarter), "duckdb") => {
+                                    format!(
+                                        "concat('Q', CAST(EXTRACT(QUARTER FROM {}) AS VARCHAR))",
+                                        level.column
+                                    )
+                                }
+                                (Some(rolap_semantic::TimePart::Month), "duckdb") => {
+                                    format!("strftime({}, '%Y-%m')", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Day), "duckdb") => {
+                                    format!("strftime({}, '%Y-%m-%d')", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Year), _) => {
+                                    format!("YEAR({})", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Quarter), _) => {
+                                    format!("CONCAT('Q', QUARTER({}))", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Month), _) => {
+                                    format!("DATE_FORMAT({}, '%Y-%m')", level.column)
+                                }
+                                (Some(rolap_semantic::TimePart::Day), _) => {
+                                    format!("DATE_FORMAT({}, '%Y-%m-%d')", level.column)
+                                }
+                                (None, _) => level.column.clone(),
+                            };
+                            let sql = format!("SELECT DISTINCT {col_expr} FROM {table_ref}");
+                            let batches: Vec<arrow::record_batch::RecordBatch> = connector
+                                .execute(&sql)
+                                .await
+                                .map_err(|e| DiscoverError::Connector(e.to_string()))?;
+                            let mut collected = Vec::new();
+                            for batch in &batches {
+                                let column = batch.column(0);
+                                let rows = column.len();
+                                for r in 0..rows {
+                                    let value = read_string(column, r);
+                                    if !value.is_empty() {
+                                        collected.push(value);
+                                    }
+                                }
+                            }
+                            if let Some(c) = cache {
+                                c.put_members(
+                                    mkey,
+                                    CachedMemberList {
+                                        members: collected.clone(),
+                                    },
+                                );
+                            }
+                            collected
+                        };
+                        let children = values.len();
                         let unique = hierarchy_unique_name(&dim.name, &hierarchy.name, 0);
                         let all_name = dim.all_member_name();
                         row_open(out);
@@ -1910,48 +1978,39 @@ async fn members(
                         field(out, "PARENT_COUNT", "0");
                         field(out, "DEPTH", "0");
                         out.push_str("</row>\n");
-                        let mut ordinal = 0u32;
-                        for batch in &batches {
-                            let column = batch.column(0);
-                            let rows = column.len();
-                            for r in 0..rows {
-                                let value = read_string(column, r);
-                                if value.is_empty() {
-                                    continue;
-                                }
-                                ordinal += 1;
-                                row_open(out);
-                                field(out, "CATALOG_NAME", catalog);
-                                field(out, "SCHEMA_NAME", catalog);
-                                field(out, "CUBE_NAME", &cube.name);
-                                field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
-                                field(out, "HIERARCHY_UNIQUE_NAME", &unique);
-                                field(
-                                    out,
-                                    "LEVEL_UNIQUE_NAME",
-                                    &format!("{unique}.[{}]", level.name),
-                                );
-                                field(out, "LEVEL_NUMBER", "1");
-                                field(out, "MEMBER_ORDINAL", &ordinal.to_string());
-                                field(out, "MEMBER_NAME", &value);
-                                field(
-                                    out,
-                                    "MEMBER_UNIQUE_NAME",
-                                    &format!("[{}].[{}]", dim.name, value),
-                                );
-                                field(out, "MEMBER_TYPE", "1");
-                                field(out, "MEMBER_CAPTION", &value);
-                                field(out, "CHILDREN_CARDINALITY", "0");
-                                field(out, "PARENT_LEVEL", "0");
-                                field(
-                                    out,
-                                    "PARENT_UNIQUE_NAME",
-                                    &format!("[{}].[{}]", dim.name, all_name),
-                                );
-                                field(out, "PARENT_COUNT", "0");
-                                field(out, "DEPTH", "1");
-                                out.push_str("</row>\n");
-                            }
+                        for (idx, value) in values.iter().enumerate() {
+                            let ordinal = (idx + 1) as u32;
+                            row_open(out);
+                            field(out, "CATALOG_NAME", catalog);
+                            field(out, "SCHEMA_NAME", catalog);
+                            field(out, "CUBE_NAME", &cube.name);
+                            field(out, "DIMENSION_UNIQUE_NAME", &format!("[{}]", dim.name));
+                            field(out, "HIERARCHY_UNIQUE_NAME", &unique);
+                            field(
+                                out,
+                                "LEVEL_UNIQUE_NAME",
+                                &format!("{unique}.[{}]", level.name),
+                            );
+                            field(out, "LEVEL_NUMBER", "1");
+                            field(out, "MEMBER_ORDINAL", &ordinal.to_string());
+                            field(out, "MEMBER_NAME", value);
+                            field(
+                                out,
+                                "MEMBER_UNIQUE_NAME",
+                                &format!("[{}].[{}]", dim.name, value),
+                            );
+                            field(out, "MEMBER_TYPE", "1");
+                            field(out, "MEMBER_CAPTION", value);
+                            field(out, "CHILDREN_CARDINALITY", "0");
+                            field(out, "PARENT_LEVEL", "0");
+                            field(
+                                out,
+                                "PARENT_UNIQUE_NAME",
+                                &format!("[{}].[{}]", dim.name, all_name),
+                            );
+                            field(out, "PARENT_COUNT", "0");
+                            field(out, "DEPTH", "1");
+                            out.push_str("</row>\n");
                         }
                     }
                 }

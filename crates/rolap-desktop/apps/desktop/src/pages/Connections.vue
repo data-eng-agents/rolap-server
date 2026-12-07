@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
-import { Plus, Trash2, Wifi, Edit, TestTube, Save, Database } from '@lucide/vue'
+import { useRouter } from 'vue-router'
+import { Plus, Trash2, Wifi, Edit, TestTube, Save, Database, Wand2 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
@@ -22,6 +23,7 @@ import {
   templatePresetFor,
 } from '@/lib/connectionPresets'
 
+const router = useRouter()
 const connStore = useConnectionsStore()
 
 const connections = computed(() => connStore.connections)
@@ -209,10 +211,22 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
           >
         </p>
       </div>
-      <Button size="sm" class="h-8 gap-1.5 px-3 text-xs" @click="openDialog()">
-        <Plus class="h-3.5 w-3.5" />
-        Add Connection
-      </Button>
+      <div class="flex items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          class="h-8 gap-1.5 whitespace-nowrap px-3 text-xs"
+          data-testid="open-connection-wizard"
+          @click="router.push('/connections/new')"
+        >
+          <Wand2 class="h-3.5 w-3.5" />
+          Connection Wizard
+        </Button>
+        <Button size="sm" class="h-8 gap-1.5 whitespace-nowrap px-3 text-xs" @click="openDialog()">
+          <Plus class="h-3.5 w-3.5" />
+          Add Connection
+        </Button>
+      </div>
     </div>
 
     <!--
@@ -231,8 +245,20 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
     </Card>
 
     <Card v-else-if="connections.length === 0">
-      <div class="py-12 text-center text-muted-foreground">
-        No connections configured.
+      <div class="flex flex-col items-center justify-center gap-3 py-12 px-4 text-center">
+        <p class="text-sm font-medium text-foreground">No connections configured.</p>
+        <p class="max-w-md text-xs text-muted-foreground">
+          Connect ClickHouse, StarRocks, Doris, DuckDB, or Iceberg REST using preset ports and inline reachability checks.
+        </p>
+        <div class="flex flex-wrap items-center justify-center gap-2">
+          <Button size="sm" class="gap-1.5 whitespace-nowrap" @click="router.push('/connections/new')">
+            <Wand2 class="h-3.5 w-3.5" />
+            Launch Connection Wizard
+          </Button>
+          <Button variant="outline" size="sm" class="whitespace-nowrap" @click="openDialog()">
+            Quick Add
+          </Button>
+        </div>
       </div>
     </Card>
 

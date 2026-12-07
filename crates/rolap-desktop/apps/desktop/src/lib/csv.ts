@@ -12,7 +12,12 @@ export interface CsvColumn {
 }
 
 export function csvEscape(value: unknown): string {
-  return `"${String(value).replace(/"/g, '""')}"`
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return `"${value}"`
+  }
+  const raw = String(value)
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+  return `"${safe.replace(/"/g, '""')}"`
 }
 
 export function buildCsv(columns: CsvColumn[], rows: unknown[][]): string {

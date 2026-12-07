@@ -215,6 +215,269 @@ pub fn encode_result(result: &QueryResult) -> String {
     mddataset::encode(&result.cellset)
 }
 
+/// Deterministic FNV-1a schema fingerprint across all cubes in `model`.
+pub fn model_fingerprint(model: &SemanticModel) -> String {
+    let serialized = serde_json::to_string(model.cubes()).unwrap_or_default();
+    format!("{:016x}", rolap_cache::hash_mdx(&serialized))
+}
+
+/// Stable cache role partition key separating named roles, admins, and
+/// unrestricted non-admin executions (`ADR-0001`).
+pub fn role_cache_scope(principal: &UserPrincipal, effective_role: Option<&str>) -> String {
+    match effective_role {
+        Some(r) => format!("role:{r}"),
+        None if principal.is_admin => "admin".to_string(),
+        None => "unrestricted".to_string(),
+    }
+}
+
+/// Collision-resistant FNV-1a cache hash incorporating output namespace, schema
+/// fingerprint, catalog, normalized MDX, role partition, row limit, and all
+/// sorted `$user.*`/`$session.*` attributes so RLS scopes never cross-contaminate.
+pub fn scoped_query_hash(
+    namespace: &str,
+    schema_fingerprint: &str,
+    catalog: &str,
+    mdx: &str,
+    role_scope: &str,
+    limit: Option<usize>,
+    session_map: &std::collections::BTreeMap<String, String>,
+) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0x1f;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    };
+    feed(namespace.as_bytes());
+    feed(schema_fingerprint.as_bytes());
+    feed(catalog.trim().as_bytes());
+    feed(mdx.trim().as_bytes());
+    feed(role_scope.as_bytes());
+    if let Some(l) = limit {
+        feed(l.to_string().as_bytes());
+    } else {
+        feed(b"nolimit");
+    }
+    for (k, v) in session_map {
+        feed(k.as_bytes());
+        feed(v.as_bytes());
+    }
+    hash
+}
+
+/// Record L0 schema metadata version in `cache` if missing or changed.
+pub fn touch_l0_schema(
+    cache: &rolap_cache::CacheManager,
+    catalog_name: &str,
+    schema_fingerprint: &str,
+) {
+    let key = rolap_cache::SchemaCacheKey {
+        catalog: catalog_name.to_string(),
+    };
+    let stale = cache
+        .get_schema(&key)
+        .as_ref()
+        .is_none_or(|meta| meta.fingerprint != schema_fingerprint);
+    if stale {
+        cache.put_schema(
+            key,
+            rolap_cache::CachedSchemaMetadata {
+                fingerprint: schema_fingerprint.to_string(),
+                payload: Vec::new(),
+            },
+        );
+    }
+}
+
+/// Authorized, RLS-scoped query context produced BEFORE cache lookup.
+pub struct ScopedMdxAuth {
+    pub cube_name: String,
+    pub role_scope: String,
+    pub schema_fingerprint: String,
+    pub merged_session: std::collections::BTreeMap<String, String>,
+    pub mdx_hash: u64,
+}
+
+/// Parse, resolve, and authorize an MDX query for `principal` before any cache
+/// read, guaranteeing fail-closed RBAC and `ADR-0001` isolation.
+pub fn authorize_and_scope(
+    model: &SemanticModel,
+    catalog_name: &str,
+    mdx: &str,
+    principal: &UserPrincipal,
+    requested_role: Option<&str>,
+    session: &std::collections::BTreeMap<String, String>,
+    namespace: &str,
+    limit: Option<usize>,
+    cache: Option<&rolap_cache::CacheManager>,
+) -> Result<(rolap_ir::OlapIr, ScopedMdxAuth), ExecuteError> {
+    let ast =
+        rolap_mdx::parse_mdx(mdx.trim()).map_err(|e| ExecuteError::Parse(format!("{e:?}")))?;
+    let (ir, effective_role) = rolap_ir::Resolver::new(model)
+        .resolve_for_principal(&ast, principal, requested_role)
+        .map_err(|e| ExecuteError::Resolve(e.to_string()))?;
+    let cube_name = match &ast.select.from {
+        rolap_mdx::ast::FromClause::Cube { name, .. } => name.clone(),
+        rolap_mdx::ast::FromClause::Subquery(_) => "subquery".to_string(),
+    };
+    let merged_session = merge_principal_session(principal, session);
+    let role_scope = role_cache_scope(principal, effective_role.as_deref());
+    let schema_fingerprint = model_fingerprint(model);
+    if let Some(c) = cache {
+        touch_l0_schema(c, catalog_name, &schema_fingerprint);
+    }
+    let mdx_hash = scoped_query_hash(
+        namespace,
+        &schema_fingerprint,
+        catalog_name,
+        mdx,
+        &role_scope,
+        limit,
+        &merged_session,
+    );
+    Ok((
+        ir,
+        ScopedMdxAuth {
+            cube_name,
+            role_scope,
+            schema_fingerprint,
+            merged_session,
+            mdx_hash,
+        },
+    ))
+}
+
+/// Outcome returned by [`run_mdx_for_principal_with_cache`].
+pub struct CachedXmlaOutcome {
+    pub cube_name: String,
+    pub root_xml: String,
+    pub sql: Option<String>,
+    pub row_count: usize,
+    pub from_cache: bool,
+}
+
+/// Execute an XMLA `SELECT` query with server-bound RBAC/RLS and L0/L2/L3 caching.
+pub async fn run_mdx_for_principal_with_cache(
+    model: &SemanticModel,
+    catalog_name: &str,
+    connector: &dyn rolap_connector::DatabaseConnector,
+    mdx: &str,
+    principal: &UserPrincipal,
+    requested_role: Option<&str>,
+    session: &std::collections::BTreeMap<String, String>,
+    limits: &rolap_governor::Limits,
+    query_id: &str,
+    cache: Option<&rolap_cache::CacheManager>,
+) -> Result<CachedXmlaOutcome, ExecuteError> {
+    let (ir, scope) = authorize_and_scope(
+        model,
+        catalog_name,
+        mdx,
+        principal,
+        requested_role,
+        session,
+        "xmla_mddataset",
+        None,
+        cache,
+    )?;
+    let backend = connector.name().to_string();
+    let rkey = rolap_cache::ResultCacheKey {
+        catalog: catalog_name.to_string(),
+        cube: scope.cube_name.clone(),
+        mdx_hash: scope.mdx_hash,
+        role: scope.role_scope.clone(),
+        backend: backend.clone(),
+    };
+    if let Some(cached) = cache.and_then(|c| c.get_result(&rkey)) {
+        return Ok(CachedXmlaOutcome {
+            cube_name: scope.cube_name,
+            root_xml: cached.cellset_xml,
+            sql: cached.sql,
+            row_count: cached.row_count,
+            from_cache: true,
+        });
+    }
+
+    let plan = rolap_ir::lower(&ir, model, &scope.merged_session)
+        .map_err(|e| ExecuteError::Lower(e.to_string()))?;
+    rolap_governor::check_cardinality(&plan.root, limits)
+        .map_err(|e| ExecuteError::Governance(e.to_string()))?;
+
+    let pkey = rolap_cache::PlanCacheKey {
+        catalog: catalog_name.to_string(),
+        cube: scope.cube_name.clone(),
+        mdx_hash: scope.mdx_hash,
+        role: scope.role_scope.clone(),
+        backend: backend.clone(),
+    };
+    let caps: Capabilities = connector.capabilities();
+    let sql = if let Some(cached_plan) = cache.and_then(|c| c.get_plan(&pkey)) {
+        cached_plan.sql
+    } else {
+        let compiled = rolap_sql::compile(&plan.root, connector.name(), &caps)
+            .map_err(|e| ExecuteError::Compile(e.to_string()))?;
+        if let Some(c) = cache {
+            c.put_plan(
+                pkey,
+                rolap_cache::CachedCompiledPlan {
+                    sql: compiled.clone(),
+                    plan_summary: scope.cube_name.clone(),
+                },
+            );
+        }
+        compiled
+    };
+
+    let exec_sql = if caps.supports_query_comment_tags {
+        if let Ok(req_uuid) = uuid::Uuid::parse_str(query_id.trim()) {
+            std::borrow::Cow::Owned(rolap_audit::tag_sql_with_request_id(&sql, req_uuid))
+        } else {
+            std::borrow::Cow::Borrowed(sql.as_str())
+        }
+    } else {
+        std::borrow::Cow::Borrowed(sql.as_str())
+    };
+    let batches = rolap_governor::execute_governed(connector, exec_sql.as_ref(), query_id, limits)
+        .await
+        .map_err(|e| match e {
+            rolap_governor::Error::CrossjoinCardinality { .. } => {
+                ExecuteError::Governance(e.to_string())
+            }
+            rolap_governor::Error::Timeout(limit) => ExecuteError::Governance(format!(
+                "query exceeded the {} second limit",
+                limit.as_secs_f64()
+            )),
+            rolap_governor::Error::Execution(m) => ExecuteError::Execute(m),
+        })?;
+    let cellset = cellset::materialize(&plan, &batches)
+        .map_err(|e| ExecuteError::Materialize(e.to_string()))?;
+    let row_count = cellset.cells.len();
+    let root_xml = mddataset::encode(&cellset);
+    if let Some(c) = cache {
+        c.put_result(
+            rkey,
+            rolap_cache::CachedQueryResult::from_xml(
+                root_xml.clone(),
+                Some(sql.clone()),
+                row_count,
+            ),
+        );
+    }
+    Ok(CachedXmlaOutcome {
+        cube_name: scope.cube_name,
+        root_xml,
+        sql: Some(sql),
+        row_count,
+        from_cache: false,
+    })
+}
+
 /// Unaggregated row-level output returned by `DRILLTHROUGH [MAXROWS N]`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TabularResult {

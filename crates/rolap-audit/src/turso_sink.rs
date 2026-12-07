@@ -46,7 +46,8 @@ use turso::{Builder, Connection, Database};
 
 use super::{
     AuditSummary, Error, EventFilter, EventLogSink, EventPage, EventStatus, EventType,
-    QueryFilter, QueryLogEntry, QueryLogSink, QueryPage, QueryStatus, SystemEvent,
+    QueryFilter, QueryLogEntry, QueryLogSink, QueryPage, QueryStatus, SharedReportSink,
+    StoredPivotReport, SystemEvent,
 };
 
 const SCHEMA: &str = r#"
@@ -80,6 +81,17 @@ const SCHEMA: &str = r#"
         ON system_events (created_at DESC);
     CREATE INDEX IF NOT EXISTS system_events_request_idx
         ON system_events (request_id);
+    CREATE TABLE IF NOT EXISTS shared_reports (
+        id              TEXT PRIMARY KEY,
+        name            TEXT NOT NULL,
+        catalog         TEXT,
+        cube            TEXT NOT NULL,
+        role            TEXT,
+        config_json     TEXT NOT NULL,
+        created_at      TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS shared_reports_created_idx
+        ON shared_reports (created_at DESC, id DESC);
 "#;
 
 /// How long a busy database is waited on before giving up.
@@ -816,6 +828,110 @@ fn row_to_event(row: &turso::Row) -> SystemEvent {
     }
 }
 
+fn row_to_report(row: &turso::Row) -> StoredPivotReport {
+    use turso::Value;
+
+    let text = |i: usize| -> Option<String> {
+        match row.get_value(i) {
+            Ok(Value::Text(s)) => Some(s),
+            Ok(Value::Integer(n)) => Some(n.to_string()),
+            Ok(Value::Real(f)) => Some(f.to_string()),
+            _ => None,
+        }
+    };
+
+    StoredPivotReport {
+        id: text(0).unwrap_or_default(),
+        name: text(1).unwrap_or_default(),
+        catalog: text(2),
+        cube: text(3).unwrap_or_default(),
+        role: text(4),
+        config_json: text(5).unwrap_or_default(),
+        created_at: text(6)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now),
+    }
+}
+
+#[async_trait]
+impl SharedReportSink for TursoSink {
+    async fn save_report(&self, report: &StoredPivotReport) -> Result<(), Error> {
+        let conn = self.writer.lock().await;
+        conn.execute("DELETE FROM shared_reports WHERE id = ?1", (report.id.clone(),))
+            .await
+            .map_err(|e| Error::Sink(format!("save_report delete existing: {e}")))?;
+        conn.execute(
+            "INSERT INTO shared_reports \
+                (id, name, catalog, cube, role, config_json, created_at) \
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (
+                report.id.clone(),
+                report.name.clone(),
+                report.catalog.clone(),
+                report.cube.clone(),
+                report.role.clone(),
+                report.config_json.clone(),
+                report.created_at.to_rfc3339(),
+            ),
+        )
+        .await
+        .map_err(|e| Error::Sink(format!("save_report: {e}")))?;
+        Ok(())
+    }
+
+    async fn get_report(&self, id: &str) -> Result<Option<StoredPivotReport>, Error> {
+        let conn = self.checkout().await?;
+        let res = async {
+            let mut rows = conn
+                .query(
+                    "SELECT id, name, catalog, cube, role, config_json, created_at \
+                     FROM shared_reports WHERE id = ?1 LIMIT 1",
+                    (id.to_string(),),
+                )
+                .await
+                .map_err(|e| Error::Sink(format!("get_report: {e}")))?;
+            match rows
+                .next()
+                .await
+                .map_err(|e| Error::Sink(format!("get_report row: {e}")))?
+            {
+                Some(row) => Ok(Some(row_to_report(&row))),
+                None => Ok(None),
+            }
+        }
+        .await;
+        self.checkin(conn).await;
+        res
+    }
+
+    async fn list_reports(&self) -> Result<Vec<StoredPivotReport>, Error> {
+        let conn = self.checkout().await?;
+        let res = async {
+            let mut rows = conn
+                .query(
+                    "SELECT id, name, catalog, cube, role, config_json, created_at \
+                     FROM shared_reports ORDER BY created_at DESC, id DESC",
+                    (),
+                )
+                .await
+                .map_err(|e| Error::Sink(format!("list_reports: {e}")))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .await
+                .map_err(|e| Error::Sink(format!("list_reports row: {e}")))?
+            {
+                out.push(row_to_report(&row));
+            }
+            Ok(out)
+        }
+        .await;
+        self.checkin(conn).await;
+        res
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1263,5 +1379,46 @@ mod tests {
         let deleted = sink.purge_events(None).await.expect("purge_events");
         assert_eq!(deleted, 3);
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn shared_reports_persist_across_reopen() {
+        let dir = scratch("shared-reports");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = format!("{dir}/audit.db");
+
+        let report_id = Uuid::new_v4().to_string();
+        let report = StoredPivotReport {
+            id: report_id.clone(),
+            name: "Q4 Revenue".to_string(),
+            catalog: Some("FoodMart".to_string()),
+            cube: "Sales".to_string(),
+            role: Some("WestManager".to_string()),
+            config_json: r#"{"cube":"Sales","values":["Unit Sales"]}"#.to_string(),
+            created_at: Utc::now(),
+        };
+
+        {
+            let sink = TursoSink::open(&db_file).await.expect("open");
+            sink.save_report(&report).await.expect("save_report");
+        }
+
+        // Reopen DB (simulating server restart) and verify read-back.
+        {
+            let reopened = TursoSink::open(&db_file).await.expect("reopen");
+            let loaded = reopened
+                .get_report(&report_id)
+                .await
+                .expect("get_report")
+                .expect("report must survive reopen");
+            assert_eq!(loaded.name, "Q4 Revenue");
+            assert_eq!(loaded.cube, "Sales");
+            assert_eq!(loaded.role.as_deref(), Some("WestManager"));
+            let listed = reopened.list_reports().await.expect("list_reports");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, report_id);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

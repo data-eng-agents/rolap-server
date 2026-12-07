@@ -195,6 +195,27 @@ pub enum Error {
     Unsupported(String),
 }
 
+/// Stored pivot report definition (query metadata ONLY, zero cached rows —
+/// re-evaluated under the opening user's RLS role per ADR-0001).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPivotReport {
+    pub id: String,
+    pub name: String,
+    pub catalog: Option<String>,
+    pub cube: String,
+    pub role: Option<String>,
+    pub config_json: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Durable persistence sink for shared Pivot report definitions.
+#[async_trait]
+pub trait SharedReportSink: Send + Sync {
+    async fn save_report(&self, report: &StoredPivotReport) -> Result<(), Error>;
+    async fn get_report(&self, id: &str) -> Result<Option<StoredPivotReport>, Error>;
+    async fn list_reports(&self) -> Result<Vec<StoredPivotReport>, Error>;
+}
+
 /// Fallback sink for local dev without any control-plane store configured.
 /// Emits a `tracing` event at `debug` level so nothing is silently lost
 /// from view — it just isn't durably stored or queryable by the UI.
@@ -205,6 +226,22 @@ impl QueryLogSink for NoopSink {
     async fn record(&self, entry: &QueryLogEntry) -> Result<(), Error> {
         tracing::debug!(request_id = %entry.request_id, status = ?entry.status, "query_log (noop sink, not persisted)");
         Ok(())
+    }
+}
+
+#[async_trait]
+impl SharedReportSink for NoopSink {
+    async fn save_report(&self, report: &StoredPivotReport) -> Result<(), Error> {
+        tracing::debug!(id = %report.id, "shared_reports (noop sink, not persisted)");
+        Ok(())
+    }
+
+    async fn get_report(&self, _id: &str) -> Result<Option<StoredPivotReport>, Error> {
+        Ok(None)
+    }
+
+    async fn list_reports(&self) -> Result<Vec<StoredPivotReport>, Error> {
+        Ok(Vec::new())
     }
 }
 
@@ -602,6 +639,78 @@ mod postgres_sink {
                 last_query_at: qrow.try_get("last_query_at").map_err(map_err)?,
                 last_event_at: erow.try_get("last_event_at").map_err(map_err)?,
             })
+        }
+    }
+
+    fn decode_report_row(row: &sqlx::postgres::PgRow) -> Result<StoredPivotReport, Error> {
+        let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+        Ok(StoredPivotReport {
+            id: row.try_get("id").map_err(map_err)?,
+            name: row.try_get("name").map_err(map_err)?,
+            catalog: row.try_get("catalog").map_err(map_err)?,
+            cube: row.try_get("cube").map_err(map_err)?,
+            role: row.try_get("role").map_err(map_err)?,
+            config_json: row.try_get("config_json").map_err(map_err)?,
+            created_at: row.try_get("created_at").map_err(map_err)?,
+        })
+    }
+
+    #[async_trait]
+    impl SharedReportSink for PostgresSink {
+        async fn save_report(&self, report: &StoredPivotReport) -> Result<(), Error> {
+            sqlx::query(
+                r#"
+                INSERT INTO shared_reports
+                    (id, name, catalog, cube, role, config_json, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (id) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    catalog = EXCLUDED.catalog,
+                    cube = EXCLUDED.cube,
+                    role = EXCLUDED.role,
+                    config_json = EXCLUDED.config_json
+                "#,
+            )
+            .bind(&report.id)
+            .bind(&report.name)
+            .bind(&report.catalog)
+            .bind(&report.cube)
+            .bind(&report.role)
+            .bind(&report.config_json)
+            .bind(report.created_at)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            Ok(())
+        }
+
+        async fn get_report(&self, id: &str) -> Result<Option<StoredPivotReport>, Error> {
+            let row = sqlx::query(
+                r#"
+                SELECT id, name, catalog, cube, role, config_json, created_at
+                FROM shared_reports
+                WHERE id = $1
+                "#,
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            row.as_ref().map(decode_report_row).transpose()
+        }
+
+        async fn list_reports(&self) -> Result<Vec<StoredPivotReport>, Error> {
+            let rows = sqlx::query(
+                r#"
+                SELECT id, name, catalog, cube, role, config_json, created_at
+                FROM shared_reports
+                ORDER BY created_at DESC, id DESC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            rows.iter().map(decode_report_row).collect()
         }
     }
 }

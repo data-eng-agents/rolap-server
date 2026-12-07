@@ -32,10 +32,12 @@ import { dispatchClientEvent } from '@/lib/eventDispatcher'
 import { invoke } from '@/lib/tauri'
 import { useToast } from '@/composables/useToast'
 import { useLogger } from '@/composables/useLogger'
+import { useConnectionsStore } from '@/stores/connections'
 
 const props = defineProps<{
   cubes: CubeMeta[]
   initialConfig?: PivotZoneConfig | null
+  initialCube?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -44,6 +46,7 @@ const emit = defineEmits<{
 
 const toast = useToast()
 const pivotLog = useLogger('PivotMatrix')
+const connStore = useConnectionsStore()
 
 const selectedCubeName = ref('')
 const rowFields = ref<PivotFieldRef[]>([])
@@ -198,6 +201,17 @@ watch(
       if (!selectedCubeName.value) applyConfig(props.initialConfig)
       return
     }
+    if (props.initialCube) {
+      const requested = cubes.find(
+        (c) => c.name.toLowerCase() === props.initialCube!.trim().toLowerCase(),
+      )
+      if (requested) {
+        if (selectedCubeName.value !== requested.name) {
+          seedDefaultsForCube(requested)
+        }
+        return
+      }
+    }
     if (!selectedCubeName.value || !cubes.some((c) => c.name === selectedCubeName.value)) {
       seedDefaultsForCube(cubes[0])
     }
@@ -205,7 +219,21 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => props.initialCube,
+  (cubeName) => {
+    if (!cubeName || props.cubes.length === 0) return
+    const requested = props.cubes.find(
+      (c) => c.name.toLowerCase() === cubeName.trim().toLowerCase(),
+    )
+    if (requested) {
+      seedDefaultsForCube(requested)
+    }
+  },
+)
+
 onMounted(async () => {
+  void connStore.ensureLoaded()
   try {
     const settings = await invoke<{ url?: string }>('get_server_settings')
     if (settings?.url) serverUrl.value = settings.url
@@ -412,10 +440,16 @@ function exportXlsx() {
 }
 
 function exportOdc() {
+  const activeCatalog =
+    currentConfig.value.catalog?.trim() ||
+    connStore.activeConnection?.options?.catalog?.trim() ||
+    connStore.activeConnection?.database?.trim() ||
+    'FoodMart'
   const odc = buildOdcDocument({
     serverUrl: serverUrl.value,
+    catalog: activeCatalog,
     cube: currentConfig.value.cube,
-    title: `${currentConfig.value.cube} Live Cube`,
+    title: `${activeCatalog} - ${currentConfig.value.cube}`,
   })
   triggerDownload(odc, 'text/x-ms-odc', `${currentConfig.value.cube.toLowerCase()}.odc`)
   dispatchClientEvent({
@@ -868,6 +902,7 @@ function openGeneratedMdx() {
                     v-for="(tot, cIdx) in matrix.colTotals"
                     :key="cIdx"
                     class="border-r border-border px-3 py-2 text-right tabular-nums text-foreground last:border-r-0"
+                    :title="tot === null ? 'Total omitted for non-additive or ratio metric' : undefined"
                   >
                     {{ formatNumber(tot) }}
                   </td>
@@ -881,6 +916,12 @@ function openGeneratedMdx() {
               </tfoot>
             </table>
           </div>
+          <p
+            v-if="matrix.hasNonAdditiveMeasures"
+            class="mt-2 text-[11px] text-muted-foreground"
+          >
+            Totals are omitted for non-additive metrics (AVG, COUNT DISTINCT, MIN/MAX, semi-additive balances, and calculated ratios) to avoid summing values that cannot re-aggregate client-side.
+          </p>
         </div>
       </div>
 

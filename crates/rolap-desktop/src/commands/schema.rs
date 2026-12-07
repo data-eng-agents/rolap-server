@@ -332,7 +332,7 @@ fn check_yaml(
             "cube.grain is required (what one fact row represents)".to_string(),
         ));
     }
-    let valid_rels = ["one_to_one", "many_to_one", "one_to_many", "many_to_many"];
+    let valid_rels = ["one_to_one", "many_to_one", "one_to_many"];
     let valid_aggs = ["sum", "count", "count_distinct", "avg", "min", "max"];
     if let Some(measures) = cube
         .get(serde_yaml::Value::String("measures".to_string()))
@@ -391,6 +391,7 @@ fn check_yaml(
             }
         }
     }
+    let fact_table_trimmed = s("fact_table").unwrap_or_default().trim().to_string();
     if let Some(dims) = cube
         .get(serde_yaml::Value::String("dimensions".to_string()))
         .and_then(|v| v.as_sequence())
@@ -408,19 +409,21 @@ fn check_yaml(
                 .and_then(|v| v.as_str())
                 .unwrap_or("?");
             let has_ref = dm.contains_key(serde_yaml::Value::String("ref".to_string()));
-            if !has_ref {
-                let table = dm
-                    .get(serde_yaml::Value::String("table".to_string()))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if table.is_empty() {
-                    l2.push(err(
-                        1,
-                        1,
-                        format!("dimension \"{name}\" requires a table (or ref:)"),
-                    ));
-                }
+            let table_key = serde_yaml::Value::String("table".to_string());
+            let explicit_table = dm.get(&table_key);
+            let table_name = explicit_table
+                .and_then(|v| v.as_str())
+                .map(|t| t.trim())
+                .unwrap_or("");
+            if !has_ref && matches!(explicit_table, Some(v) if !v.is_null()) && table_name.is_empty()
+            {
+                l2.push(err(
+                    1,
+                    1,
+                    format!(
+                        "dimension \"{name}\" table cannot be blank when specified (omit `table` for degenerate dimensions)"
+                    ),
+                ));
             }
             if let Some(join) = dm
                 .get(serde_yaml::Value::String("join".to_string()))
@@ -449,7 +452,10 @@ fn check_yaml(
                         format!("dimension \"{name}\" has invalid relationship"),
                     ));
                 }
-            } else {
+            } else if !has_ref
+                && !table_name.is_empty()
+                && table_name != fact_table_trimmed.as_str()
+            {
                 l2.push(err(
                     1,
                     1,
@@ -1246,6 +1252,52 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| e["message"].as_str().unwrap().contains("grain")));
+    }
+
+    #[test]
+    fn degenerate_dimension_passes_l2_and_many_to_many_fails() {
+        let deg_yaml = r#"cube:
+  name: WideOrders
+  fact_table: sales.orders
+  grain: one row per order
+  measures:
+    - name: Revenue
+      column: amount
+      aggregation: sum
+  dimensions:
+    - name: Channel
+      hierarchies:
+        - name: Channel
+          levels:
+            - name: Sales Channel
+              column: sales_channel
+"#;
+        let ok = validate_local_report("wide.yaml", deg_yaml, "");
+        assert_eq!(ok["ok"], true, "degenerate dim must pass L2: {ok}");
+
+        let m2m_yaml = r#"cube:
+  name: BadRel
+  fact_table: sales.orders
+  grain: one row per order
+  measures: []
+  dimensions:
+    - name: Tag
+      table: sales.dim_tag
+      join:
+        fact_column: tag_id
+        dim_column: id
+        relationship: many_to_many
+"#;
+        let bad = validate_local_report("bad_rel.yaml", m2m_yaml, "");
+        assert_eq!(bad["ok"], false);
+        assert!(bad["checks"][1]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["message"]
+                .as_str()
+                .unwrap()
+                .contains("invalid relationship")));
     }
 
     #[test]

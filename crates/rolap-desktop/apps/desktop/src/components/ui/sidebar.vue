@@ -2,15 +2,16 @@
 import { ref, computed } from 'vue'
 import {
   LayoutDashboard, Database, FileText, Terminal, Server, Settings, RefreshCw,
-  Plus, Bug, GitBranch, List, PieChart, PanelLeftClose, PanelLeftOpen,
+  Plus, Bug, GitBranch, List, PieChart, PanelLeftClose, PanelLeftOpen, Sparkles,
 } from '@lucide/vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useConnectionsStore, type Connection } from '@/stores/connections'
 import { invoke } from '@/lib/tauri'
 import { toast } from 'vue-sonner'
 import SidebarFooter from '@/components/sidebar-footer.vue'
 
 const route = useRoute()
+const router = useRouter()
 const props = defineProps<{ collapsed?: boolean }>()
 const emit = defineEmits(['update:collapsed'])
 const connStore = useConnectionsStore()
@@ -56,11 +57,12 @@ const refreshConnections = () => {
 }
 
 const addConnection = () => {
-  window.location.hash = '#/connections'
+  void router.push('/connections/new')
 }
 
 const navItems = [
   { label: 'Dashboard', icon: LayoutDashboard, path: '/' },
+  { label: 'Setup Guide', icon: Sparkles, path: '/onboarding' },
   { label: 'Schema', icon: FileText, path: '/schema' },
   { label: 'Explorer', icon: GitBranch, path: '/explorer' },
   { label: 'Filter', icon: List, path: '/filter' },
@@ -71,7 +73,8 @@ const navItems = [
   { label: 'Settings', icon: Settings, path: '/settings' },
 ]
 
-const isActive = (path: string) => route.path.startsWith(path) && path !== '/'
+const isActive = (path: string) =>
+  path === '/' ? route.path === '/' : route.path === path || route.path.startsWith(`${path}/`)
 </script>
 
 <template>

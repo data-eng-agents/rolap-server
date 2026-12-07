@@ -40,3 +40,12 @@ test('quotes inside a value are doubled, so the CSV stays parseable', () => {
 test('null and empty string stay distinguishable in the export', () => {
   assert.equal(buildCsv([{ name: 'A' }], [[null], ['']]), '"A"\n"null"\n""')
 })
+
+test('neutralizes spreadsheet formula triggers while keeping negative numbers numeric', () => {
+  assert.equal(csvEscape('=SUM(A1:A5)'), '"\'=SUM(A1:A5)"')
+  assert.equal(csvEscape('+cmd|calc'), '"\'+cmd|calc"')
+  assert.equal(csvEscape('-10+20'), '"\'-10+20"')
+  assert.equal(csvEscape('@import'), '"\'@import"')
+  assert.equal(csvEscape(-42.5), '"-42.5"')
+})
+

@@ -83,8 +83,8 @@ fn backend_without_exact_distinct_falls_back_to_approx() {
 
 #[test]
 fn unknown_backend_is_an_error() {
-    // Doris arrives in Phase 4, not as a surprise string (SPEC §1.2).
-    let err = rolap_sql::compile(&distinct_count_plan(), "doris", &clickhouse_caps()).unwrap_err();
+    let err =
+        rolap_sql::compile(&distinct_count_plan(), "snowflake", &clickhouse_caps()).unwrap_err();
     assert!(matches!(err, rolap_sql::SqlError::UnknownBackend(_)));
 }
 

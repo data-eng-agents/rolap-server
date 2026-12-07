@@ -24,6 +24,7 @@ rolap-semantic = { path = "../rolap-semantic" }
 rolap-sql = { path = "../rolap-sql" }
 rolap-connector = { path = "../rolap-connector" }
 rolap-governor = { path = "../rolap-governor" }
+rolap-cache = { path = "../rolap-cache" }
 # Durable query log. `default-features = false` on purpose: this crate needs
 # the `QueryLogSink` trait and `QueryLogEntry`, not the embedded Turso store.
 # Leaving the default feature on would compile the C-backed driver into

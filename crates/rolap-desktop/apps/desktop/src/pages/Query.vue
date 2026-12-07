@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
-import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft, Table2, Code2 } from '@lucide/vue'
+import { useRoute, RouterLink } from 'vue-router'
+import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft, Table2, Code2, Sparkles } from '@lucide/vue'
 import { createColumnHelper, getCoreRowModel, useVueTable } from '@tanstack/vue-table'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useQueryTabsStore, type QueryTab } from '@/stores/queryTabs'
@@ -15,6 +15,7 @@ import { formatCell } from '@/lib/formatCell'
 import { computeColumnWidths } from '@/lib/computeColumnWidths'
 import type { CubeMeta } from '@/lib/mdxLanguage'
 import { decodePivotShareState, type PivotZoneConfig } from '@/lib/pivotMatrix'
+import { buildStarterQueriesForCube } from '@/lib/wizardFlows'
 import Editor from '@/components/QueryEditor.vue'
 import CubeExplorer from '@/components/CubeExplorer.vue'
 import PivotMatrix from '@/components/PivotMatrix.vue'
@@ -33,6 +34,7 @@ const semanticCubes = ref<CubeMeta[]>([])
 const showExplorer = ref(true)
 const consoleMode = ref<'console' | 'pivot'>('console')
 const initialPivotConfig = ref<PivotZoneConfig | null>(null)
+const initialPivotCube = ref<string | null>(null)
 const historySearch = ref('')
 const rightPane = ref<'history' | 'saved'>('history')
 const saveDialogOpen = ref(false)
@@ -69,6 +71,17 @@ FROM [Sales]`
 FROM [Sales]`
   }
 ]
+
+const activeCubeStarters = computed(() => {
+  if (semanticCubes.value.length === 0) return []
+  const target =
+    (initialPivotCube.value
+      ? semanticCubes.value.find(
+          (c) => c.name.toLowerCase() === initialPivotCube.value!.toLowerCase(),
+        )
+      : undefined) ?? semanticCubes.value[0]
+  return buildStarterQueriesForCube(target)
+})
 
 const filteredHistory = computed(() => {
   if (!historySearch.value) return store.history
@@ -544,6 +557,13 @@ const openPivotMdx = (payload: { cubeName: string; mdx: string }) => {
 async function hydratePivotFromRoute() {
   const reportId = typeof route.query.report === 'string' ? route.query.report.trim() : ''
   const encodedPivot = typeof route.query.pivot === 'string' ? route.query.pivot.trim() : ''
+  const requestedMode = typeof route.query.mode === 'string' ? route.query.mode.trim() : ''
+  const requestedCube = typeof route.query.cube === 'string' ? route.query.cube.trim() : ''
+
+  if (requestedCube) {
+    initialPivotCube.value = requestedCube
+  }
+
   if (reportId) {
     try {
       const rec = await invoke<{ config?: PivotZoneConfig }>('get_pivot_report', { id: reportId })
@@ -561,7 +581,11 @@ async function hydratePivotFromRoute() {
     if (decoded) {
       initialPivotConfig.value = decoded
       consoleMode.value = 'pivot'
+      return
     }
+  }
+  if (requestedMode === 'pivot') {
+    consoleMode.value = 'pivot'
   }
 }
 
@@ -733,6 +757,7 @@ onUnmounted(() => {
         v-if="consoleMode === 'pivot'"
         :cubes="semanticCubes"
         :initial-config="initialPivotConfig"
+        :initial-cube="initialPivotCube"
         @open-mdx="openPivotMdx"
       />
 
@@ -748,6 +773,36 @@ onUnmounted(() => {
         >
           <span class="mr-1 text-muted-foreground">Ex{{ i + 1 }}</span>{{ ex.name }}
         </button>
+      </div>
+
+      <!-- Contextual starter queries generated from loaded schema cube (or CTA to create a cube) -->
+      <div
+        v-if="activeCubeStarters.length > 0"
+        class="flex flex-shrink-0 flex-wrap items-center gap-1.5 border-b bg-surface-2/40 px-3 py-1.5 text-[11px]"
+      >
+        <span class="inline-flex items-center gap-1 font-medium text-fg-tertiary">
+          <Sparkles class="h-3 w-3 text-primary" />
+          Cube starters:
+        </span>
+        <button
+          v-for="starter in activeCubeStarters"
+          :key="starter.name"
+          type="button"
+          class="rounded border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+          :title="`Open starter query in a new tab: ${starter.name}`"
+          @click="loadExample(starter.mdx, starter.name)"
+        >
+          {{ starter.name }}
+        </button>
+      </div>
+      <div
+        v-else-if="semanticCubes.length === 0"
+        class="flex flex-shrink-0 items-center justify-between gap-2 border-b bg-surface-2/40 px-3 py-1.5 text-[11px] text-fg-tertiary"
+      >
+        <span>No semantic cubes loaded yet — create your first cube with the guided wizard.</span>
+        <RouterLink to="/cubes/new" class="font-medium text-primary hover:underline whitespace-nowrap">
+          Create Cube →
+        </RouterLink>
       </div>
 
       <!-- Editor -->

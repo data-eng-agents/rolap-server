@@ -183,11 +183,17 @@ fn check_config(cli: Cli) -> anyhow::Result<()> {
     // no credentials still starts (disabled, 503 on every route) and says so in
     // its log, which is more useful than an ExecStartPre that refuses with one
     // unexplained line.
-    if rolap_server::auth::configured().is_none() {
-        println!(
-            "warning: ROLAP_USERNAME and ROLAP_PASSWORD are not both set, so every \
-             route will answer 503"
-        );
+    match rolap_server::auth::AuthConfig::from_settings(&settings) {
+        Ok(cfg) if !cfg.has_credentials() => {
+            println!(
+                "warning: no server credentials configured (set ROLAP_USERNAME/ROLAP_PASSWORD, \
+                 ROLAP_USERS_JSON, ROLAP_JWT_SECRET, or [[users]]), so every route will answer 503"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            println!("warning: auth configuration error: {err}");
+        }
     }
 
     if problems.is_empty() {

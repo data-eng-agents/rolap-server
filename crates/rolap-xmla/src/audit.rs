@@ -162,6 +162,45 @@ pub async fn record(request: ExecuteAudit<'_>) {
     }
 }
 
+/// Record a successful `Execute` given explicit cube/sql/row_count (used by L3 cache hits and live runs).
+#[allow(clippy::too_many_arguments)]
+pub async fn record_success(
+    sink: &Arc<dyn QueryLogSink>,
+    user_id: Uuid,
+    tenant_id: Option<Uuid>,
+    backend: Option<String>,
+    request_id: Uuid,
+    cube: String,
+    mdx: &str,
+    compiled_sql: Option<String>,
+    started_at: DateTime<Utc>,
+    started: Instant,
+    row_count: usize,
+) {
+    let entry = QueryLogEntry {
+        request_id,
+        user_id,
+        tenant_id,
+        cube,
+        mdx_text: mdx.to_string(),
+        compiled_sql,
+        backend,
+        started_at,
+        duration_ms: Some(started.elapsed().as_millis() as i64),
+        row_count: Some(row_count as i64),
+        status: QueryStatus::Success,
+        error_message: None,
+    };
+    if let Err(err) = sink.record(&entry).await {
+        tracing::warn!(
+            target: "audit",
+            request_id = %entry.request_id,
+            %err,
+            "query_log write failed; the query result is unaffected"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

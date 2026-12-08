@@ -233,7 +233,7 @@ let cubesProvider: () => CubeMeta[] = () => []
  * autocompletion once per Monaco runtime.
  */
 export function registerMdxLanguage(
-  monacoApi: typeof import('monaco-editor'),
+  monacoApi: typeof import('monaco-editor/editor/editor.api'),
   getCubes: () => CubeMeta[],
 ): void {
   cubesProvider = getCubes

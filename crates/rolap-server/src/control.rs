@@ -24,11 +24,12 @@ use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use rolap_audit::{
     CentralAuditManager, EventDispatcher, EventFilter, EventStatus, EventType, QueryFilter,
-    QueryLogEntry, QueryStatus, SharedReportSink, StoredPivotReport, SystemEvent,
+    QueryStatus, SharedReportSink, StoredPivotReport, SystemEvent,
 };
 use rolap_cache::CacheManager;
 use rolap_semantic::rbac::UserPrincipal;
-use rolap_xmla::routes::{AppState, ExecutionPath};
+use rolap_xmla::routes::AppState;
+use rolap_xmla::runner::{QueryRequest, QueryRunner};
 use serde_json::{json, Value};
 
 use crate::auth::{self, AuthConfig, AuthOutcome};
@@ -187,14 +188,6 @@ pub fn router(state: ControlState) -> Router {
 /// `Result` itself ~128 bytes, which is needlessly expensive to move per call.
 type GateResult = Result<(), Box<Response>>;
 
-fn effective_auth(state: &ControlState) -> std::borrow::Cow<'_, AuthConfig> {
-    if state.auth.has_credentials() {
-        std::borrow::Cow::Borrowed(&state.auth)
-    } else {
-        std::borrow::Cow::Owned(AuthConfig::from_legacy(auth::configured()))
-    }
-}
-
 fn gate_principal(
     state: &ControlState,
     headers: &HeaderMap,
@@ -203,8 +196,7 @@ fn gate_principal(
     if let Some(axum::Extension(principal)) = principal_ext {
         return Ok(principal);
     }
-    let auth_cfg = effective_auth(state);
-    match auth_cfg.check_request(headers) {
+    match state.auth.check_request(headers) {
         Ok(principal) => Ok(principal),
         Err(other) => {
             let (status, body, challenge) = auth::rejection(&other);
@@ -263,10 +255,13 @@ pub fn catalog_for(app: &AppState) -> Arc<PhysicalCatalog> {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "foodmart".to_string()),
     };
-    Arc::new(
-        PhysicalCatalog::new(app.connector().clone(), default_db)
-            .with_allowed_datasources(allowed),
-    )
+    let mut catalog = PhysicalCatalog::new(app.connector().clone(), default_db)
+        .with_allowed_datasources(allowed);
+    for summary in &summaries {
+        let conn = app.connector_for_datasource(Some(&summary.name));
+        catalog = catalog.with_datasource_connector(summary.name.clone(), conn);
+    }
+    Arc::new(catalog)
 }
 
 /// `POST /schema/validate` — L3/L3b/L4 over unsaved editor content.
@@ -951,7 +946,9 @@ async fn list_datasources(State(state): State<ControlState>, headers: HeaderMap)
 fn is_safe_catalog_part(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && !s.starts_with('-')
         && !s.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
@@ -972,8 +969,19 @@ fn split_catalog_schema(raw: &str) -> Result<(Option<&str>, &str), String> {
     }
 }
 
-fn quote_ident_path(parts: &[&str]) -> String {
-    parts.join(".")
+fn quote_ident_part(engine: &str, part: &str) -> String {
+    match engine {
+        "starrocks" | "doris" => format!("`{}`", part.replace('`', "``")),
+        _ => format!("\"{}\"", part.replace('"', "\"\"")),
+    }
+}
+
+fn quote_ident_path(engine: &str, parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|p| quote_ident_part(engine, p))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn json_cell_to_string(v: &Value) -> String {
@@ -1026,12 +1034,15 @@ async fn list_catalog_tables(
 
     let sql = match engine.as_str() {
         "starrocks" | "doris" => match parsed_schema {
-            Some((Some(cat), sch)) if cat != "default_catalog" => format!(
-                "SELECT CONCAT('{cat}.', table_schema) AS schema_name, table_name, table_type, table_rows \
-                 FROM {cat}.information_schema.tables \
-                 WHERE table_schema = '{sch}' \
-                 ORDER BY table_schema, table_name LIMIT 500"
-            ),
+            Some((Some(cat), sch)) if cat != "default_catalog" => {
+                let quoted_cat = quote_ident_part(engine.as_str(), cat);
+                format!(
+                    "SELECT CONCAT('{cat}.', table_schema) AS schema_name, table_name, table_type, table_rows \
+                     FROM {quoted_cat}.information_schema.tables \
+                     WHERE table_schema = '{sch}' \
+                     ORDER BY table_schema, table_name LIMIT 500"
+                )
+            }
             Some((_, sch)) => format!(
                 "SELECT table_schema AS schema_name, table_name, table_type, table_rows \
                  FROM information_schema.tables \
@@ -1158,12 +1169,15 @@ async fn list_catalog_columns(
 
     let sql = match engine.as_str() {
         "starrocks" | "doris" => match cat_opt {
-            Some(cat) if cat != "default_catalog" => format!(
-                "SELECT column_name, data_type, is_nullable, column_key \
-                 FROM {cat}.information_schema.columns \
-                 WHERE table_schema = '{sch}' AND table_name = '{table_raw}' \
-                 ORDER BY ordinal_position"
-            ),
+            Some(cat) if cat != "default_catalog" => {
+                let quoted_cat = quote_ident_part(engine.as_str(), cat);
+                format!(
+                    "SELECT column_name, data_type, is_nullable, column_key \
+                     FROM {quoted_cat}.information_schema.columns \
+                     WHERE table_schema = '{sch}' AND table_name = '{table_raw}' \
+                     ORDER BY ordinal_position"
+                )
+            }
             _ => format!(
                 "SELECT column_name, data_type, is_nullable, column_key \
                  FROM information_schema.columns \
@@ -1271,22 +1285,27 @@ async fn preview_catalog_table(
         return bad_request(format!("invalid table identifier: '{table_raw}'"));
     }
 
-    let qualified = match cat_opt {
-        Some(cat) => quote_ident_path(&[cat, sch, table_raw]),
-        None => quote_ident_path(&[sch, table_raw]),
+    let connector = state.app.connector_for_datasource(datasource);
+    let engine = connector.name();
+    let qualified_sql = match cat_opt {
+        Some(cat) => quote_ident_path(engine, &[cat, sch, table_raw]),
+        None => quote_ident_path(engine, &[sch, table_raw]),
+    };
+    let display_name = match cat_opt {
+        Some(cat) => format!("{cat}.{sch}.{table_raw}"),
+        None => format!("{sch}.{table_raw}"),
     };
 
-    let connector = state.app.connector_for_datasource(datasource);
-    let sql = format!("SELECT * FROM {qualified} LIMIT {limit}");
+    let sql = format!("SELECT * FROM {qualified_sql} LIMIT {limit}");
     match connector.execute(&sql).await {
         Ok(batches) => {
             let (columns, rows) = batches_to_table(&batches, Some(limit));
             let row_count = rows.len();
             Json(json!({
-                "source": datasource.unwrap_or(connector.name()),
+                "source": datasource.unwrap_or(engine),
                 "schema": schema_raw.trim(),
                 "table": table_raw,
-                "full_name": qualified,
+                "full_name": display_name,
                 "columns": columns,
                 "rows": rows,
                 "row_count": row_count,
@@ -1295,7 +1314,7 @@ async fn preview_catalog_table(
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("failed to preview table {qualified}: {e}") })),
+            Json(json!({ "error": format!("failed to preview table {display_name}: {e}") })),
         )
             .into_response(),
     }
@@ -1823,16 +1842,10 @@ async fn execute_semantic_query(
         .map(str::trim)
         .filter(|r| !r.is_empty());
 
-    let request_id = uuid::Uuid::new_v4();
-    let query_id = request_id.to_string();
-    let started_at = Utc::now();
-    let started = Instant::now();
-
-    let (connector, exec_path) = state.app.resolve_execution_target(&model, Some(&cube_name));
-    let backend = match &exec_path {
-        Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
-        _ => connector.name().to_string(),
-    };
+    let runner = QueryRunner::new(&state.app);
+    let request_id = runner.request_id();
+    let query_id = runner.query_id();
+    let (_connector, backend) = runner.resolve_target(&model, Some(&cube_name));
 
     let session_map = BTreeMap::new();
     // Authorize BEFORE any L3 cache lookup (`ADR-0001`): unauthorized or
@@ -1850,18 +1863,7 @@ async fn execute_semantic_query(
     ) {
         Ok((_ir, scope)) => scope,
         Err(err) => {
-            rolap_xmla::audit::record(rolap_xmla::audit::ExecuteAudit {
-                sink: state.app.query_log(),
-                user_id: state.app.audit_user(),
-                tenant_id: state.app.audit_tenant(),
-                backend: Some(backend),
-                request_id,
-                mdx: &mdx,
-                started_at,
-                started,
-                outcome: Err(&err),
-            })
-            .await;
+            runner.record_error(Some(backend), &mdx, &err).await;
             return semantic_execute_error_response(&err, request_id, &query_id);
         }
     };
@@ -1875,20 +1877,15 @@ async fn execute_semantic_query(
     };
     if let Some(cached) = state.cache.get_result(&rkey) {
         if let Ok(table) = serde_json::from_str::<CachedSemanticTable>(&cached.cellset_xml) {
-            rolap_xmla::audit::record_success(
-                state.app.query_log(),
-                state.app.audit_user(),
-                state.app.audit_tenant(),
-                Some(backend.clone()),
-                request_id,
-                scope.cube_name.clone(),
-                &mdx,
-                table.sql.clone(),
-                started_at,
-                started,
-                table.row_count,
-            )
-            .await;
+            runner
+                .record_cache_hit(
+                    Some(backend.clone()),
+                    scope.cube_name.clone(),
+                    &mdx,
+                    table.sql.clone(),
+                    table.row_count,
+                )
+                .await;
             return render_semantic_table_response(
                 format,
                 request_id,
@@ -1905,49 +1902,26 @@ async fn execute_semantic_query(
         }
     }
 
-    let _in_flight_guard = state.app.in_flight().register_with_connector(
-        request_id,
-        cube_name.clone(),
-        Some(backend.clone()),
-        &mdx,
-        connector.clone(),
-    );
-
-    let outcome = rolap_xmla::execute::run_mdx_for_principal(
-        &model,
-        connector.as_ref(),
-        &mdx,
-        principal,
-        requested_role,
-        &session_map,
-        state.app.limits(),
-        &query_id,
-    )
-    .await;
-    drop(_in_flight_guard);
-
-    rolap_xmla::audit::record(rolap_xmla::audit::ExecuteAudit {
-        sink: state.app.query_log(),
-        user_id: state.app.audit_user(),
-        tenant_id: state.app.audit_tenant(),
-        backend: Some(backend.clone()),
-        request_id,
-        mdx: &mdx,
-        started_at,
-        started,
-        outcome: outcome.as_ref(),
-    })
-    .await;
-
-    match outcome {
-        Ok(result) => {
-            let (columns, rows) = batches_to_table(&result.batches, req.limit);
+    match runner
+        .run_mdx(QueryRequest {
+            model: &model,
+            catalog_name: &catalog_name,
+            cube_hint: Some(&cube_name),
+            mdx: &mdx,
+            principal,
+            requested_role,
+            session: &session_map,
+        })
+        .await
+    {
+        Ok(out) => {
+            let (columns, rows) = batches_to_table(&out.value.batches, req.limit);
             let row_count = rows.len();
             let table = CachedSemanticTable {
                 columns,
                 rows,
                 row_count,
-                sql: result.sql,
+                sql: out.value.sql,
             };
             if let Ok(encoded) = serde_json::to_string(&table) {
                 state.cache.put_result(
@@ -1961,11 +1935,11 @@ async fn execute_semantic_query(
             }
             render_semantic_table_response(
                 format,
-                request_id,
+                out.request_id,
                 &query_id,
                 &catalog_name,
                 &cube_name,
-                &backend,
+                &out.backend,
                 &mdx,
                 table.sql,
                 table.columns,
@@ -1973,7 +1947,7 @@ async fn execute_semantic_query(
                 table.row_count,
             )
         }
-        Err(err) => semantic_execute_error_response(&err, request_id, &query_id),
+        Err(err) => semantic_execute_error_response(&err.error, err.request_id, &query_id),
     }
 }
 
@@ -2212,77 +2186,25 @@ async fn execute_semantic_drillthrough(
         .map(str::trim)
         .filter(|r| !r.is_empty());
 
-    let request_id = uuid::Uuid::new_v4();
-    let query_id = request_id.to_string();
-    let started_at = Utc::now();
-    let started = Instant::now();
-
-    let (connector, exec_path) = state.app.resolve_execution_target(&model, Some(&cube_name));
-    let backend = match &exec_path {
-        Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
-        _ => connector.name().to_string(),
-    };
-
-    let _in_flight_guard = state.app.in_flight().register_with_connector(
-        request_id,
-        cube_name.clone(),
-        Some(backend.clone()),
-        &mdx,
-        connector.clone(),
-    );
-
     let session_map = BTreeMap::new();
-    let outcome = rolap_xmla::execute::run_drillthrough_for_principal(
-        &model,
-        connector.as_ref(),
-        &mdx,
-        principal,
-        requested_role,
-        &session_map,
-        state.app.limits(),
-        &query_id,
-    )
-    .await;
-    drop(_in_flight_guard);
-
-    let duration_ms = started.elapsed().as_millis() as i64;
-    let audit_entry = match &outcome {
-        Ok(tab) => QueryLogEntry {
-            request_id,
-            user_id: state.app.audit_user(),
-            tenant_id: state.app.audit_tenant(),
-            cube: tab.cube.clone(),
-            mdx_text: mdx.clone(),
-            compiled_sql: tab.sql.clone(),
-            backend: Some(backend.clone()),
-            started_at,
-            duration_ms: Some(duration_ms),
-            row_count: Some(tab.row_count as i64),
-            status: QueryStatus::Success,
-            error_message: None,
-        },
-        Err(err) => QueryLogEntry {
-            request_id,
-            user_id: state.app.audit_user(),
-            tenant_id: state.app.audit_tenant(),
-            cube: cube_name.clone(),
-            mdx_text: mdx.clone(),
-            compiled_sql: None,
-            backend: Some(backend.clone()),
-            started_at,
-            duration_ms: Some(duration_ms),
-            row_count: None,
-            status: match err {
-                rolap_xmla::execute::ExecuteError::Governance(_) => QueryStatus::GovernorRejected,
-                _ => QueryStatus::Error,
-            },
-            error_message: Some(err.to_string()),
-        },
-    };
-    let _ = state.app.query_log().record(&audit_entry).await;
+    let outcome = QueryRunner::new(&state.app)
+        .run_drillthrough(QueryRequest {
+            model: &model,
+            catalog_name: &catalog_name,
+            cube_hint: Some(&cube_name),
+            mdx: &mdx,
+            principal,
+            requested_role,
+            session: &session_map,
+        })
+        .await;
 
     match outcome {
-        Ok(tab) => {
+        Ok(out) => {
+            let request_id = out.request_id;
+            let query_id = request_id.to_string();
+            let backend = out.backend;
+            let tab = out.value;
             state
                 .dispatcher
                 .dispatch_and_persist(
@@ -2317,6 +2239,8 @@ async fn execute_semantic_drillthrough(
             resp
         }
         Err(err) => {
+            let request_id = err.request_id;
+            let query_id = request_id.to_string();
             state
                 .dispatcher
                 .dispatch_and_persist(
@@ -2324,10 +2248,10 @@ async fn execute_semantic_drillthrough(
                         .actor("control_plane")
                         .target(format!("{catalog_name}.{cube_name}"))
                         .request_id(request_id)
-                        .detail(err.to_string()),
+                        .detail(err.error.to_string()),
                 )
                 .await;
-            let status = match &err {
+            let status = match &err.error {
                 rolap_xmla::execute::ExecuteError::Parse(_)
                 | rolap_xmla::execute::ExecuteError::Resolve(_)
                 | rolap_xmla::execute::ExecuteError::Lower(_)
@@ -2341,7 +2265,7 @@ async fn execute_semantic_drillthrough(
             let mut resp = (
                 status,
                 Json(json!({
-                    "error": err.to_string(),
+                    "error": err.error.to_string(),
                     "request_id": query_id,
                 })),
             )

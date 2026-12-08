@@ -5,8 +5,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{
+    ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array, StringArray,
+    TimestampMicrosecondArray,
+};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 
@@ -304,12 +307,36 @@ fn build_batch(cols: &[(String, String)], rows: &[Vec<Value>]) -> Result<Vec<Rec
                 .map(|r| r.get(col_idx).and_then(json_to_i64))
                 .collect();
             (DataType::Int64, Arc::new(Int64Array::from(vals)))
+        } else if let Some((precision, scale)) = parse_decimal_type(typ, rows, col_idx) {
+            let vals: Vec<Option<i128>> = rows
+                .iter()
+                .map(|r| r.get(col_idx).and_then(|v| json_to_decimal128(v, scale)))
+                .collect();
+            let arr = Decimal128Array::from(vals)
+                .with_precision_and_scale(precision, scale)
+                .map_err(|e| Error::Execution(format!("arrow decimal array ({name}): {e}")))?;
+            (DataType::Decimal128(precision, scale), Arc::new(arr))
         } else if is_float_type(typ) {
             let vals: Vec<Option<f64>> = rows
                 .iter()
                 .map(|r| r.get(col_idx).and_then(json_to_f64))
                 .collect();
             (DataType::Float64, Arc::new(Float64Array::from(vals)))
+        } else if is_date_type(typ) {
+            let vals: Vec<Option<i32>> = rows
+                .iter()
+                .map(|r| r.get(col_idx).and_then(json_to_date32))
+                .collect();
+            (DataType::Date32, Arc::new(Date32Array::from(vals)))
+        } else if is_timestamp_type(typ) {
+            let vals: Vec<Option<i64>> = rows
+                .iter()
+                .map(|r| r.get(col_idx).and_then(json_to_timestamp_micros))
+                .collect();
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                Arc::new(TimestampMicrosecondArray::from(vals)),
+            )
         } else if is_bool_type(typ) {
             let vals: Vec<Option<bool>> = rows
                 .iter()
@@ -340,9 +367,75 @@ fn is_int_type(typ: &str) -> bool {
     )
 }
 
+fn parse_decimal_type(typ: &str, rows: &[Vec<Value>], col_idx: usize) -> Option<(u8, i8)> {
+    let base = typ.split('(').next().unwrap_or(typ).trim();
+    let is_decimal = base == "DECIMAL"
+        || base == "NUMERIC"
+        || base == "DECIMALV2"
+        || base == "DECIMALV3"
+        || base == "DECIMAL32"
+        || base == "DECIMAL64"
+        || base == "DECIMAL128";
+    if !is_decimal {
+        return None;
+    }
+
+    if let (Some(open), Some(close)) = (typ.find('('), typ.rfind(')')) {
+        if close > open {
+            let inner = &typ[open + 1..close];
+            let mut parts = inner.split(',').map(|p| p.trim());
+            if let Some(p_str) = parts.next() {
+                if let Ok(raw_p) = p_str.parse::<i32>() {
+                    let precision = raw_p.clamp(1, 38) as u8;
+                    let raw_s = parts
+                        .next()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    let scale = raw_s.clamp(0, precision as i32) as i8;
+                    return Some((precision, scale));
+                }
+            }
+        }
+    }
+
+    // Bare DECIMAL/NUMERIC without parameters: infer max fractional digits from rows.
+    let mut max_frac = 0usize;
+    for row in rows {
+        if let Some(val) = row.get(col_idx) {
+            let text = match val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            let mantissa = text.split(['e', 'E']).next().unwrap_or("");
+            if let Some(dot) = mantissa.find('.') {
+                let frac = mantissa[dot + 1..].trim_end_matches('0');
+                max_frac = max_frac.max(frac.len());
+            }
+        }
+    }
+    let scale = max_frac.min(18) as i8;
+    Some((38, scale))
+}
+
 fn is_float_type(typ: &str) -> bool {
-    typ.starts_with("DECIMAL")
-        || matches!(typ, "FLOAT" | "DOUBLE" | "FLOAT64" | "NUMERIC" | "REAL")
+    matches!(
+        typ,
+        "FLOAT" | "DOUBLE" | "FLOAT32" | "FLOAT64" | "REAL" | "BINARY_FLOAT" | "BINARY_DOUBLE"
+    )
+}
+
+fn is_date_type(typ: &str) -> bool {
+    let base = typ.split('(').next().unwrap_or(typ).trim();
+    matches!(base, "DATE" | "DATEV2")
+}
+
+fn is_timestamp_type(typ: &str) -> bool {
+    let base = typ.split('(').next().unwrap_or(typ).trim();
+    matches!(
+        base,
+        "DATETIME" | "DATETIMEV2" | "DATETIME2" | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMPTZ"
+    )
 }
 
 fn is_bool_type(typ: &str) -> bool {
@@ -356,6 +449,214 @@ fn json_to_i64(v: &Value) -> Option<i64> {
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
+}
+
+fn json_to_decimal128(v: &Value, scale: i8) -> Option<i128> {
+    match v {
+        Value::Null => None,
+        Value::String(s) => parse_decimal_str_i128(s, scale),
+        Value::Number(n) => parse_decimal_str_i128(&n.to_string(), scale),
+        _ => None,
+    }
+}
+
+fn parse_decimal_str_i128(raw: &str, scale: i8) -> Option<i128> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (neg, unsigned) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    let (mantissa, exp) = if let Some(pos) = unsigned.find(['e', 'E']) {
+        let e = unsigned[pos + 1..].parse::<i32>().ok()?;
+        (&unsigned[..pos], e)
+    } else {
+        (unsigned, 0)
+    };
+    let mut parts = mantissa.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next().unwrap_or("");
+    if parts.next().is_some() {
+        return None;
+    }
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let digits = format!("{int_part}{frac_part}");
+    let cur_frac = (frac_part.len() as i32).checked_sub(exp)?;
+    let shift = (scale as i32).checked_sub(cur_frac)?;
+
+    let mag: u128 = if shift >= 0 {
+        let base: u128 = digits.parse().ok()?;
+        let factor = 10_u128.checked_pow(shift as u32)?;
+        base.checked_mul(factor)?
+    } else {
+        let drop = (-shift) as usize;
+        if drop > digits.len() {
+            0
+        } else if drop == digits.len() {
+            let round_up = digits.as_bytes().first().is_some_and(|&b| b >= b'5');
+            u128::from(round_up)
+        } else {
+            let keep = digits.len() - drop;
+            let mut base: u128 = digits[..keep].parse().ok()?;
+            if digits.as_bytes().get(keep).is_some_and(|&b| b >= b'5') {
+                base = base.checked_add(1)?;
+            }
+            base
+        }
+    };
+
+    if neg {
+        if mag == 0 {
+            Some(0)
+        } else if mag == (i128::MAX as u128) + 1 {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i128::try_from(mag).ok()
+    }
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Exact Gregorian calendar date -> UNIX days since `1970-01-01` (Howard Hinnant algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i32> {
+    if !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return None;
+    }
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m_i = m as i64;
+    let doy = (153 * (m_i + if m_i > 2 { -3 } else { 9 }) + 2) / 5 + (d as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    i32::try_from(days).ok()
+}
+
+fn parse_ymd_prefix(s: &str) -> Option<(i32, &str)> {
+    let s = s.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let days = days_from_civil(year, month, day)?;
+    Some((days, &s[10..]))
+}
+
+fn json_to_date32(v: &Value) -> Option<i32> {
+    match v {
+        Value::Null => None,
+        Value::Number(n) => n.as_i64().and_then(|d| i32::try_from(d).ok()),
+        Value::String(s) => parse_ymd_prefix(s).map(|(days, _)| days),
+        _ => None,
+    }
+}
+
+fn json_to_timestamp_micros(v: &Value) -> Option<i64> {
+    match v {
+        Value::Null => None,
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => parse_timestamp_str_micros(s),
+        _ => None,
+    }
+}
+
+fn parse_timestamp_str_micros(raw: &str) -> Option<i64> {
+    let (days, rest) = parse_ymd_prefix(raw)?;
+    let mut tail = rest.trim_start();
+    if tail.is_empty() {
+        return (days as i64).checked_mul(86_400_000_000);
+    }
+    if tail.starts_with(['T', 't']) {
+        tail = &tail[1..];
+    }
+
+    // Separate optional trailing Z or +HH:MM / -HH:MM offset from time-of-day.
+    let (tod_part, tz_offset_secs) = if let Some(prefix) = tail.strip_suffix(['Z', 'z']) {
+        (prefix, 0_i64)
+    } else if let Some(sign_idx) = tail.rfind(['+', '-']) {
+        let tz_str = &tail[sign_idx..];
+        let sign = if tz_str.starts_with('-') { -1_i64 } else { 1_i64 };
+        let digits: String = tz_str[1..].chars().filter(|c| *c != ':').collect();
+        if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let tz_h: i64 = digits[0..2].parse().ok()?;
+            let tz_m: i64 = digits[2..4].parse().ok()?;
+            if tz_h > 23 || tz_m > 59 {
+                return None;
+            }
+            (&tail[..sign_idx], sign * (tz_h * 3600 + tz_m * 60))
+        } else {
+            return None;
+        }
+    } else {
+        (tail, 0_i64)
+    };
+
+    let (hms, frac) = match tod_part.split_once('.') {
+        Some((l, r)) => (l, Some(r)),
+        None => (tod_part, None),
+    };
+    let mut parts = hms.split(':');
+    let hh: i64 = parts.next()?.parse().ok()?;
+    let mm: i64 = parts.next()?.parse().ok()?;
+    let ss: i64 = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() || !(0..24).contains(&hh) || !(0..60).contains(&mm) || !(0..60).contains(&ss) {
+        return None;
+    }
+
+    let micros: i64 = if let Some(frac_str) = frac {
+        if frac_str.is_empty() || !frac_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut padded = [b'0'; 6];
+        for (dst, src) in padded.iter_mut().zip(frac_str.bytes().take(6)) {
+            *dst = src;
+        }
+        std::str::from_utf8(&padded).ok()?.parse::<i64>().ok()?
+    } else {
+        0
+    };
+
+    let day_secs = (days as i64).checked_mul(86_400)?;
+    let tod_secs = hh * 3600 + mm * 60 + ss;
+    let utc_secs = day_secs.checked_add(tod_secs)?.checked_sub(tz_offset_secs)?;
+    utc_secs.checked_mul(1_000_000)?.checked_add(micros)
 }
 
 fn json_to_f64(v: &Value) -> Option<f64> {
@@ -505,5 +806,82 @@ mod tests {
             .unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    #[test]
+    fn preserves_exact_decimal128_date32_and_timestamp_types() {
+        let body = r#"{
+            "code": 0,
+            "msg": "success",
+            "data": {
+                "meta": [
+                    {"name": "exact_amount", "type": "DECIMALV3(18, 4)"},
+                    {"name": "bare_numeric", "type": "NUMERIC"},
+                    {"name": "order_date", "type": "DATE"},
+                    {"name": "event_ts", "type": "DATETIME(6)"}
+                ],
+                "data": [
+                    ["12345678901234.5678", "42.125", "2024-02-29", "2024-02-29 13:45:09.123456"],
+                    ["-0.0005", null, "1970-01-01", "1970-01-01T00:00:01Z"],
+                    [null, "1e-2", "1969-12-31", "2024-03-01T02:00:00+02:00"]
+                ]
+            }
+        }"#;
+
+        let batches = decode_response_to_batches(HttpEngine::Doris, body).unwrap();
+        assert_eq!(batches.len(), 1);
+        let b = &batches[0];
+        assert_eq!(b.num_rows(), 3);
+
+        // Exact 18-digit DECIMALV3(18, 4): impossible to represent without loss in f64.
+        assert_eq!(
+            b.schema().field(0).data_type(),
+            &DataType::Decimal128(18, 4)
+        );
+        let dec = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(dec.value(0), 123_456_789_012_345_678_i128);
+        assert_eq!(dec.value(1), -5_i128);
+        assert!(arrow::array::Array::is_null(dec, 2));
+
+        // Bare NUMERIC infers max fractional scale across non-null cells (scale 3 -> 42.125 = 42125, 1e-2 = 10).
+        assert_eq!(
+            b.schema().field(1).data_type(),
+            &DataType::Decimal128(38, 3)
+        );
+        let bare = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(bare.value(0), 42_125);
+        assert!(arrow::array::Array::is_null(bare, 1));
+        assert_eq!(bare.value(2), 10);
+
+        // Date32 (leap day 2024-02-29 = 19782, epoch = 0, day before epoch = -1).
+        assert_eq!(b.schema().field(2).data_type(), &DataType::Date32);
+        let dates = b.column(2).as_any().downcast_ref::<Date32Array>().unwrap();
+        assert_eq!(dates.value(0), 19_782);
+        assert_eq!(dates.value(1), 0);
+        assert_eq!(dates.value(2), -1);
+
+        // Timestamp(Microsecond, None) with fractional micros & timezone normalization.
+        assert_eq!(
+            b.schema().field(3).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+        let ts = b
+            .column(3)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        let expected_r0 = (19_782_i64 * 86_400 + 13 * 3600 + 45 * 60 + 9) * 1_000_000 + 123_456;
+        assert_eq!(ts.value(0), expected_r0);
+        assert_eq!(ts.value(1), 1_000_000);
+        // 2024-03-01 (day 19783) at 02:00:00+02:00 normalizes to 2024-03-01T00:00:00Z.
+        assert_eq!(ts.value(2), 19_783_i64 * 86_400 * 1_000_000);
     }
 }

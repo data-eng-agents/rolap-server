@@ -1,6 +1,5 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
-import { dispatchClientEvent, clientEventDispatcher } from './eventDispatcher.ts'
-import { workspaceEvents } from './events.ts'
+import { clientEventDispatcher } from './events.ts'
 import { formatLogForBridge, logger } from './logger.ts'
 
 export const TAURI_UNAVAILABLE_MESSAGE =
@@ -37,8 +36,9 @@ logger.setHostSink((record) => {
  * A single entry point for Tauri calls, so no failure is ever visible only as a
  * toast.
  *
- * On rejection the error is forwarded to both the `ClientEventDispatcher`,
- * `StructuredLogger`, and the `log_frontend_event` command (`app.log.*`).
+ * On rejection, `logger.trackError` records the structured error once, emits
+ * `app:error` on `workspaceEvents` (which mirrors into `clientEventDispatcher`),
+ * and `log_frontend_event` persists the failure to `app.log.*` before rethrowing.
  */
 export async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauriRuntime()) {
@@ -50,24 +50,7 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
     const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
     logger.trackError(command, err, {
       module: 'ipc',
-      skipBus: true,
       skipHostSink: true,
-    })
-    workspaceEvents.emit(
-      'app:error',
-      {
-        context: command,
-        message,
-        stack: (err as Error)?.stack ?? null,
-      },
-      { source: 'ipc', skipClientDispatcher: true },
-    )
-    dispatchClientEvent({
-      eventType: 'ipc_error',
-      status: 'error',
-      category: 'ipc',
-      target: command,
-      detail: message,
     })
     if (isTauriRuntime()) {
       try {
@@ -89,24 +72,7 @@ export function reportFrontendError(context: string, err: unknown): void {
   const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
   logger.trackError(context, err, {
     module: 'frontend',
-    skipBus: true,
     skipHostSink: true,
-  })
-  workspaceEvents.emit(
-    'app:error',
-    {
-      context,
-      message,
-      stack: (err as Error)?.stack ?? null,
-    },
-    { source: 'frontend', skipClientDispatcher: true },
-  )
-  dispatchClientEvent({
-    eventType: 'frontend_error',
-    status: 'error',
-    category: 'ui',
-    target: context,
-    detail: message,
   })
   if (!isTauriRuntime()) return
   void tauriInvoke('log_frontend_event', {

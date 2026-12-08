@@ -70,13 +70,18 @@ export const useConnectionsStore = defineStore('connections', () => {
   }
 
   /** Create or update, depending on whether `previousName` matches an entry. */
-  const save = async (draft: ConnectionDraft, previousName?: string) => {
+  const save = async (
+    draft: ConnectionDraft,
+    previousName?: string,
+    allowConfigStorage?: boolean,
+  ) => {
     const editing = previousName !== undefined
     const database = toWire(draft)
+    const extra = allowConfigStorage ? { allowConfigStorage: true } : {}
     if (editing) {
-      await invoke('update_database', { previousName, database })
+      await invoke('update_database', { previousName, database, ...extra })
     } else {
-      await invoke('add_database', { database })
+      await invoke('add_database', { database, ...extra })
     }
     emitWorkspaceEvent(
       'connection:saved',

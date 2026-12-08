@@ -13,15 +13,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
-use chrono::Utc;
-use rolap_audit::{
-    EventDispatcher, EventStatus, EventType, QueryLogEntry, QueryStatus, SystemEvent,
-};
+use rolap_audit::{EventDispatcher, EventStatus, EventType, SystemEvent};
 use rolap_semantic::rbac::UserPrincipal;
 use rolap_xmla::execute::{self, ExecuteError};
-use rolap_xmla::routes::{AppState, ExecutionPath};
+use rolap_xmla::routes::AppState;
+use rolap_xmla::runner::{QueryRequest, QueryRunner};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -501,59 +498,30 @@ impl McpServer {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let request_id = Uuid::new_v4();
-        let query_id = request_id.to_string();
-        let started_at = Utc::now();
-        let started = Instant::now();
-
-        let (connector, exec_path) = self.app.resolve_execution_target(&model, Some(&cube_name));
-        let backend = match &exec_path {
-            Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
-            _ => connector.name().to_string(),
-        };
-
-        let _guard = self.app.in_flight().register_with_connector(
-            request_id,
-            cube_name.clone(),
-            Some(backend.clone()),
-            &mdx,
-            connector.clone(),
-        );
         let session = BTreeMap::new();
-        let outcome = execute::run_mdx_for_principal(
-            &model,
-            connector.as_ref(),
-            &mdx,
-            principal,
-            requested_role,
-            &session,
-            self.app.limits(),
-            &query_id,
-        )
-        .await;
-        drop(_guard);
-
-        rolap_xmla::audit::record(rolap_xmla::audit::ExecuteAudit {
-            sink: self.app.query_log(),
-            user_id: self.app.audit_user(),
-            tenant_id: self.app.audit_tenant(),
-            backend: Some(backend.clone()),
-            request_id,
-            mdx: &mdx,
-            started_at,
-            started,
-            outcome: outcome.as_ref(),
-        })
-        .await;
+        let outcome = QueryRunner::new(&self.app)
+            .run_mdx(QueryRequest {
+                model: &model,
+                catalog_name: &catalog_name,
+                cube_hint: Some(&cube_name),
+                mdx: &mdx,
+                principal,
+                requested_role,
+                session: &session,
+            })
+            .await;
 
         let max_rows = parsed.max_rows.unwrap_or(500).clamp(1, 5_000);
         match outcome {
-            Ok(res) => {
+            Ok(out) => {
+                let request_id = out.request_id;
+                let query_id = request_id.to_string();
+                let backend = out.backend;
                 let tabular = execute::batches_to_tabular(
                     cube_name.clone(),
-                    &res.batches,
+                    &out.value.batches,
                     Some(max_rows),
-                    res.sql,
+                    out.value.sql,
                 );
                 self.dispatch_event(
                     &principal.username,
@@ -581,17 +549,17 @@ impl McpServer {
                 )
             }
             Err(err) => {
-                let msg = sanitize_execute_error(&err);
+                let msg = sanitize_execute_error(&err.error);
                 self.dispatch_event(
                     &principal.username,
                     "query_cube",
                     format!("{catalog_name}.{cube_name}"),
                     EventStatus::Error,
-                    Some(request_id),
+                    Some(err.request_id),
                     &msg,
                 )
                 .await;
-                let code = match err {
+                let code = match err.error {
                     ExecuteError::Parse(_)
                     | ExecuteError::Resolve(_)
                     | ExecuteError::Lower(_)
@@ -641,76 +609,25 @@ impl McpServer {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let request_id = Uuid::new_v4();
-        let query_id = request_id.to_string();
-        let started_at = Utc::now();
-        let started = Instant::now();
-
-        let (connector, exec_path) = self.app.resolve_execution_target(&model, Some(&cube_name));
-        let backend = match &exec_path {
-            Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
-            _ => connector.name().to_string(),
-        };
-
-        let _guard = self.app.in_flight().register_with_connector(
-            request_id,
-            cube_name.clone(),
-            Some(backend.clone()),
-            &mdx,
-            connector.clone(),
-        );
         let session = BTreeMap::new();
-        let outcome = execute::run_drillthrough_for_principal(
-            &model,
-            connector.as_ref(),
-            &mdx,
-            principal,
-            requested_role,
-            &session,
-            self.app.limits(),
-            &query_id,
-        )
-        .await;
-        drop(_guard);
-
-        let duration_ms = started.elapsed().as_millis() as i64;
-        let audit_entry = match &outcome {
-            Ok(tab) => QueryLogEntry {
-                request_id,
-                user_id: self.app.audit_user(),
-                tenant_id: self.app.audit_tenant(),
-                cube: tab.cube.clone(),
-                mdx_text: mdx.clone(),
-                compiled_sql: tab.sql.clone(),
-                backend: Some(backend.clone()),
-                started_at,
-                duration_ms: Some(duration_ms),
-                row_count: Some(tab.row_count as i64),
-                status: QueryStatus::Success,
-                error_message: None,
-            },
-            Err(err) => QueryLogEntry {
-                request_id,
-                user_id: self.app.audit_user(),
-                tenant_id: self.app.audit_tenant(),
-                cube: cube_name.clone(),
-                mdx_text: mdx.clone(),
-                compiled_sql: None,
-                backend: Some(backend.clone()),
-                started_at,
-                duration_ms: Some(duration_ms),
-                row_count: None,
-                status: match err {
-                    ExecuteError::Governance(_) => QueryStatus::GovernorRejected,
-                    _ => QueryStatus::Error,
-                },
-                error_message: Some(err.to_string()),
-            },
-        };
-        let _ = self.app.query_log().record(&audit_entry).await;
+        let outcome = QueryRunner::new(&self.app)
+            .run_drillthrough(QueryRequest {
+                model: &model,
+                catalog_name: &catalog_name,
+                cube_hint: Some(&cube_name),
+                mdx: &mdx,
+                principal,
+                requested_role,
+                session: &session,
+            })
+            .await;
 
         match outcome {
-            Ok(tab) => {
+            Ok(out) => {
+                let request_id = out.request_id;
+                let query_id = request_id.to_string();
+                let backend = out.backend;
+                let tab = out.value;
                 self.dispatch_event(
                     &principal.username,
                     "drillthrough_cube",
@@ -738,17 +655,17 @@ impl McpServer {
                 )
             }
             Err(err) => {
-                let msg = sanitize_execute_error(&err);
+                let msg = sanitize_execute_error(&err.error);
                 self.dispatch_event(
                     &principal.username,
                     "drillthrough_cube",
                     format!("{catalog_name}.{cube_name}"),
                     EventStatus::Error,
-                    Some(request_id),
+                    Some(err.request_id),
                     &msg,
                 )
                 .await;
-                let code = match err {
+                let code = match err.error {
                     ExecuteError::Parse(_)
                     | ExecuteError::Resolve(_)
                     | ExecuteError::Lower(_)

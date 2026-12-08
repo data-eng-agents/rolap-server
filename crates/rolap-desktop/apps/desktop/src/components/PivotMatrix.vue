@@ -28,7 +28,7 @@ import {
   type PivotFilterSpec,
   type PivotZoneConfig,
 } from '@/lib/pivotMatrix'
-import { dispatchClientEvent } from '@/lib/eventDispatcher'
+import { emitWorkspaceEvent } from '@/lib/events'
 import { invoke } from '@/lib/tauri'
 import { useToast } from '@/composables/useToast'
 import { useLogger } from '@/composables/useLogger'
@@ -386,24 +386,29 @@ async function openDrillthroughCell(rowIdx: number, colIdx: number) {
     drillthrough.value.rowCount = res.row_count ?? res.rows?.length ?? 0
     drillthrough.value.truncated = Boolean(res.truncated)
 
-    dispatchClientEvent({
-      eventType: 'drillthrough_executed',
-      category: 'pivot',
-      status: 'ok',
-      target: currentConfig.value.cube,
-      requestId: res.request_id ?? null,
-      detail: `rows=${drillthrough.value.rowCount} coords=${coords.join(', ')}`,
-    })
+    emitWorkspaceEvent(
+      'pivot:drillthrough',
+      {
+        cube: currentConfig.value.cube,
+        rowCount: drillthrough.value.rowCount,
+        coordinates: coords,
+        requestId: res.request_id ?? null,
+      },
+      { source: 'pivot', requestId: res.request_id ?? null },
+    )
   } catch (e: unknown) {
     const msg = typeof e === 'string' && e ? e : (e as { message?: string })?.message || 'Drillthrough failed'
     drillthrough.value.error = msg
-    dispatchClientEvent({
-      eventType: 'drillthrough_executed',
-      category: 'pivot',
-      status: 'error',
-      target: currentConfig.value.cube,
-      detail: msg,
-    })
+    emitWorkspaceEvent(
+      'pivot:drillthrough',
+      {
+        cube: currentConfig.value.cube,
+        rowCount: 0,
+        coordinates: coords,
+        error: msg,
+      },
+      { source: 'pivot' },
+    )
   } finally {
     drillthrough.value.loading = false
   }
@@ -429,13 +434,15 @@ function exportXlsx() {
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     `${currentConfig.value.cube.toLowerCase()}-pivot.xlsx`,
   )
-  dispatchClientEvent({
-    eventType: 'pivot_report_exported',
-    category: 'pivot',
-    status: 'ok',
-    target: currentConfig.value.cube,
-    detail: `format=xlsx rows=${matrix.value.rowHeaders.length} cols=${matrix.value.colHeaders.length}`,
-  })
+  emitWorkspaceEvent(
+    'pivot:exported',
+    {
+      cube: currentConfig.value.cube,
+      format: 'xlsx',
+      rowCount: matrix.value.rowHeaders.length,
+    },
+    { source: 'pivot' },
+  )
   toast.success('Exported .xlsx workbook')
 }
 
@@ -452,13 +459,14 @@ function exportOdc() {
     title: `${activeCatalog} - ${currentConfig.value.cube}`,
   })
   triggerDownload(odc, 'text/x-ms-odc', `${currentConfig.value.cube.toLowerCase()}.odc`)
-  dispatchClientEvent({
-    eventType: 'pivot_report_exported',
-    category: 'pivot',
-    status: 'ok',
-    target: currentConfig.value.cube,
-    detail: `format=odc server=${serverUrl.value}`,
-  })
+  emitWorkspaceEvent(
+    'pivot:exported',
+    {
+      cube: currentConfig.value.cube,
+      format: 'odc',
+    },
+    { source: 'pivot' },
+  )
   toast.success('Downloaded Excel .odc connection')
 }
 
@@ -466,13 +474,15 @@ function exportCsv() {
   if (!matrix.value) return
   const csv = buildPivotCsv(matrix.value)
   triggerDownload(csv, 'text/csv;charset=utf-8', `${currentConfig.value.cube.toLowerCase()}-pivot.csv`)
-  dispatchClientEvent({
-    eventType: 'pivot_report_exported',
-    category: 'pivot',
-    status: 'ok',
-    target: currentConfig.value.cube,
-    detail: `format=csv rows=${matrix.value.rowHeaders.length}`,
-  })
+  emitWorkspaceEvent(
+    'pivot:exported',
+    {
+      cube: currentConfig.value.cube,
+      format: 'csv',
+      rowCount: matrix.value.rowHeaders.length,
+    },
+    { source: 'pivot' },
+  )
   toast.success('Exported CSV')
 }
 
@@ -504,13 +514,15 @@ async function createShareLink() {
     // URL banner remains copyable even if clipboard permission is restricted.
   }
 
-  dispatchClientEvent({
-    eventType: 'pivot_report_shared',
-    category: 'pivot',
-    status: 'ok',
-    target: reportId ? `${currentConfig.value.cube}:${reportId}` : currentConfig.value.cube,
-    detail: `name=${title} mode=${reportId ? 'server+state' : 'state-only'}`,
-  })
+  emitWorkspaceEvent(
+    'pivot:shared',
+    {
+      cube: currentConfig.value.cube,
+      reportId: reportId ?? 'state-only',
+      url: link,
+    },
+    { source: 'pivot' },
+  )
   toast.success('Share link generated (query layout only — RLS enforced on open)')
 }
 

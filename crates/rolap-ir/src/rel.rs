@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 pub enum JoinKind {
     Inner,
     Left,
+    /// Left outer join whose equality keys treat `(NULL, NULL)` as matching
+    /// (used when aligning multi-measure CTEs on nullable dimension keys).
+    LeftNullSafe,
 }
 
 /// A physical relational plan node (SPEC §1.1 item 1).
@@ -392,6 +395,7 @@ fn render_node(node: &RelNode, depth: usize) -> String {
             let kind_str = match kind {
                 JoinKind::Inner => "Inner",
                 JoinKind::Left => "Left",
+                JoinKind::LeftNullSafe => "LeftNullSafe",
             };
             format!(
                 "{pad}{kind_str} Join on {k}\n{}{}",

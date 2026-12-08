@@ -848,9 +848,8 @@ async fn execute_handler(
 ) -> Response<Body> {
     let statement = extract_tag(&body, "Statement").unwrap_or_default();
     let session_map = std::collections::BTreeMap::new();
-    let request_id = uuid::Uuid::new_v4();
-    let started_at = chrono::Utc::now();
-    let started = Instant::now();
+    let runner = crate::runner::QueryRunner::new(&state);
+    let request_id = runner.request_id();
 
     let requested_role = role_from_request(&body);
     let effective_principal = resolve_effective_principal(
@@ -877,18 +876,7 @@ async fn execute_handler(
         None => {
             let requested = catalog_prop.unwrap_or_default();
             let err = execute::ExecuteError::Resolve(format!("unknown catalog '{requested}'"));
-            crate::audit::record(crate::audit::ExecuteAudit {
-                sink: &state.query_log,
-                user_id: state.audit_user,
-                tenant_id: state.audit_tenant,
-                backend: None,
-                request_id,
-                mdx: &statement,
-                started_at,
-                started,
-                outcome: Err(&err),
-            })
-            .await;
+            runner.record_error(None, &statement, &err).await;
             let (status, fault) = fault_for(&err, session.as_deref());
             return Response::builder()
                 .status(status)
@@ -900,178 +888,82 @@ async fn execute_handler(
     };
 
     let cube_hint = crate::audit::cube_from_mdx(&statement);
-    let (connector, exec_path) = state.resolve_execution_target(&model, cube_hint.as_deref());
-    let backend = Some(match &exec_path {
-        Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
-        _ => connector.name().to_string(),
-    });
-    let query_id = request_id.to_string();
-    let cube_label = cube_hint.unwrap_or_else(|| crate::audit::UNKNOWN_CUBE.to_string());
-    let _in_flight_guard = state.in_flight.register_with_connector(
-        request_id,
-        cube_label,
-        backend.clone(),
-        &statement,
-        connector.clone(),
-    );
-    let is_drillthrough = statement
-        .trim_start()
-        .get(..12)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DRILLTHROUGH"));
-
-    if is_drillthrough {
-        let dt_outcome = execute::run_drillthrough_for_principal(
-            &model,
-            connector.as_ref(),
-            &statement,
-            &effective_principal,
-            requested_role.as_deref(),
-            &session_map,
-            &state.limits,
-            &query_id,
-        )
-        .await;
-        drop(_in_flight_guard);
-        let audit_res: Result<execute::QueryResult, execute::ExecuteError> = match &dt_outcome {
-            Ok(tab) => Ok(execute::QueryResult {
-                cellset: crate::cellset::Cellset {
-                    cube_name: tab.cube.clone(),
-                    axes: Vec::new(),
-                    cells: Vec::new(),
-                    slicer_members: Vec::new(),
-                    measure_formats: Vec::new(),
-                    cell_properties: Vec::new(),
-                },
-                batches: Vec::new(),
-                sql: tab.sql.clone(),
-            }),
-            Err(e) => Err(match e {
-                execute::ExecuteError::Parse(m) => execute::ExecuteError::Parse(m.clone()),
-                execute::ExecuteError::Resolve(m) => execute::ExecuteError::Resolve(m.clone()),
-                execute::ExecuteError::Lower(m) => execute::ExecuteError::Lower(m.clone()),
-                execute::ExecuteError::Compile(m) => execute::ExecuteError::Compile(m.clone()),
-                execute::ExecuteError::Execute(m) => execute::ExecuteError::Execute(m.clone()),
-                execute::ExecuteError::Governance(m) => {
-                    execute::ExecuteError::Governance(m.clone())
-                }
-                execute::ExecuteError::Materialize(m) => {
-                    execute::ExecuteError::Materialize(m.clone())
-                }
-            }),
-        };
-        crate::audit::record(crate::audit::ExecuteAudit {
-            sink: &state.query_log,
-            user_id: state.audit_user,
-            tenant_id: state.audit_tenant,
-            backend: backend.clone(),
-            request_id,
-            mdx: &statement,
-            started_at,
-            started,
-            outcome: audit_res.as_ref(),
-        })
-        .await;
-        return match dt_outcome {
-            Ok(tab) => {
-                let xml = soap::execute_response(
-                    &execute::encode_tabular_rowset(&tab),
-                    session.as_deref(),
-                );
-                let mut builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "text/xml")
-                    .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string());
-                if let Some(sql) = tab.sql.as_deref().filter(|s| !s.is_empty()) {
-                    builder = builder.header(SQL_HEADER, crate::sqlheader::encode(sql));
-                }
-                builder.body(Body::from(xml)).unwrap()
-            }
-            Err(e) => {
-                let (status, fault) = fault_for(&e, session.as_deref());
-                Response::builder()
-                    .status(status)
-                    .header(header::CONTENT_TYPE, "text/xml")
-                    .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string())
-                    .body(Body::from(fault))
-                    .unwrap()
-            }
-        };
-    }
-
     let effective_catalog = catalog_prop
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| state.primary_catalog_name());
+    let req = crate::runner::QueryRequest {
+        model: &model,
+        catalog_name: &effective_catalog,
+        cube_hint: cube_hint.as_deref(),
+        mdx: &statement,
+        principal: &effective_principal,
+        requested_role: requested_role.as_deref(),
+        session: &session_map,
+    };
+    let is_drillthrough = statement
+        .trim_start()
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DRILLTHROUGH"));
 
-    let outcome = execute::run_mdx_for_principal_with_cache(
-        &model,
-        &effective_catalog,
-        connector.as_ref(),
-        &statement,
-        &effective_principal,
-        requested_role.as_deref(),
-        &session_map,
-        &state.limits,
-        &query_id,
-        Some(state.cache.as_ref()),
-    )
-    .await;
-    drop(_in_flight_guard);
+    if is_drillthrough {
+        return match runner.run_drillthrough(req).await {
+            Ok(out) => {
+                let xml = soap::execute_response(
+                    &execute::encode_tabular_rowset(&out.value),
+                    session.as_deref(),
+                );
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .header(crate::audit::REQUEST_ID_HEADER, out.request_id.to_string());
+                if let Some(sql) = out.value.sql.as_deref().filter(|s| !s.is_empty()) {
+                    builder = builder.header(SQL_HEADER, crate::sqlheader::encode(sql));
+                }
+                builder.body(Body::from(xml)).unwrap()
+            }
+            Err(err) => {
+                let (status, fault) = fault_for(&err.error, session.as_deref());
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .header(crate::audit::REQUEST_ID_HEADER, err.request_id.to_string())
+                    .body(Body::from(fault))
+                    .unwrap()
+            }
+        };
+    }
 
-    match outcome {
-        Ok(res) => {
-            crate::audit::record_success(
-                &state.query_log,
-                state.audit_user,
-                state.audit_tenant,
-                backend,
-                request_id,
-                res.cube_name.clone(),
-                &statement,
-                res.sql.clone(),
-                started_at,
-                started,
-                res.row_count,
-            )
-            .await;
-            let xml = soap::execute_response(&res.root_xml, session.as_deref());
+    match runner
+        .run_mdx_xmla_cached(req, Some(state.cache.as_ref()))
+        .await
+    {
+        Ok(out) => {
+            let xml = soap::execute_response(&out.value.root_xml, session.as_deref());
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/xml")
-                .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string());
+                .header(crate::audit::REQUEST_ID_HEADER, out.request_id.to_string());
             // The generated SQL rides in a header, never the body: Excel and
             // Power BI parse `<ExecuteResponse><return><root>` against the XMLA
             // schema, and they ignore unknown response headers. Putting it in
             // the body would risk the compatibility promise for no gain.
-            if let Some(sql) = res.sql.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(sql) = out.value.sql.as_deref().filter(|s| !s.is_empty()) {
                 builder = builder.header(SQL_HEADER, crate::sqlheader::encode(sql));
             }
             builder.body(Body::from(xml)).unwrap()
         }
-        Err(e) => {
-            let audit_err: Result<&execute::QueryResult, &execute::ExecuteError> = Err(&e);
-            crate::audit::record(crate::audit::ExecuteAudit {
-                sink: &state.query_log,
-                user_id: state.audit_user,
-                tenant_id: state.audit_tenant,
-                backend,
-                request_id,
-                mdx: &statement,
-                started_at,
-                started,
-                outcome: audit_err,
-            })
-            .await;
-            let (status, fault) = fault_for(&e, session.as_deref());
+        Err(err) => {
+            let (status, fault) = fault_for(&err.error, session.as_deref());
             Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "text/xml")
                 // Carried on the failure path too: "it failed" is exactly when
                 // you go looking for the row, and without the id you have only
                 // a timestamp to search on.
-                .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string())
+                .header(crate::audit::REQUEST_ID_HEADER, err.request_id.to_string())
                 .body(Body::from(fault))
                 .unwrap()
         }

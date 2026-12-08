@@ -8,7 +8,7 @@ import CubeGraphPanel from '@/components/xmla/CubeGraphPanel.vue'
 import { useSchemaStore } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import { invoke } from '@/lib/tauri'
-import { dispatchClientEvent } from '@/lib/eventDispatcher'
+import { emitWorkspaceEvent } from '@/lib/events'
 
 type Tab = 'discover' | 'schema' | 'graph' | 'connections'
 
@@ -106,24 +106,26 @@ async function copySnippet(key: string, text: string, target: string) {
   try {
     await navigator.clipboard.writeText(text)
     copiedKey.value = key
-    dispatchClientEvent({
-      eventType: 'connection_snippet_copied',
-      category: 'connection',
-      status: 'ok',
-      target,
-      detail: `copied ${key} snippet`,
-    })
+    const kind = key.includes('pg')
+      ? 'pgwire'
+      : key.includes('mcp')
+        ? 'mcp'
+        : key.includes('odc')
+          ? 'odc'
+          : 'xmla'
+    emitWorkspaceEvent('connection:snippet-copied', { kind, target }, { source: 'xmla' })
     window.setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null
     }, 1800)
   } catch (err) {
-    dispatchClientEvent({
-      eventType: 'connection_snippet_copied',
-      category: 'connection',
-      status: 'error',
-      target,
-      detail: err instanceof Error ? err.message : String(err),
-    })
+    emitWorkspaceEvent(
+      'app:error',
+      {
+        context: `xmla:copy-snippet:${target}`,
+        message: err instanceof Error ? err.message : String(err),
+      },
+      { source: 'xmla' },
+    )
   }
 }
 

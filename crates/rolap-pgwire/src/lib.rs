@@ -16,15 +16,15 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow::datatypes::DataType;
-use chrono::Utc;
 use rolap_audit::{EventDispatcher, EventStatus, EventType, SystemEvent};
 use rolap_semantic::rbac::UserPrincipal;
 use rolap_semantic::{Aggregation, Cube, SemanticModel};
 use rolap_xmla::execute::{self, ExecuteError};
-use rolap_xmla::routes::{AppState, ExecutionPath};
+use rolap_xmla::routes::AppState;
+use rolap_xmla::runner::{QueryRequest, QueryRunner};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlparser::ast::Statement;
@@ -33,7 +33,6 @@ use sqlparser::parser::Parser;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgError {
@@ -109,6 +108,12 @@ pub struct PgQueryResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderBySpec {
+    pub column: String,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranslatedPlan {
     Noop { command_tag: String },
     StaticResult {
@@ -123,6 +128,7 @@ pub enum TranslatedPlan {
         limit: Option<usize>,
         output_aliases: Vec<String>,
         column_defs: Vec<PgColumnDef>,
+        order_by: Vec<OrderBySpec>,
     },
 }
 
@@ -486,7 +492,9 @@ pub fn translate_cube_sql(app: &AppState, raw_sql: &str) -> Result<TranslatedPla
             }
             continue;
         }
-        if let Some(m_name) = resolve_measure_expr(cube, &item.expr)? {
+        if let Some(m_name) =
+            resolve_measure_expr(cube, &item.expr, parsed.from_alias.as_deref())?
+        {
             let out_name = item.alias.clone().unwrap_or_else(|| m_name.clone());
             if !selected_measures.contains(&m_name) {
                 selected_measures.push(m_name.clone());
@@ -500,7 +508,9 @@ pub fn translate_cube_sql(app: &AppState, raw_sql: &str) -> Result<TranslatedPla
                 });
             }
             output_aliases.push(out_name);
-        } else if let Some((dim, hier, lvl)) = resolve_dim_expr(cube, &item.expr) {
+        } else if let Some((dim, hier, lvl)) =
+            resolve_dim_expr(cube, &item.expr, parsed.from_alias.as_deref())
+        {
             let key = (dim.clone(), hier.clone(), lvl.clone());
             let out_name = item.alias.clone().unwrap_or_else(|| lvl.clone());
             if !selected_dims.contains(&key) {
@@ -542,25 +552,67 @@ pub fn translate_cube_sql(app: &AppState, raw_sql: &str) -> Result<TranslatedPla
     let mut column_defs = dim_col_defs;
     column_defs.extend(measure_col_defs);
 
-    let mut slicer_members: Vec<String> = Vec::new();
-    for cond in &parsed.where_eqs {
-        let (dim, hier, lvl) = resolve_dim_expr(cube, &cond.lhs).ok_or_else(|| {
-            PgError::undefined_column(format!(
-                "WHERE filter column '{}' is not a valid dimension level on cube '{}'",
-                cond.lhs, cube.name
-            ))
-        })?;
-        let val = sanitize_mdx_segment(&cond.rhs)?;
-        let member = match hier {
-            Some(h) if !h.eq_ignore_ascii_case(&dim) => {
-                format!("[{dim}].[{h}].[{lvl}].[{val}]")
+    let mut slicer_groups_by_key: Vec<((String, Option<String>, String), Vec<String>)> =
+        Vec::new();
+    for or_clause in &parsed.where_clauses {
+        if or_clause.is_empty() {
+            continue;
+        }
+        let mut group_key: Option<(String, Option<String>, String)> = None;
+        let mut group: Vec<String> = Vec::new();
+        for cond in or_clause {
+            let resolved = resolve_dim_expr(cube, &cond.lhs, parsed.from_alias.as_deref())
+                .ok_or_else(|| {
+                    PgError::undefined_column(format!(
+                        "WHERE filter column '{}' is not a valid dimension level on cube '{}'",
+                        cond.lhs, cube.name
+                    ))
+                })?;
+            match &group_key {
+                Some(first) if *first != resolved => {
+                    return Err(PgError::unsupported(format!(
+                        "cross-column OR predicate ('{}.{}' vs '{}.{}') is not supported in PG-Wire; OR is supported only over values of a single dimension level",
+                        first.0, first.2, resolved.0, resolved.2
+                    )));
+                }
+                None => group_key = Some(resolved.clone()),
+                _ => {}
             }
-            _ => format!("[{dim}].[{lvl}].[{val}]"),
-        };
-        if !slicer_members.contains(&member) {
-            slicer_members.push(member);
+            for raw_val in &cond.values {
+                let val = sanitize_mdx_segment(raw_val)?;
+                let member = match &resolved.1 {
+                    Some(h) if !h.eq_ignore_ascii_case(&resolved.0) => {
+                        format!("[{}].[{h}].[{}].[{val}]", resolved.0, resolved.2)
+                    }
+                    _ => format!("[{}].[{}].[{val}]", resolved.0, resolved.2),
+                };
+                if !group.contains(&member) {
+                    group.push(member);
+                }
+            }
+        }
+        if let Some(key) = group_key {
+            if !group.is_empty() {
+                if let Some((_, existing)) =
+                    slicer_groups_by_key.iter_mut().find(|(k, _)| k == &key)
+                {
+                    existing.retain(|m| group.contains(m));
+                    if existing.is_empty() {
+                        return Err(PgError::unsupported(format!(
+                            "conflicting AND filters on '{}.{}' leave no selectable members",
+                            key.0, key.2
+                        )));
+                    }
+                } else {
+                    slicer_groups_by_key.push((key, group));
+                }
+            }
         }
     }
+    let slicer_groups: Vec<Vec<String>> = slicer_groups_by_key
+        .into_iter()
+        .map(|(_, g)| g)
+        .collect();
 
     let measure_set = selected_measures
         .iter()
@@ -587,12 +639,26 @@ pub fn translate_cube_sql(app: &AppState, raw_sql: &str) -> Result<TranslatedPla
         axes.push(format!("NON EMPTY {rows_expr} ON ROWS"));
     }
 
-    let where_clause = if slicer_members.is_empty() {
+    let has_multi_value_slicer = slicer_groups.iter().any(|g| g.len() > 1);
+    let where_clause = if slicer_groups.is_empty() {
         String::new()
-    } else if slicer_members.len() == 1 {
-        format!(" WHERE {}", slicer_members[0])
+    } else if !has_multi_value_slicer {
+        let singles: Vec<&str> = slicer_groups.iter().map(|g| g[0].as_str()).collect();
+        if singles.len() == 1 {
+            format!(" WHERE {}", singles[0])
+        } else {
+            format!(" WHERE ({})", singles.join(", "))
+        }
     } else {
-        format!(" WHERE ({})", slicer_members.join(", "))
+        let sets: Vec<String> = slicer_groups
+            .iter()
+            .map(|g| format!("{{{}}}", g.join(", ")))
+            .collect();
+        let combined = sets
+            .into_iter()
+            .reduce(|acc, next| format!("CrossJoin({acc}, {next})"))
+            .unwrap_or_default();
+        format!(" WHERE {combined}")
     };
 
     let cube_seg = sanitize_mdx_segment(&cube.name)?;
@@ -607,6 +673,7 @@ pub fn translate_cube_sql(app: &AppState, raw_sql: &str) -> Result<TranslatedPla
         limit: parsed.limit,
         output_aliases,
         column_defs,
+        order_by: parsed.order_by,
     })
 }
 
@@ -681,57 +748,28 @@ pub async fn execute_pg_query_for_principal(
             limit,
             output_aliases: _,
             column_defs,
+            order_by,
         } => {
             let model = app
                 .model_for_catalog(Some(&catalog))
                 .ok_or_else(|| PgError::undefined_table(format!("unknown catalog '{catalog}'")))?;
-            let request_id = Uuid::new_v4();
-            let query_id = request_id.to_string();
-            let started_at = Utc::now();
-            let started = Instant::now();
-
-            let (connector, exec_path) = app.resolve_execution_target(&model, Some(&cube));
-            let backend = match &exec_path {
-                Some(ExecutionPath::DuckDbFederation { .. }) => "duckdb".to_string(),
-                _ => connector.name().to_string(),
-            };
-
-            let _guard = app.in_flight().register_with_connector(
-                request_id,
-                cube.clone(),
-                Some(backend.clone()),
-                &mdx,
-                connector.clone(),
-            );
             let session = BTreeMap::new();
-            let outcome = execute::run_mdx_for_principal(
-                &model,
-                connector.as_ref(),
-                &mdx,
-                principal,
-                requested_role,
-                &session,
-                app.limits(),
-                &query_id,
-            )
-            .await;
-            drop(_guard);
-
-            rolap_xmla::audit::record(rolap_xmla::audit::ExecuteAudit {
-                sink: app.query_log(),
-                user_id: Some(principal.username.clone()).or_else(|| app.audit_user()),
-                tenant_id: app.audit_tenant(),
-                backend: Some(backend.clone()),
-                request_id,
-                mdx: &mdx,
-                started_at,
-                started,
-                outcome: outcome.as_ref(),
-            })
-            .await;
+            let outcome = QueryRunner::new(app)
+                .run_mdx(QueryRequest {
+                    model: &model,
+                    catalog_name: &catalog,
+                    cube_hint: Some(&cube),
+                    mdx: &mdx,
+                    principal,
+                    requested_role,
+                    session: &session,
+                })
+                .await;
 
             match outcome {
-                Ok(res) => {
+                Ok(out) => {
+                    let request_id = out.request_id;
+                    let res = out.value;
                     let type_oids: Vec<i32> = res
                         .batches
                         .first()
@@ -743,8 +781,13 @@ pub async fn execute_pg_query_for_principal(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let tabular =
-                        execute::batches_to_tabular(cube.clone(), &res.batches, limit, res.sql);
+                    let pre_sort_limit = if order_by.is_empty() { limit } else { None };
+                    let tabular = execute::batches_to_tabular(
+                        cube.clone(),
+                        &res.batches,
+                        pre_sort_limit,
+                        res.sql,
+                    );
                     let columns: Vec<PgColumnDef> = if tabular.columns.is_empty() {
                         column_defs
                     } else {
@@ -764,11 +807,17 @@ pub async fn execute_pg_query_for_principal(
                             })
                             .collect()
                     };
-                    let rows: Vec<Vec<Option<String>>> = tabular
+                    let mut rows: Vec<Vec<Option<String>>> = tabular
                         .rows
                         .into_iter()
                         .map(|r| r.into_iter().map(json_val_to_pg_text).collect())
                         .collect();
+                    if !order_by.is_empty() {
+                        sort_pg_rows(&mut rows, &columns, &order_by);
+                        if let Some(n) = limit {
+                            rows.truncate(n);
+                        }
+                    }
                     let row_count = rows.len();
 
                     if let Some(d) = dispatcher {
@@ -791,18 +840,18 @@ pub async fn execute_pg_query_for_principal(
                     })
                 }
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = err.error.to_string();
                     if let Some(d) = dispatcher {
                         d.dispatch_and_persist(
                             SystemEvent::new(EventType::PgWireQueryExecuted, EventStatus::Error)
                                 .actor(format!("pgwire:{}", principal.username))
                                 .target(format!("{catalog}.{cube}"))
-                                .request_id(request_id)
+                                .request_id(err.request_id)
                                 .detail(&msg),
                         )
                         .await;
                     }
-                    Err(match err {
+                    Err(match err.error {
                         ExecuteError::Resolve(m)
                             if m.to_ascii_lowercase().contains("access denied") =>
                         {
@@ -857,16 +906,18 @@ struct SelectItemSpec {
 }
 
 #[derive(Debug)]
-struct WhereEqSpec {
+struct WhereFilterSpec {
     lhs: String,
-    rhs: String,
+    values: Vec<String>,
 }
 
 #[derive(Debug)]
 struct ParsedSelect {
     select_items: Vec<SelectItemSpec>,
     from_table: String,
-    where_eqs: Vec<WhereEqSpec>,
+    from_alias: Option<String>,
+    where_clauses: Vec<Vec<WhereFilterSpec>>,
+    order_by: Vec<OrderBySpec>,
     limit: Option<usize>,
     has_join: bool,
     has_subquery: bool,
@@ -989,11 +1040,13 @@ fn parse_simple_select(sql: &str) -> Result<ParsedSelect, PgError> {
     let has_subquery = from_clause.starts_with('(')
         || find_top_level_keyword(sql, "EXISTS").is_some();
 
-    let from_table = from_clause
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let from_tokens: Vec<&str> = from_clause.split_whitespace().collect();
+    let from_table = from_tokens.first().copied().unwrap_or("").to_string();
+    let from_alias = match from_tokens.as_slice() {
+        [_, kw, alias] if kw.eq_ignore_ascii_case("AS") => Some(unquote_ident(alias)),
+        [_, alias] => Some(unquote_ident(alias)),
+        _ => None,
+    };
 
     let mut select_items = Vec::new();
     for raw_item in split_top_level_commas(select_body) {
@@ -1012,7 +1065,7 @@ fn parse_simple_select(sql: &str) -> Result<ParsedSelect, PgError> {
         }
     }
 
-    let mut where_eqs = Vec::new();
+    let mut where_clauses = Vec::new();
     if let Some(wp) = where_pos {
         let end_where = [group_pos, order_pos, limit_pos]
             .into_iter()
@@ -1020,16 +1073,38 @@ fn parse_simple_select(sql: &str) -> Result<ParsedSelect, PgError> {
             .filter(|&p| p > wp)
             .min()
             .unwrap_or(tail.len());
-        let where_body = tail[wp + "WHERE".len()..end_where].trim();
-        for clause in split_top_level_and(where_body) {
-            let Some((lhs, rhs)) = clause.split_once('=') else {
-                return Err(PgError::unsupported(format!(
-                    "unsupported WHERE predicate '{clause}'; only equality filters (col = 'val') are supported"
-                )));
-            };
-            where_eqs.push(WhereEqSpec {
-                lhs: unquote_ident(lhs.trim()),
-                rhs: unquote_literal(rhs.trim()),
+        let where_body = strip_outer_parens(tail[wp + "WHERE".len()..end_where].trim());
+        for raw_conjunct in split_top_level_keyword(where_body, "AND") {
+            let conjunct = strip_outer_parens(&raw_conjunct);
+            if find_top_level_keyword(conjunct, "AND").is_some() {
+                // Re-split one nested parenthesized AND group if outer parens enclosed a full AND chain.
+                for nested in split_top_level_keyword(conjunct, "AND") {
+                    where_clauses.push(parse_where_disjunct(&nested, from_alias.as_deref())?);
+                }
+            } else {
+                where_clauses.push(parse_where_disjunct(conjunct, from_alias.as_deref())?);
+            }
+        }
+    }
+
+    let mut order_by = Vec::new();
+    if let Some(op) = order_pos {
+        let end_order = limit_pos
+            .filter(|&p| p > op)
+            .unwrap_or(tail.len());
+        let order_body = tail[op + "ORDER BY".len()..end_order].trim();
+        for raw_ord in split_top_level_commas(order_body) {
+            let parts: Vec<&str> = raw_ord.split_whitespace().collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let desc = parts
+                .get(1)
+                .is_some_and(|dir| dir.eq_ignore_ascii_case("DESC"));
+            let col = strip_table_alias(parts[0], from_alias.as_deref());
+            order_by.push(OrderBySpec {
+                column: unquote_ident(col),
+                desc,
             });
         }
     }
@@ -1047,7 +1122,9 @@ fn parse_simple_select(sql: &str) -> Result<ParsedSelect, PgError> {
     Ok(ParsedSelect {
         select_items,
         from_table,
-        where_eqs,
+        from_alias,
+        where_clauses,
+        order_by,
         limit,
         has_join,
         has_subquery,
@@ -1055,17 +1132,176 @@ fn parse_simple_select(sql: &str) -> Result<ParsedSelect, PgError> {
     })
 }
 
-fn split_top_level_and(raw: &str) -> Vec<String> {
+fn parse_where_disjunct(
+    raw: &str,
+    from_alias: Option<&str>,
+) -> Result<Vec<WhereFilterSpec>, PgError> {
+    let inner = strip_outer_parens(raw);
+    let branches = split_top_level_keyword(inner, "OR");
+    let mut specs = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let atom = strip_outer_parens(&branch);
+        if find_top_level_keyword(atom, "AND").is_some()
+            || find_top_level_keyword(atom, "OR").is_some()
+        {
+            return Err(PgError::unsupported(format!(
+                "unsupported compound boolean nesting in WHERE '{atom}'; only parenthesized top-level AND of same-column OR / IN / = filters is supported"
+            )));
+        }
+        specs.push(parse_where_atom(atom, from_alias)?);
+    }
+    Ok(specs)
+}
+
+fn parse_where_atom(clause: &str, from_alias: Option<&str>) -> Result<WhereFilterSpec, PgError> {
+    if find_top_level_keyword(clause, "BETWEEN").is_some()
+        || find_top_level_keyword(clause, "LIKE").is_some()
+        || find_top_level_keyword(clause, "ILIKE").is_some()
+    {
+        return Err(PgError::unsupported(format!(
+            "unsupported range or pattern operator in WHERE '{clause}'; only equality (=), IN (...), and same-column OR filters are supported"
+        )));
+    }
+    if has_top_level_comparison_op(clause, &["!=", "<>", ">=", "<=", "<", ">"]) {
+        return Err(PgError::unsupported(format!(
+            "unsupported comparison operator in WHERE '{clause}'; only equality (=), IN (...), and same-column OR filters are supported"
+        )));
+    }
+    if let Some(in_idx) = find_top_level_keyword(clause, "IN") {
+        let lhs_stripped = strip_table_alias(clause[..in_idx].trim(), from_alias);
+        let lhs = unquote_ident(lhs_stripped);
+        let rhs = clause[in_idx + 2..].trim();
+        let Some(inner) = rhs.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+            return Err(PgError::unsupported(format!(
+                "unsupported IN predicate '{clause}'; expected col IN ('a', 'b')"
+            )));
+        };
+        let values: Vec<String> = split_top_level_commas(inner)
+            .into_iter()
+            .map(|v| unquote_literal(&v))
+            .filter(|v| !v.is_empty())
+            .collect();
+        if values.is_empty() {
+            return Err(PgError::unsupported(format!(
+                "IN predicate '{clause}' must contain at least one value"
+            )));
+        }
+        Ok(WhereFilterSpec { lhs, values })
+    } else if let Some((lhs_raw, rhs_raw)) = split_top_level_eq(clause) {
+        let lhs_stripped = strip_table_alias(lhs_raw.trim(), from_alias);
+        Ok(WhereFilterSpec {
+            lhs: unquote_ident(lhs_stripped),
+            values: vec![unquote_literal(rhs_raw.trim())],
+        })
+    } else {
+        Err(PgError::unsupported(format!(
+            "unsupported WHERE predicate '{clause}'; only equality (col = 'val'), IN (col IN ('a', 'b')), and same-column OR filters are supported"
+        )))
+    }
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if !t.starts_with('(') || !t.ends_with(')') || t.len() < 2 {
+            return t;
+        }
+        let bytes = t.as_bytes();
+        let mut depth = 0i32;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut encloses_all = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\'' && !in_double {
+                in_single = !in_single;
+            } else if b == b'"' && !in_single {
+                in_double = !in_double;
+            } else if !in_single && !in_double {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        encloses_all = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if encloses_all && depth == 0 {
+            s = &t[1..t.len() - 1];
+        } else {
+            return t;
+        }
+    }
+}
+
+fn split_top_level_keyword(raw: &str, keyword: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = raw.trim();
-    while let Some(pos) = find_top_level_keyword(rest, "AND") {
+    while let Some(pos) = find_top_level_keyword(rest, keyword) {
         out.push(rest[..pos].trim().to_string());
-        rest = rest[pos + 3..].trim();
+        rest = rest[pos + keyword.len()..].trim();
     }
     if !rest.is_empty() {
         out.push(rest.to_string());
     }
     out
+}
+
+fn split_top_level_eq(raw: &str) -> Option<(&str, &str)> {
+    let bytes = raw.as_bytes();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = (depth - 1).max(0);
+            } else if b == b'=' && depth == 0 {
+                let prev = i.checked_sub(1).and_then(|p| bytes.get(p).copied());
+                let next = bytes.get(i + 1).copied();
+                if matches!(prev, Some(b'!' | b'<' | b'>')) || matches!(next, Some(b'=')) {
+                    continue;
+                }
+                return Some((&raw[..i], &raw[i + 1..]));
+            }
+        }
+    }
+    None
+}
+
+fn has_top_level_comparison_op(raw: &str, ops: &[&str]) -> bool {
+    let bytes = raw.as_bytes();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = (depth - 1).max(0);
+            } else if depth == 0 {
+                let tail = &raw[i..];
+                if ops.iter().any(|op| tail.starts_with(op)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1150,8 +1386,86 @@ fn extract_info_schema_eq(norm_sql: &str, col_name: &str) -> Option<String> {
     }
 }
 
-fn resolve_measure_expr(cube: &Cube, expr: &str) -> Result<Option<String>, PgError> {
-    if let Some((agg, arg)) = parse_agg_call(expr) {
+fn strip_table_alias<'a>(expr: &'a str, table_alias: Option<&str>) -> &'a str {
+    let trimmed = expr.trim();
+    let Some(alias) = table_alias.filter(|a| !a.is_empty()) else {
+        return trimmed;
+    };
+    if let Some((prefix, rest)) = trimmed.split_once('.') {
+        if unquote_ident(prefix).eq_ignore_ascii_case(alias) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+fn sort_pg_rows(
+    rows: &mut [Vec<Option<String>>],
+    columns: &[PgColumnDef],
+    order_by: &[OrderBySpec],
+) {
+    let specs: Vec<(usize, bool)> = order_by
+        .iter()
+        .filter_map(|spec| {
+            if let Ok(ord) = spec.column.parse::<usize>() {
+                if ord >= 1 && ord <= columns.len() {
+                    return Some((ord - 1, spec.desc));
+                }
+            }
+            let target = norm_key(&spec.column);
+            columns
+                .iter()
+                .position(|c| norm_key(&c.name) == target)
+                .map(|idx| (idx, spec.desc))
+        })
+        .collect();
+
+    if specs.is_empty() {
+        return;
+    }
+
+    rows.sort_by(|a, b| {
+        for &(idx, desc) in &specs {
+            let av = a.get(idx).and_then(|v| v.as_deref());
+            let bv = b.get(idx).and_then(|v| v.as_deref());
+            let ord = match (av, bv) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater, // NULLS LAST
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(sa), Some(sb)) => match (sa.parse::<f64>(), sb.parse::<f64>()) {
+                    (Ok(na), Ok(nb)) => na.total_cmp(&nb),
+                    _ => sa.cmp(sb),
+                },
+            };
+            let directed = if desc { ord.reverse() } else { ord };
+            if directed != std::cmp::Ordering::Equal {
+                return directed;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+}
+
+fn resolve_measure_expr(
+    cube: &Cube,
+    expr: &str,
+    table_alias: Option<&str>,
+) -> Result<Option<String>, PgError> {
+    if let Some((agg, raw_arg)) = parse_agg_call(expr) {
+        let arg = unquote_ident(strip_table_alias(&raw_arg, table_alias));
+        if agg == Aggregation::Count && (arg == "*" || arg == "1") {
+            if let Some(m) = cube
+                .measures
+                .iter()
+                .find(|m| m.aggregation == Some(Aggregation::Count))
+            {
+                return Ok(Some(m.name.clone()));
+            }
+            return Err(PgError::unsupported(format!(
+                "COUNT(*) requires a measure with aggregation 'count' on cube '{}'",
+                cube.name
+            )));
+        }
         let arg_norm = norm_key(&arg);
         if let Some(m) = cube.measures.iter().find(|m| {
             m.aggregation == Some(agg)
@@ -1175,7 +1489,8 @@ fn resolve_measure_expr(cube: &Cube, expr: &str) -> Result<Option<String>, PgErr
         return Ok(None);
     }
 
-    let raw_norm = norm_key(&unquote_ident(expr));
+    let cleaned = unquote_ident(strip_table_alias(expr, table_alias));
+    let raw_norm = norm_key(&cleaned);
     Ok(cube
         .measures
         .iter()
@@ -1183,8 +1498,12 @@ fn resolve_measure_expr(cube: &Cube, expr: &str) -> Result<Option<String>, PgErr
         .map(|m| m.name.clone()))
 }
 
-fn resolve_dim_expr(cube: &Cube, expr: &str) -> Option<(String, Option<String>, String)> {
-    let cleaned = unquote_ident(expr);
+fn resolve_dim_expr(
+    cube: &Cube,
+    expr: &str,
+    table_alias: Option<&str>,
+) -> Option<(String, Option<String>, String)> {
+    let cleaned = unquote_ident(strip_table_alias(expr, table_alias));
     let target_norm = norm_key(&cleaned);
 
     // Support `Dim.Level`, `Dim_Level`, or bare `Level` / `column`.
@@ -2658,62 +2977,70 @@ mod tests {
 
     #[async_trait]
     impl DatabaseConnector for StubConnector {
-        fn name(&self) -> &str {
+        fn name(&self) -> &'static str {
             "clickhouse"
         }
 
         fn capabilities(&self) -> Capabilities {
-            Capabilities::default()
+            Capabilities {
+                dialect_id: "clickhouse",
+                ..Capabilities::default()
+            }
         }
 
         async fn execute(
             &self,
             _sql: &str,
-            _query_id: &str,
-        ) -> Result<Vec<RecordBatch>, rolap_connector::ConnectorError> {
+        ) -> Result<Vec<RecordBatch>, rolap_connector::Error> {
             self.execute_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.batches.clone())
+        }
+
+        async fn cancel(&self, _query_id: &str) -> Result<(), rolap_connector::Error> {
+            Ok(())
         }
     }
 
     const RLS_SCHEMA: &str = r#"
-schema:
-  name: SalesModel
-cubes:
-  - name: Sales
-    fact_table: fact_sales
-    measures:
-      - name: Store Sales
-        column: store_sales
-        aggregation: sum
-      - name: Store Count
-        column: store_id
-        aggregation: count_distinct
-    dimensions:
-      - name: Region
-        hierarchies:
-          - name: Region
-            levels:
-              - name: Country
-                column: country
-    roles:
-      - name: USOnly
-        grants:
-          - cube: Sales
-            access: custom
-            member_grants:
-              - dimension: Region
-                level: Country
-                allowed: ["USA"]
-      - name: FinanceAdmin
-        grants:
-          - cube: Sales
-            access: all
+cube:
+  name: Sales
+  datasource: clickhouse_prod
+  fact_table: fact_sales
+  grain: one row per order line
+  measures:
+    - name: Store Sales
+      column: store_sales
+      aggregation: sum
+    - name: Store Count
+      column: store_id
+      aggregation: count_distinct
+  dimensions:
+    - name: Region
+      hierarchies:
+        - name: Region
+          levels:
+            - name: Country
+              column: country
+    - name: Time
+      is_calendar: true
+      hierarchies:
+        - name: Time
+          levels:
+            - name: Year
+              column: yr
+  roles:
+    - name: USOnly
+      row_security:
+        dimension: Region
+        predicate: "country = 'USA'"
+    - name: FinanceAdmin
 "#;
 
     fn test_app(connector: Arc<dyn DatabaseConnector>) -> AppState {
         let model = SemanticModel::load_str(RLS_SCHEMA, "sales.yaml").expect("valid schema");
-        AppState::new(model, connector, Limits::default())
+        AppState::new(Arc::new(model), connector)
+            .with_catalog_name("SalesModel")
+            .with_limits(Limits::default())
     }
 
     fn sample_batch() -> RecordBatch {
@@ -2762,6 +3089,7 @@ cubes:
                 limit,
                 output_aliases,
                 column_defs,
+                ..
             } => {
                 assert_eq!(catalog, "SalesModel");
                 assert_eq!(cube, "Sales");
@@ -2779,6 +3107,44 @@ cubes:
                 assert!(mdx.contains("WHERE [Region].[Country].[USA]"), "{mdx}");
             }
             other => panic!("unexpected plan: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn translates_parenthesized_same_column_or_and_rejects_cross_column_or_and_range() {
+        let app = test_app(Arc::new(StubConnector::new(vec![])));
+        let plan = translate_cube_sql(
+            &app,
+            "SELECT s.country, SUM(s.store_sales) FROM Sales s WHERE (s.country = 'USA' OR Region.Country = 'Canada')",
+        )
+        .expect("same-column OR with alias must translate");
+        match plan {
+            TranslatedPlan::CubeQuery { mdx, .. } => {
+                assert!(
+                    mdx.contains("WHERE {[Region].[Country].[USA], [Region].[Country].[Canada]}"),
+                    "expected multi-member set slicer, got {mdx}"
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        // Cross-column OR across distinct dimension levels fails closed with 0A000.
+        let cross_err = translate_cube_sql(
+            &app,
+            "SELECT country, SUM(store_sales) FROM Sales WHERE country = 'USA' OR yr = '1997'",
+        )
+        .expect_err("cross-column OR must fail closed");
+        assert_eq!(cross_err.code, "0A000", "{cross_err:?}");
+
+        // Explicit range/inequality operators fail closed with readable 0A000 error.
+        for bad_sql in [
+            "SELECT country, SUM(store_sales) FROM Sales WHERE country >= 'A'",
+            "SELECT country, SUM(store_sales) FROM Sales WHERE country BETWEEN 'A' AND 'Z'",
+            "SELECT country, SUM(store_sales) FROM Sales WHERE country <> 'Canada'",
+        ] {
+            let err = translate_cube_sql(&app, bad_sql)
+                .expect_err(&format!("expected failure for {bad_sql}"));
+            assert_eq!(err.code, "0A000", "{err:?}");
         }
     }
 

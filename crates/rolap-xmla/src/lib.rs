@@ -11,6 +11,7 @@ pub mod discover;
 pub mod execute;
 pub mod mddataset;
 pub mod routes;
+pub mod runner;
 pub mod sqlheader;
 
 pub use cellset::{materialize, Axis, Cellset, CellsetError, Member};
@@ -20,3 +21,4 @@ pub use execute::{
     run_mdx, ExecuteError, QueryResult, TabularResult,
 };
 pub use routes::{router, AppState};
+pub use runner::{QueryRequest, QueryRunner, RunnerError, RunnerOutcome};

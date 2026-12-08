@@ -146,6 +146,35 @@ impl Fault {
         )
     }
 
+    /// A database connection points at a `credential_ref` whose OS keychain entry is gone.
+    pub fn db_credential_missing(database: &str) -> Self {
+        Self::new(
+            "keychain.missing_db_credential",
+            format!("No saved password was found in the OS keychain for database '{database}'."),
+            "Re-enter the password for this connection in Connections, or switch to an \
+             env:VAR_NAME reference.",
+        )
+    }
+
+    /// A database connection references `env:VAR_NAME` that is unset or empty.
+    pub fn env_secret_missing(database: &str, var_name: &str) -> Self {
+        let label = if var_name.trim().is_empty() {
+            "<empty>"
+        } else {
+            var_name.trim()
+        };
+        Self::new(
+            "credential.env_var_missing",
+            format!(
+                "Environment variable '{label}' referenced by database '{database}' is not set."
+            ),
+            format!(
+                "Set '{label}' in the environment before launching OlapAssist Studio, or \
+                 re-enter the password in Connections to store it in the OS keychain."
+            ),
+        )
+    }
+
     /// The server refused the credentials (HTTP 401).
     pub fn auth_rejected(status: u16) -> Self {
         Self::new(
@@ -362,7 +391,9 @@ mod tests {
         let faults = vec![
             Fault::keychain_unavailable("os error 5"),
             Fault::credential_missing("prod"),
+            Fault::db_credential_missing("analytics"),
             Fault::credential_not_configured(),
+            Fault::env_secret_missing("analytics", "CH_PASS"),
             Fault::auth_rejected(401),
             Fault::server_disabled(),
             Fault::unreachable("http://h:8081", "connection refused"),
@@ -405,7 +436,9 @@ mod tests {
         let faults = vec![
             Fault::keychain_unavailable("x"),
             Fault::credential_missing("p"),
+            Fault::db_credential_missing("db"),
             Fault::credential_not_configured(),
+            Fault::env_secret_missing("db", "CH_PASS"),
             Fault::auth_rejected(401),
             Fault::server_disabled(),
             Fault::unreachable("u", "d"),

@@ -11,8 +11,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn redacted_secret_view(secret: &str) -> &str {
+    if secret.is_empty() {
+        ""
+    } else if DatabaseConfig::is_env_password_ref(secret) {
+        secret
+    } else {
+        "[REDACTED]"
+    }
+}
+
 /// One database connection entry.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct DatabaseConfig {
     /// Display name / identifier.
     pub name: String,
@@ -25,8 +39,15 @@ pub struct DatabaseConfig {
     pub port: u16,
     /// Username / OAuth client_id.
     pub user: String,
-    /// Password / secret token.
+    /// Password / secret token (blank when stored in the OS keychain, or `env:VAR_NAME`).
+    #[serde(default)]
     pub password: String,
+    /// OS keychain account reference (`db:<name>`) when stored in the OS keychain (ADR-0014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
+    /// True only when the user explicitly opted into storing this password in `OlapAssist.yaml`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub store_password_in_config: bool,
     /// Default database or Iceberg warehouse name.
     pub database: String,
     /// Optional schema file path.
@@ -37,17 +58,125 @@ pub struct DatabaseConfig {
     pub options: BTreeMap<String, String>,
 }
 
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("name", &self.name)
+            .field("db_type", &self.db_type)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &redacted_secret_view(&self.password))
+            .field("credential_ref", &self.credential_ref)
+            .field("store_password_in_config", &self.store_password_in_config)
+            .field("database", &self.database)
+            .field("schema", &self.schema)
+            .field("options", &self.options)
+            .finish()
+    }
+}
+
+impl DatabaseConfig {
+    /// Whether `raw` uses the `env:VAR_NAME` indirection syntax.
+    pub fn is_env_password_ref(raw: &str) -> bool {
+        raw.trim().starts_with("env:")
+    }
+
+    /// Return the referenced environment variable name if `password` is `env:VAR_NAME`.
+    pub fn env_password_var(&self) -> Option<&str> {
+        self.password
+            .trim()
+            .strip_prefix("env:")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Whether a plaintext database secret is currently stored in `OlapAssist.yaml`.
+    pub fn keeps_password_in_config(&self) -> bool {
+        !self.password.is_empty() && !Self::is_env_password_ref(&self.password)
+    }
+
+    /// Whether any password source (keychain, env ref, or config file) is configured.
+    pub fn has_password(&self) -> bool {
+        self.credential_ref.is_some() || !self.password.is_empty()
+    }
+
+    /// Human-inspectable storage mode reported to Connections UI (`keychain` | `env` | `config` | `none`).
+    pub fn credential_storage_mode(&self) -> &'static str {
+        if self.credential_ref.is_some() {
+            "keychain"
+        } else if Self::is_env_password_ref(&self.password) {
+            "env"
+        } else if !self.password.is_empty() {
+            "config"
+        } else {
+            "none"
+        }
+    }
+
+    /// Update YAML credential metadata after the caller persisted `password` in `storage`.
+    pub fn set_password_storage(&mut self, password: String, storage: PasswordStorage) {
+        match storage {
+            PasswordStorage::Keychain => {
+                self.credential_ref = Some(crate::credentials::db_keyring_account(&self.name));
+                self.store_password_in_config = false;
+                self.password.clear();
+            }
+            PasswordStorage::ConfigFile => {
+                self.credential_ref = None;
+                self.store_password_in_config = true;
+                self.password = password;
+            }
+        }
+    }
+
+    /// Store an environment variable reference (`env:VAR_NAME`) instead of a secret value.
+    pub fn set_env_password_ref(&mut self, env_ref: String) {
+        self.credential_ref = None;
+        self.store_password_in_config = false;
+        self.password = env_ref.trim().to_string();
+    }
+
+    /// Clear all stored password references on this connection.
+    pub fn clear_password(&mut self) {
+        self.credential_ref = None;
+        self.store_password_in_config = false;
+        self.password.clear();
+    }
+
+    /// Resolve the live password from OS keychain, `env:VAR_NAME`, or YAML config.
+    pub fn resolved_password(&self) -> Result<String, crate::fault::Fault> {
+        crate::credentials::resolve_database_password(self)
+    }
+}
+
 /// Optional control-plane credentials (HTTP Basic).
 ///
 /// Separate from the datasource credentials: these authenticate the desktop to
 /// the server's control plane, not to ClickHouse. When absent the server's
 /// control plane fails closed with 503 (DESKTOP_SPEC.md §3.1).
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct ServerCredentials {
     #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub password: String,
+}
+
+impl std::fmt::Debug for ServerCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerCredentials")
+            .field("username", &self.username)
+            .field(
+                "password",
+                &if self.password.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 impl ServerCredentials {
@@ -300,6 +429,13 @@ impl AssistConfig {
                     db.name,
                     db.db_type,
                     SUPPORTED_TYPES.join(", ")
+                ));
+            }
+            if DatabaseConfig::is_env_password_ref(&db.password) && db.env_password_var().is_none()
+            {
+                return Err(format!(
+                    "database '{}': invalid password reference '{}' (expected 'env:VAR_NAME')",
+                    db.name, db.password
                 ));
             }
             for (k, v) in &db.options {
@@ -1043,5 +1179,33 @@ databases:
             .insert("s3_secret_key".to_string(), "raw_secret_value".to_string());
         let err = ice_cfg.validate().unwrap_err();
         assert!(err.contains("raw secrets"), "{err}");
+    }
+
+    #[test]
+    fn database_keychain_storage_writes_ref_and_redacts_debug() {
+        let mut db: DatabaseConfig = serde_yaml::from_str(
+            "name: prod_ch\ntype: clickhouse\nhost: 127.0.0.1\nport: 9000\nuser: rolap\npassword: ''\ndatabase: foodmart\n",
+        )
+        .unwrap();
+        db.set_password_storage("super-secret-value".to_string(), PasswordStorage::Keychain);
+        assert_eq!(db.credential_ref.as_deref(), Some("db:prod_ch"));
+        assert!(db.password.is_empty());
+        assert!(!db.keeps_password_in_config());
+        assert_eq!(db.credential_storage_mode(), "keychain");
+        let yaml = serde_yaml::to_string(&db).unwrap();
+        assert!(!yaml.contains("super-secret-value"), "{yaml}");
+        assert!(yaml.contains("credential_ref: db:prod_ch"), "{yaml}");
+
+        db.set_password_storage("config-secret".to_string(), PasswordStorage::ConfigFile);
+        assert!(db.keeps_password_in_config());
+        assert_eq!(db.credential_storage_mode(), "config");
+        let dbg = format!("{db:?}");
+        assert!(!dbg.contains("config-secret"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+        db.set_env_password_ref("env:CH_PASS".to_string());
+        assert!(!db.keeps_password_in_config());
+        assert_eq!(db.credential_storage_mode(), "env");
+        assert_eq!(db.env_password_var(), Some("CH_PASS"));
     }
 }

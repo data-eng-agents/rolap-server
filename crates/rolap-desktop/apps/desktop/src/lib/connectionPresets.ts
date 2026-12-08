@@ -6,6 +6,8 @@
  * execute it directly without Vite alias resolution.
  */
 
+export type CredentialStorageMode = 'keychain' | 'env' | 'config' | 'none'
+
 export interface Connection {
   /** Primary key, and what the Rust commands address an entry by. */
   name: string
@@ -17,6 +19,9 @@ export interface Connection {
   schema_file: string
   options: Record<string, string>
   active: boolean
+  has_password?: boolean
+  credential_storage?: CredentialStorageMode
+  password_in_config?: boolean
 }
 
 /** What the dialog edits. `password` is write-only: blank means "leave it alone". */
@@ -73,6 +78,9 @@ export interface ListedDatabase {
   database: string
   schema: string | null
   options?: Record<string, string> | null
+  has_password?: boolean
+  credential_storage?: CredentialStorageMode
+  password_in_config?: boolean
 }
 
 /** Trim keys/values and drop blank entries so OlapAssist.yaml stays clean. */
@@ -102,6 +110,9 @@ export function fromWire(db: ListedDatabase, activeName: string | null): Connect
     schema_file: db.schema ?? '',
     options: cleanConnectionOptions(db.options),
     active: db.name === activeName,
+    ...(db.has_password !== undefined ? { has_password: db.has_password } : {}),
+    ...(db.credential_storage !== undefined ? { credential_storage: db.credential_storage } : {}),
+    ...(db.password_in_config !== undefined ? { password_in_config: db.password_in_config } : {}),
   }
 }
 

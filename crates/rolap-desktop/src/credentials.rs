@@ -24,6 +24,14 @@ use crate::fault::Fault;
 /// in Credential Manager rather than scattered under unrelated names.
 pub const KEYRING_SERVICE: &str = "com.rolap.assist.server";
 
+/// Prefix distinguishing per-database keyring entries from server profile entries.
+pub const DB_KEYRING_PREFIX: &str = "db:";
+
+/// Build the OS keychain account identifier for a database connection.
+pub fn db_keyring_account(db_name: &str) -> String {
+    format!("{DB_KEYRING_PREFIX}{}", db_name.trim())
+}
+
 /// Where a server profile's password is kept.
 pub trait CredentialStore {
     /// Store (or replace) the password for `profile`.
@@ -183,6 +191,62 @@ pub fn resolve_with(
         return Err(Fault::credential_not_configured());
     }
     Err(Fault::credential_missing(&profile.name))
+}
+
+/// Store a database password in the OS keychain under `db:<name>`.
+pub fn save_database_password(db_name: &str, password: &str) -> Result<(), Fault> {
+    let key = db_keyring_account(db_name);
+    KeychainStore::new().set(&key, password)
+}
+
+/// Forget a database's OS keychain entry if present.
+pub fn forget_database_password(db_name: &str) -> Result<(), Fault> {
+    let key = db_keyring_account(db_name);
+    KeychainStore::new().delete(&key)
+}
+
+/// Resolve a database connection's password from `env:VAR_NAME`, OS keychain, or YAML config.
+pub fn resolve_database_password(db: &crate::config::DatabaseConfig) -> Result<String, Fault> {
+    resolve_database_password_with(&KeychainStore::new(), db, |var| std::env::var(var).ok())
+}
+
+/// Testable implementation of [`resolve_database_password`].
+pub fn resolve_database_password_with<F>(
+    store: &dyn CredentialStore,
+    db: &crate::config::DatabaseConfig,
+    env_lookup: F,
+) -> Result<String, Fault>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if crate::config::DatabaseConfig::is_env_password_ref(&db.password) {
+        let Some(var_name) = db.env_password_var() else {
+            return Err(Fault::env_secret_missing(&db.name, ""));
+        };
+        return env_lookup(var_name)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Fault::env_secret_missing(&db.name, var_name));
+    }
+
+    if let Some(ref key) = db.credential_ref {
+        let account = if key.trim().is_empty() {
+            db_keyring_account(&db.name)
+        } else {
+            key.trim().to_string()
+        };
+        match store.get(&account) {
+            Ok(password) => return Ok(password),
+            Err(fault) if fault.code == "keychain.missing_credential" => {
+                if !db.password.is_empty() {
+                    return Ok(db.password.clone());
+                }
+                return Err(Fault::db_credential_missing(&db.name).with_detail(fault.detail));
+            }
+            Err(fault) => return Err(fault),
+        }
+    }
+
+    Ok(db.password.clone())
 }
 
 #[cfg(test)]
@@ -407,6 +471,56 @@ mod tests {
             fault.remediation.contains("Re-enter"),
             "{}",
             fault.remediation
+        );
+    }
+
+    fn db_cfg(name: &str, password: &str, credential_ref: Option<&str>) -> crate::config::DatabaseConfig {
+        crate::config::DatabaseConfig {
+            name: name.to_string(),
+            db_type: "clickhouse".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 9000,
+            user: "rolap".to_string(),
+            password: password.to_string(),
+            credential_ref: credential_ref.map(str::to_string),
+            store_password_in_config: !password.is_empty()
+                && !crate::config::DatabaseConfig::is_env_password_ref(password),
+            database: "foodmart".to_string(),
+            schema: None,
+            options: Default::default(),
+        }
+    }
+
+    #[test]
+    fn db_password_resolves_from_keychain_and_env_ref() {
+        let store = MemoryStore::default();
+        store.set("db:analytics", "kc-secret").unwrap();
+
+        let kc_db = db_cfg("analytics", "", Some("db:analytics"));
+        assert_eq!(
+            resolve_database_password_with(&store, &kc_db, |_| None).unwrap(),
+            "kc-secret"
+        );
+
+        let missing_kc = db_cfg("missing", "", Some("db:missing"));
+        let err = resolve_database_password_with(&store, &missing_kc, |_| None).unwrap_err();
+        assert_eq!(err.code, "keychain.missing_db_credential");
+
+        let env_db = db_cfg("envdb", "env:CH_PROD_PASS", None);
+        assert_eq!(
+            resolve_database_password_with(&store, &env_db, |k| {
+                (k == "CH_PROD_PASS").then(|| "env-secret".to_string())
+            })
+            .unwrap(),
+            "env-secret"
+        );
+        let env_err = resolve_database_password_with(&store, &env_db, |_| None).unwrap_err();
+        assert_eq!(env_err.code, "credential.env_var_missing");
+
+        let empty_db = db_cfg("local_dev", "", None);
+        assert_eq!(
+            resolve_database_password_with(&store, &empty_db, |_| None).unwrap(),
+            ""
         );
     }
 }

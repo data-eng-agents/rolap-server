@@ -1972,6 +1972,7 @@ enum ShorthandBucketKey {
     Semi {
         alias: String,
         mode: SemiMode,
+        semi_order_by: Option<String>,
         eff_cols: Vec<String>,
     },
 }
@@ -2212,8 +2213,13 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
     };
 
     // Pre-validate each aggregate measure's shorthand specification.
-    let mut bucket_specs: Vec<(AggExpr, Option<SemiMode>, Option<OffsetSpec>, Vec<String>)> =
-        Vec::with_capacity(parts.aggregates.len());
+    let mut bucket_specs: Vec<(
+        AggExpr,
+        Option<SemiMode>,
+        Option<String>,
+        Option<OffsetSpec>,
+        Vec<String>,
+    )> = Vec::with_capacity(parts.aggregates.len());
     for agg in &parts.aggregates {
         let Some(m) = cube.measure(&agg.alias) else {
             return Err(LowerError::UnknownMeasure(agg.alias.clone()));
@@ -2239,6 +2245,21 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
                 )));
             }
             Some(mode)
+        } else {
+            None
+        };
+        let semi_order_by = if semi_mode.is_some() {
+            m.semi_additive_order_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|col| {
+                    if col.contains('.') {
+                        col.to_string()
+                    } else {
+                        format!("{}.{}", cube.fact_table, col)
+                    }
+                })
         } else {
             None
         };
@@ -2312,6 +2333,7 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
         bucket_specs.push((
             agg.clone(),
             semi_mode,
+            semi_order_by,
             offset_spec,
             m.exclude_dimensions.clone(),
         ));
@@ -2340,12 +2362,13 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
         // Group branch measures into CTE buckets deterministically (insertion order).
         let mut bucket_keys: Vec<ShorthandBucketKey> = Vec::new();
         let mut bucket_aggs: Vec<Vec<AggExpr>> = Vec::new();
-        for (agg, semi_mode, offset_spec, excluded) in &bucket_specs {
+        for (agg, semi_mode, semi_order_by, offset_spec, excluded) in &bucket_specs {
             let eff_cols = effective_group_cols_for(cube, &branch.group_cols, excluded);
             let key = if let Some(mode) = semi_mode {
                 ShorthandBucketKey::Semi {
                     alias: agg.alias.clone(),
                     mode: *mode,
+                    semi_order_by: semi_order_by.clone(),
                     eff_cols,
                 }
             } else if let Some(spec) = offset_spec {
@@ -2404,6 +2427,7 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
                 ShorthandBucketKey::Semi {
                     alias,
                     mode,
+                    semi_order_by,
                     eff_cols,
                 } => {
                     let cal = cal_dim.expect("calendar dim checked");
@@ -2413,6 +2437,9 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
                     let agg = &aggs[0];
 
                     let mut extra: Vec<&str> = vec![cal_order_col.as_str()];
+                    if let Some(tie_col) = semi_order_by.as_deref() {
+                        extra.push(tie_col);
+                    }
                     if let Some(col) = agg.column.as_deref() {
                         extra.push(col);
                     }
@@ -2492,12 +2519,18 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
                         SemiMode::FirstNonEmpty => SortDir::Asc,
                         SemiMode::LastNonEmpty | SemiMode::LastPeriodDay => SortDir::Desc,
                     };
+                    let mut order_by = vec![(cal_order_col.clone(), sort_dir)];
+                    if let Some(tie_col) = semi_order_by {
+                        if *tie_col != cal_order_col {
+                            order_by.push((tie_col.clone(), sort_dir));
+                        }
+                    }
                     let rank_node = RelNode::Window {
                         source: Box::new(source),
                         columns: win_cols,
                         rank_alias: "__sa_rk".to_string(),
                         partition_by,
-                        order_by: vec![(cal_order_col, sort_dir)],
+                        order_by,
                     };
                     all_ctes.push((rank_cte.clone(), rank_node));
 
@@ -2707,7 +2740,7 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
                         table: m.cte_name.clone(),
                     }),
                     keys,
-                    kind: JoinKind::Left,
+                    kind: JoinKind::LeftNullSafe,
                 };
             }
             (name, tree)
@@ -2743,7 +2776,7 @@ fn build_shorthand_plan(combined: &[Branch], parts: &PlanParts<'_>) -> Result<Re
                         table: m.cte_name.clone(),
                     }),
                     keys,
-                    kind: JoinKind::Left,
+                    kind: JoinKind::LeftNullSafe,
                 };
             }
             (spine_name, tree)
@@ -3165,6 +3198,7 @@ cube:
       column: on_hand_qty
       aggregation: sum
       semi_additive: last_non_empty
+      semi_additive_order_by: snapshot_ts
     - name: Closing Period Stock
       column: on_hand_qty
       aggregation: sum
@@ -3237,6 +3271,10 @@ cube:
         assert!(rendered.contains("DENSE_RANK() OVER"), "{rendered}");
         assert!(rendered.contains("IS NOT NULL"), "{rendered}");
         assert!(rendered.contains("product_id"), "per-entity FK partition key must be preserved: {rendered}");
+        assert!(
+            rendered.contains("analytics.fact_daily.snapshot_ts Desc"),
+            "intraday tie-breaker column must appear in Window ORDER BY: {rendered}"
+        );
     }
 
     #[test]

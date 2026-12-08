@@ -474,6 +474,9 @@ fn read_string(a: &dyn Array, row: usize) -> Option<String> {
             .as_any()
             .downcast_ref::<arrow::array::BinaryViewArray>()
             .map(|x| String::from_utf8_lossy(x.value(row)).to_string()),
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
+            arrow::util::display::array_value_to_string(a, row).ok()
+        }
         DataType::Dictionary(_, _) => read_dict_string(a, row),
         _ => None,
     }

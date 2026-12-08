@@ -286,6 +286,10 @@ pub struct Measure {
     /// Semi-additive snapshot evaluation mode over the calendar dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semi_additive: Option<SemiAdditiveMode>,
+    /// Optional intraday tie-breaker column (e.g. `event_ts` or `seq_id`) appended
+    /// after the calendar ordering column in `DENSE_RANK() OVER (ORDER BY ...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semi_additive_order_by: Option<String>,
 }
 
 /// Row-security rule of a role: restrict `dimension` by `predicate`.
@@ -643,9 +647,28 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
         if m.semi_additive.is_some() && !cube_has_calendar_dimension(cube) {
             errors.push(ValidationError::new(
                 "semi-additive-requires-calendar",
-                where_,
+                where_.clone(),
                 "semi_additive measures require a calendar/time dimension on the cube (set is_calendar: true or add a time_part level)",
             ));
+        }
+        if let Some(raw_tie) = m.semi_additive_order_by.as_deref() {
+            let trimmed = raw_tie.trim();
+            if trimmed.is_empty() || !is_safe_column_ident(trimmed) {
+                errors.push(ValidationError::new(
+                    "invalid-semi-additive-order-by",
+                    where_.clone(),
+                    format!(
+                        "invalid semi_additive_order_by '{raw_tie}': expected a non-empty SQL column identifier ([A-Za-z0-9_.])"
+                    ),
+                ));
+            }
+            if m.semi_additive.is_none() {
+                errors.push(ValidationError::new(
+                    "semi-additive-order-by-requires-semi-additive",
+                    where_,
+                    "semi_additive_order_by can only be set on measures that also declare semi_additive",
+                ));
+            }
         }
     }
 
@@ -781,6 +804,16 @@ fn cube_has_calendar_dimension(cube: &Cube) -> bool {
     })
 }
 
+fn is_safe_column_ident(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +841,7 @@ mod tests {
                     offset_key: None,
                     exclude_dimensions: Vec::new(),
                     semi_additive: None,
+                    semi_additive_order_by: None,
                 },
                 Measure {
                     name: "Average Order Value".to_string(),
@@ -824,6 +858,7 @@ mod tests {
                     offset_key: None,
                     exclude_dimensions: Vec::new(),
                     semi_additive: None,
+                    semi_additive_order_by: None,
                 },
             ],
             dimensions: vec![Dimension {
@@ -1094,10 +1129,22 @@ cube:
         cube.measures[0].offset = Some("last year please".to_string());
         cube.measures[0].exclude_dimensions = vec!["MissingDim".to_string()];
         cube.measures[0].semi_additive = Some(SemiAdditiveMode::LastPeriodDay);
+        cube.measures[0].semi_additive_order_by = Some("bad ident; DROP".to_string());
         let errs = validate_cube(&cube);
         let rules: Vec<&str> = errs.iter().map(|e| e.rule).collect();
         assert!(rules.contains(&"invalid-measure-offset"), "{rules:?}");
         assert!(rules.contains(&"unknown-excluded-dimension"), "{rules:?}");
         assert!(rules.contains(&"semi-additive-requires-calendar"), "{rules:?}");
+        assert!(rules.contains(&"invalid-semi-additive-order-by"), "{rules:?}");
+
+        let mut plain = example_cube();
+        plain.measures[0].semi_additive_order_by = Some("snapshot_ts".to_string());
+        let errs2 = validate_cube(&plain);
+        assert!(
+            errs2
+                .iter()
+                .any(|e| e.rule == "semi-additive-order-by-requires-semi-additive"),
+            "{errs2:?}"
+        );
     }
 }

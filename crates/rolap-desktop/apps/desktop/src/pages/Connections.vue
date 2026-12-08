@@ -30,6 +30,8 @@ const connections = computed(() => connStore.connections)
 const dialogOpen = ref(false)
 const editing = ref<Connection | null>(null)
 const saving = ref(false)
+const allowConfigStorage = ref(false)
+const showConfigStorageOptIn = ref(false)
 const form = ref<ConnectionDraft>(blankDraft())
 
 function blankDraft(): ConnectionDraft {
@@ -86,6 +88,8 @@ onMounted(() => connStore.reload())
  */
 const openDialog = (conn?: Connection) => {
   editing.value = conn || null
+  allowConfigStorage.value = false
+  showConfigStorageOptIn.value = false
   form.value = conn
     ? {
         name: conn.name,
@@ -109,13 +113,17 @@ const submitForm = async () => {
   }
   saving.value = true
   try {
-    await connStore.save(form.value, editing.value?.name)
+    await connStore.save(form.value, editing.value?.name, allowConfigStorage.value)
     dialogOpen.value = false
     toast.success(editing.value ? 'Saved' : 'Added')
   } catch (e: any) {
     // The command rejected the edit, so nothing changed. Say why rather than
     // closing the dialog over a config that was not applied.
-    toast.error(String(e?.message ?? e))
+    const msg = String(e?.message ?? e)
+    if (msg.toLowerCase().includes('keychain')) {
+      showConfigStorageOptIn.value = true
+    }
+    toast.error(msg)
   } finally {
     saving.value = false
   }
@@ -269,10 +277,24 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
             <Database class="h-5 w-5 text-primary" />
           </div>
           <div class="min-w-0">
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <h3 class="font-medium truncate">{{ conn.name }}</h3>
               <Badge variant="secondary">{{ dbTypeLabel(conn.type) }}</Badge>
               <Badge v-if="conn.active" variant="default">Active</Badge>
+              <Badge
+                v-if="conn.password_in_config"
+                variant="outline"
+                class="border-warning/50 text-warning"
+                title="Password is stored in OlapAssist.yaml. Re-enter password or use env:VAR_NAME to store it in the OS keychain."
+              >
+                Password in config file
+              </Badge>
+              <Badge v-else-if="conn.credential_storage === 'keychain'" variant="outline">
+                Keychain
+              </Badge>
+              <Badge v-else-if="conn.credential_storage === 'env'" variant="outline">
+                Env var
+              </Badge>
             </div>
             <p class="text-sm text-muted-foreground truncate">{{ conn.host }}:{{ conn.port }} / {{ conn.database }}</p>
           </div>
@@ -335,17 +357,26 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
             <Input id="user" v-model="form.user" placeholder="User" />
           </div>
           <div class="space-y-2">
-            <Label for="password">Password</Label>
+            <Label for="password">Password (OS keychain or env:VAR_NAME)</Label>
             <Input
               id="password"
               type="password"
               v-model="form.password"
-              :placeholder="editing ? 'Unchanged' : 'Password'"
+              :placeholder="editing ? 'Unchanged (or enter new / env:VAR_NAME)' : 'Password or env:VAR_NAME'"
               autocomplete="new-password"
             />
             <p v-if="editing" class="text-xs text-muted-foreground">
-              Leave blank to keep the stored password.
+              Leave blank to keep the stored password. Secrets are stored in the OS keychain when available.
             </p>
+            <label
+              v-if="showConfigStorageOptIn"
+              class="mt-1.5 flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 p-2 text-xs text-warning"
+            >
+              <input v-model="allowConfigStorage" type="checkbox" class="mt-0.5 accent-primary" />
+              <span>
+                OS keychain unavailable: store password in local OlapAssist.yaml (less protected; badged on connection card)
+              </span>
+            </label>
           </div>
         </div>
         <div class="space-y-2">

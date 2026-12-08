@@ -63,12 +63,17 @@ test('fromWire round-trips options cleanly and never synthesizes password', () =
       database: 'rolap_sales',
       schema: 'templates/connections/starrocks_cube.yaml',
       options: { catalog: 'default_catalog', empty: '' },
+      has_password: true,
+      credential_storage: 'keychain',
+      password_in_config: false,
     },
     'StarRocks Local',
   )
   assert.equal(conn.active, true)
   assert.equal(conn.schema_file, 'templates/connections/starrocks_cube.yaml')
   assert.deepEqual(conn.options, { catalog: 'default_catalog' })
+  assert.equal(conn.credential_storage, 'keychain')
+  assert.equal(conn.password_in_config, false)
   assert.equal('password' in conn, false)
 })
 

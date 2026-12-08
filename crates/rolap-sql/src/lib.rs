@@ -259,7 +259,13 @@ fn has_outer_join(node: &RelNode) -> bool {
     match node {
         RelNode::Join {
             left, right, kind, ..
-        } => *kind == rolap_ir::JoinKind::Left || has_outer_join(left) || has_outer_join(right),
+        } => {
+            matches!(
+                kind,
+                rolap_ir::JoinKind::Left | rolap_ir::JoinKind::LeftNullSafe
+            ) || has_outer_join(left)
+                || has_outer_join(right)
+        }
         RelNode::Filter { source, .. }
         | RelNode::Aggregate { source, .. }
         | RelNode::Project { source, .. }
@@ -519,12 +525,21 @@ fn render_select(sel: &Select, dialect: Dialect, cte_names: &[String]) -> Result
         }
         let cond = keys
             .iter()
-            .map(|(l, r)| format!("{l} = {r}"))
+            .map(|(l, r)| match kind {
+                rolap_ir::JoinKind::LeftNullSafe => match dialect {
+                    Dialect::Doris | Dialect::StarRocks => format!("{l} <=> {r}"),
+                    Dialect::DuckDB => format!("{l} IS NOT DISTINCT FROM {r}"),
+                    Dialect::ClickHouse => {
+                        format!("({l} = {r} OR ({l} IS NULL AND {r} IS NULL))")
+                    }
+                },
+                rolap_ir::JoinKind::Inner | rolap_ir::JoinKind::Left => format!("{l} = {r}"),
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
         let join_kw = match kind {
             rolap_ir::JoinKind::Inner => "INNER JOIN",
-            rolap_ir::JoinKind::Left => "LEFT JOIN",
+            rolap_ir::JoinKind::Left | rolap_ir::JoinKind::LeftNullSafe => "LEFT JOIN",
         };
         sql.push_str(&format!("\n{join_kw} {table} ON {cond}"));
     }

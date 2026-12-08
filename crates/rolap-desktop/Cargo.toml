@@ -31,6 +31,7 @@ sha2 = { workspace = true }
 rustls = { workspace = true }
 keyring = { workspace = true }
 rolap-logging = { path = "../rolap-logging" }
+rolap-semantic = { path = "../rolap-semantic" }
 
 [dev-dependencies]
 # Test-only: generates the self-signed certificate the pinning test serves over

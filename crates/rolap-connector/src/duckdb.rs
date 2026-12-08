@@ -13,22 +13,28 @@
 //! session creation, and executes statements concurrently.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
 use adbc_core::{Connection, Database, Driver, Statement, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::ManagedDriver;
 use arrow::record_batch::RecordBatch;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify, Semaphore};
 
 use super::{Endpoint, Error};
 
 /// Guards only dynamic-library driver loading (`ManagedDriver::load_from_name`),
 /// never query execution — so concurrent queries run in parallel across workers.
 static DRIVER_LOAD_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// DuckDB v2 engine, Lakehouse extension, and resource-guardrail configuration.
 #[derive(Clone, PartialEq, Eq)]
@@ -50,6 +56,12 @@ pub struct DuckDbConfig {
     pub attach_statements: Vec<String>,
     /// Number of warm worker connections in [`DuckDbPool`] (default 4).
     pub pool_size: usize,
+    /// Maximum queued + executing queries permitted before backpressure timeout (default 8).
+    pub max_queued: usize,
+    /// Timeout waiting for a worker/queue permit (default 15s).
+    pub acquire_timeout: Duration,
+    /// Per-query execution timeout (default 60s).
+    pub query_timeout: Duration,
 }
 
 impl std::fmt::Debug for DuckDbConfig {
@@ -66,6 +78,9 @@ impl std::fmt::Debug for DuckDbConfig {
             )
             .field("attach_statements", &self.attach_statements)
             .field("pool_size", &self.pool_size)
+            .field("max_queued", &self.max_queued)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("query_timeout", &self.query_timeout)
             .finish()
     }
 }
@@ -81,6 +96,9 @@ impl Default for DuckDbConfig {
             secret_statements: Vec::new(),
             attach_statements: Vec::new(),
             pool_size: 4,
+            max_queued: 8,
+            acquire_timeout: Duration::from_secs(15),
+            query_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -106,9 +124,23 @@ impl DuckDbConfig {
             .and_then(|v| v.parse::<usize>().ok())
             .map(|n| n.clamp(1, 32))
             .unwrap_or(4);
+        let max_queued = env_non_empty("ROLAP_DUCKDB_MAX_QUEUE")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(pool_size, 256))
+            .unwrap_or((pool_size * 2).max(4));
         let threads = env_non_empty("ROLAP_DUCKDB_THREADS")
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0);
+        let acquire_timeout = env_non_empty("ROLAP_DUCKDB_ACQUIRE_TIMEOUT_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(15));
+        let query_timeout = env_non_empty("ROLAP_DUCKDB_TIMEOUT_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(60));
         Self {
             memory_limit: env_non_empty("ROLAP_DUCKDB_MEMORY_LIMIT"),
             threads,
@@ -118,6 +150,9 @@ impl DuckDbConfig {
             secret_statements: Vec::new(),
             attach_statements: Vec::new(),
             pool_size,
+            max_queued,
+            acquire_timeout,
+            query_timeout,
         }
     }
 
@@ -134,32 +169,93 @@ impl DuckDbConfig {
     }
 }
 
+struct ActiveQuerySignal {
+    cancelled: AtomicBool,
+    notify: Arc<Notify>,
+}
+
+impl ActiveQuerySignal {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
 struct PoolJob {
     path: String,
     driver_spec: String,
     entrypoints: Vec<Option<Vec<u8>>>,
     config: DuckDbConfig,
     sql: String,
+    signal: Arc<ActiveQuerySignal>,
     reply: oneshot::Sender<Result<Vec<RecordBatch>, Error>>,
 }
 
-/// Concurrent worker-thread pool for DuckDB ADBC connections.
+struct WorkersShared {
+    queue: Mutex<VecDeque<PoolJob>>,
+    cvar: Condvar,
+    shutdown: AtomicBool,
+    active: Mutex<HashMap<String, Arc<ActiveQuerySignal>>>,
+}
+
+struct PoolInner {
+    workers: Arc<WorkersShared>,
+    permits: Arc<Semaphore>,
+    config: DuckDbConfig,
+    worker_count: usize,
+}
+
+impl Drop for PoolInner {
+    fn drop(&mut self) {
+        self.workers.shutdown.store(true, Ordering::Release);
+        self.workers.cvar.notify_all();
+    }
+}
+
+struct ActiveQueryGuard {
+    workers: Arc<WorkersShared>,
+    qid: Option<String>,
+}
+
+impl Drop for ActiveQueryGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.qid.take() {
+            lock_unpoisoned(&self.workers.active).remove(&id);
+        }
+    }
+}
+
+/// Concurrent worker-thread pool for DuckDB ADBC connections with bounded
+/// backpressure, shared idle-worker dispatch, per-query timeouts, and active
+/// query cancellation.
 ///
 /// Each worker thread holds a warm `ManagedConnection` for the current
-/// `(path, driver_spec, config)` tuple and runs queries independently of other
-/// workers, avoiding both global `DUCKDB_LOCK` serialization and `!Send` FFI traps.
+/// `(path, driver_spec, config)` tuple and pulls the next queued query as soon
+/// as it becomes idle, avoiding both global `DUCKDB_LOCK` serialization and
+/// round-robin head-of-line blocking while guaranteeing `!Send` FFI safety.
 #[derive(Clone)]
 pub struct DuckDbPool {
-    workers: Arc<Vec<mpsc::Sender<PoolJob>>>,
-    next: Arc<AtomicUsize>,
-    config: DuckDbConfig,
+    inner: Arc<PoolInner>,
 }
 
 impl std::fmt::Debug for DuckDbPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DuckDbPool")
-            .field("workers", &self.workers.len())
-            .field("config", &self.config)
+            .field("workers", &self.inner.worker_count)
+            .field("max_queued", &self.inner.config.max_queued)
+            .field("query_timeout", &self.inner.config.query_timeout)
+            .field("config", &self.inner.config)
             .finish()
     }
 }
@@ -167,45 +263,157 @@ impl std::fmt::Debug for DuckDbPool {
 impl DuckDbPool {
     pub fn new(config: DuckDbConfig) -> Self {
         let count = config.pool_size.clamp(1, 32);
-        let mut workers = Vec::with_capacity(count);
+        let max_queued = config.max_queued.max(count).clamp(1, 256);
+        let workers = Arc::new(WorkersShared {
+            queue: Mutex::new(VecDeque::new()),
+            cvar: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            active: Mutex::new(HashMap::new()),
+        });
         for idx in 0..count {
-            let (tx, rx) = mpsc::channel::<PoolJob>();
+            let shared = Arc::clone(&workers);
             let _ = std::thread::Builder::new()
                 .name(format!("rolap-duckdb-worker-{idx}"))
-                .spawn(move || worker_loop(rx));
-            workers.push(tx);
+                .spawn(move || worker_loop(shared));
         }
         Self {
-            workers: Arc::new(workers),
-            next: Arc::new(AtomicUsize::new(0)),
-            config,
+            inner: Arc::new(PoolInner {
+                workers,
+                permits: Arc::new(Semaphore::new(max_queued)),
+                config,
+                worker_count: count,
+            }),
         }
     }
 
     pub fn config(&self) -> &DuckDbConfig {
-        &self.config
+        &self.inner.config
+    }
+
+    pub fn active_count(&self) -> usize {
+        lock_unpoisoned(&self.inner.workers.active).len()
     }
 
     pub async fn execute(&self, endpoint: &Endpoint, sql: &str) -> Result<Vec<RecordBatch>, Error> {
+        self.execute_with_id(endpoint, sql, None).await
+    }
+
+    pub async fn execute_with_id(
+        &self,
+        endpoint: &Endpoint,
+        sql: &str,
+        query_id: Option<&str>,
+    ) -> Result<Vec<RecordBatch>, Error> {
         let path = resolve_db_path(&endpoint.endpoint)?;
         let driver_spec = resolve_driver_spec();
         let entrypoints = resolve_entrypoints();
+        let signal = Arc::new(ActiveQuerySignal::new());
+
+        let tracked_id = match query_id {
+            Some(raw) => {
+                let clean = raw.trim();
+                if clean.is_empty() {
+                    return Err(Error::Execution(
+                        "duckdb: query_id must not be empty".to_string(),
+                    ));
+                }
+                let mut active = lock_unpoisoned(&self.inner.workers.active);
+                if active.contains_key(clean) {
+                    return Err(Error::Execution(format!(
+                        "duckdb: duplicate active query_id {clean:?}"
+                    )));
+                }
+                active.insert(clean.to_string(), Arc::clone(&signal));
+                Some(clean.to_string())
+            }
+            None => None,
+        };
+        let _active_guard = ActiveQueryGuard {
+            workers: Arc::clone(&self.inner.workers),
+            qid: tracked_id.clone(),
+        };
+
+        let acquire_timeout = self.inner.config.acquire_timeout;
+        let _permit = tokio::select! {
+            _ = signal.notify.notified() => {
+                signal.cancel();
+                return Err(Error::Execution("duckdb: query cancelled".to_string()));
+            }
+            res = tokio::time::timeout(acquire_timeout, self.inner.permits.clone().acquire_owned()) => {
+                match res {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(_)) => return Err(Error::Execution("duckdb pool closed".to_string())),
+                    Err(_) => {
+                        return Err(Error::Execution(format!(
+                            "duckdb: queue saturated (timed out waiting for worker after {}ms)",
+                            acquire_timeout.as_millis()
+                        )));
+                    }
+                }
+            }
+        };
+
+        if signal.is_cancelled() {
+            return Err(Error::Execution("duckdb: query cancelled".to_string()));
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = PoolJob {
             path,
             driver_spec,
             entrypoints,
-            config: self.config.clone(),
+            config: self.inner.config.clone(),
             sql: sql.to_string(),
+            signal: Arc::clone(&signal),
             reply: reply_tx,
         };
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        self.workers[slot]
-            .send(job)
-            .map_err(|_| Error::Execution("duckdb worker channel closed".to_string()))?;
-        reply_rx
-            .await
-            .map_err(|_| Error::Execution("duckdb worker dropped response".to_string()))?
+        {
+            let mut q = lock_unpoisoned(&self.inner.workers.queue);
+            q.push_back(job);
+        }
+        self.inner.workers.cvar.notify_one();
+
+        let query_timeout = self.inner.config.query_timeout;
+        tokio::select! {
+            res = reply_rx => {
+                res.map_err(|_| Error::Execution("duckdb worker dropped response".to_string()))?
+            }
+            _ = signal.notify.notified() => {
+                signal.cancel();
+                Err(Error::Execution("duckdb: query cancelled".to_string()))
+            }
+            _ = tokio::time::sleep(query_timeout) => {
+                signal.cancel();
+                Err(Error::Execution(format!(
+                    "duckdb: query timed out after {}ms",
+                    query_timeout.as_millis()
+                )))
+            }
+        }
+    }
+
+    /// Cancel a queued or executing DuckDB query tracked in this pool.
+    /// Fails closed when no active query matches `query_id`.
+    pub async fn cancel(&self, query_id: &str) -> Result<(), Error> {
+        let clean = query_id.trim();
+        if clean.is_empty() {
+            return Err(Error::Execution(
+                "duckdb: refusing to cancel empty query id".to_string(),
+            ));
+        }
+        let maybe_signal = {
+            let guard = lock_unpoisoned(&self.inner.workers.active);
+            guard.get(clean).cloned()
+        };
+        match maybe_signal {
+            Some(sig) => {
+                sig.cancel();
+                Ok(())
+            }
+            None => Err(Error::Execution(format!(
+                "duckdb: no active query with id {clean:?}"
+            ))),
+        }
     }
 }
 
@@ -216,19 +424,28 @@ pub async fn execute(endpoint: &Endpoint, sql: &str) -> Result<Vec<RecordBatch>,
     let driver_spec = resolve_driver_spec();
     let entrypoints = resolve_entrypoints();
     let config = DuckDbConfig::from_env();
+    let query_timeout = config.query_timeout;
     let sql = sql.to_string();
-    tokio::task::spawn_blocking(move || {
+    let handle = tokio::task::spawn_blocking(move || {
         let mut session = open_session(&path, &driver_spec, &entrypoints, &config)?;
         run_statement(&mut session.conn, &sql)
-    })
-    .await
-    .map_err(|e| Error::Execution(format!("duckdb task: {e}")))?
+    });
+    tokio::time::timeout(query_timeout, handle)
+        .await
+        .map_err(|_| {
+            Error::Execution(format!(
+                "duckdb: query timed out after {}ms",
+                query_timeout.as_millis()
+            ))
+        })?
+        .map_err(|e| Error::Execution(format!("duckdb task: {e}")))?
 }
 
-/// Cancellation is not supported at the ADBC layer for embedded DuckDB.
+/// Standalone cancel helper when invoked without a [`DuckDbPool`].
+/// Pooled callers should route cancellation through [`DuckDbPool::cancel`].
 pub async fn cancel(_query_id: &str) -> Result<(), Error> {
     Err(Error::NotImplemented(
-        "duckdb cancel (embedded engine; no kill endpoint)",
+        "duckdb standalone cancel requires a DuckDbPool",
     ))
 }
 
@@ -549,9 +766,28 @@ struct WorkerSession {
     conn: AdbcConnection,
 }
 
-fn worker_loop(rx: mpsc::Receiver<PoolJob>) {
+fn next_job(shared: &WorkersShared) -> Option<PoolJob> {
+    let mut guard = lock_unpoisoned(&shared.queue);
+    loop {
+        if let Some(job) = guard.pop_front() {
+            return Some(job);
+        }
+        if shared.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        guard = shared.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn worker_loop(shared: Arc<WorkersShared>) {
     let mut cached: Option<WorkerSession> = None;
-    while let Ok(job) = rx.recv() {
+    while let Some(job) = next_job(&shared) {
+        if job.signal.is_cancelled() {
+            let _ = job
+                .reply
+                .send(Err(Error::Execution("duckdb: query cancelled".to_string())));
+            continue;
+        }
         let key = (
             job.path.clone(),
             job.driver_spec.clone(),
@@ -568,12 +804,22 @@ fn worker_loop(rx: mpsc::Receiver<PoolJob>) {
                 }
             }
         }
+        if job.signal.is_cancelled() {
+            let _ = job
+                .reply
+                .send(Err(Error::Execution("duckdb: query cancelled".to_string())));
+            continue;
+        }
         let res = match cached.as_mut() {
-            Some(session) => run_statement(&mut session.conn, &job.sql),
+            Some(session) => run_statement_cancellable(
+                &mut session.conn,
+                &job.sql,
+                Some(&job.signal.cancelled),
+            ),
             None => Err(Error::Connection("duckdb session unavailable".to_string())),
         };
         if res.is_err() {
-            // Evict broken/stale connection so next call cleanly re-opens.
+            // Evict broken/cancelled/timed-out connection so next call cleanly re-opens.
             cached = None;
         }
         let _ = job.reply.send(res);
@@ -589,9 +835,7 @@ fn open_session(
     let mut driver: Option<ManagedDriver> = None;
     let mut last_err = None;
     {
-        let _load_guard = DRIVER_LOAD_LOCK
-            .lock()
-            .map_err(|e| Error::Execution(format!("duckdb driver load lock: {e}")))?;
+        let _load_guard = lock_unpoisoned(&DRIVER_LOAD_LOCK);
         for ep in entrypoints {
             match ManagedDriver::load_from_name(
                 driver_spec,
@@ -639,6 +883,17 @@ fn open_session(
 }
 
 fn run_statement(conn: &mut AdbcConnection, sql: &str) -> Result<Vec<RecordBatch>, Error> {
+    run_statement_cancellable(conn, sql, None)
+}
+
+fn run_statement_cancellable(
+    conn: &mut AdbcConnection,
+    sql: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Vec<RecordBatch>, Error> {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(Error::Execution("duckdb: query cancelled".to_string()));
+    }
     let mut stmt = conn
         .new_statement()
         .map_err(|e| Error::Execution(format!("duckdb statement: {e:?}")))?;
@@ -647,9 +902,14 @@ fn run_statement(conn: &mut AdbcConnection, sql: &str) -> Result<Vec<RecordBatch
     let reader = stmt
         .execute()
         .map_err(|e| Error::Execution(format!("duckdb execute: {e:?}")))?;
-    reader
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Error::Execution(format!("duckdb batches: {e:?}")))
+    let mut batches = Vec::new();
+    for batch_res in reader {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(Error::Execution("duckdb: query cancelled".to_string()));
+        }
+        batches.push(batch_res.map_err(|e| Error::Execution(format!("duckdb batches: {e:?}")))?);
+    }
+    Ok(batches)
 }
 
 #[cfg(test)]
@@ -686,6 +946,7 @@ mod tests {
                 "ATTACH 's3://bucket/warehouse' AS lake (TYPE ICEBERG);".to_string(),
             ],
             pool_size: 2,
+            ..Default::default()
         };
         let debug_text = format!("{cfg:?}");
         assert!(
@@ -802,5 +1063,60 @@ mod tests {
             None => std::env::remove_var("ROLAP_DUCKDB_DRIVER"),
         }
         assert!(result.is_err(), "bogus driver must fail, not hang");
+    }
+
+    #[tokio::test]
+    async fn pool_enforces_backpressure_timeout_and_cancel() {
+        let pool = DuckDbPool::new(DuckDbConfig {
+            pool_size: 1,
+            max_queued: 1,
+            acquire_timeout: Duration::from_millis(50),
+            query_timeout: Duration::from_millis(120),
+            ..Default::default()
+        });
+        assert_eq!(pool.active_count(), 0);
+
+        // Unknown/inactive cancel requests fail closed.
+        assert!(pool.cancel("nonexistent-qid").await.is_err());
+        assert!(pool.cancel("").await.is_err());
+
+        // Hold the sole semaphore permit to simulate a saturated pool queue.
+        let held = pool.inner.permits.clone().acquire_owned().await.unwrap();
+        let ep = Endpoint {
+            endpoint: ":memory:".to_string(),
+            username: String::new(),
+            password: String::new(),
+            database: String::new(),
+        };
+
+        // Second caller waiting on the saturated queue hits acquire_timeout cleanly.
+        let saturated_err = pool
+            .execute_with_id(&ep, "SELECT 1", Some("qid-sat"))
+            .await
+            .unwrap_err();
+        assert!(
+            saturated_err.to_string().contains("queue saturated"),
+            "unexpected error: {saturated_err}"
+        );
+        assert_eq!(pool.active_count(), 0);
+
+        // A queued query can be cancelled by query_id while waiting on semaphore backpressure.
+        let pool_clone = pool.clone();
+        let ep_clone = ep.clone();
+        let handle = tokio::spawn(async move {
+            pool_clone
+                .execute_with_id(&ep_clone, "SELECT 1", Some("qid-cancel-me"))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        pool.cancel("qid-cancel-me").await.unwrap();
+        let cancel_err = handle.await.unwrap().unwrap_err();
+        assert!(
+            cancel_err.to_string().contains("cancelled"),
+            "unexpected error: {cancel_err}"
+        );
+        drop(held);
+        assert_eq!(pool.active_count(), 0);
     }
 }

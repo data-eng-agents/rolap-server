@@ -337,6 +337,29 @@ fn capabilities_from(info: &serde_json::Value) -> (u64, Vec<String>, String) {
     (api_version, capabilities, version)
 }
 
+fn database_summary_json(d: &DatabaseConfig) -> serde_json::Value {
+    // `user` and `schema` are included so the edit form can be prefilled.
+    // `password` is deliberately omitted: only credential storage metadata
+    // crosses into the UI.
+    serde_json::json!({
+        "name": d.name,
+        "type": d.db_type,
+        "host": d.host,
+        "port": d.port,
+        "user": d.user,
+        "database": d.database,
+        "schema": d.schema,
+        "options": d.options,
+        "has_password": d.has_password(),
+        "credential_storage": d.credential_storage_mode(),
+        "password_in_config": d.keeps_password_in_config(),
+    })
+}
+
+fn resolve_db_password_for_cmd(db: &DatabaseConfig, command: &str) -> Result<String, String> {
+    crate::credentials::resolve_database_password(db).map_err(|f| cmd_fault(command, f))
+}
+
 /// List configured databases from OlapAssist.yaml.
 #[tauri::command]
 pub fn list_databases(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
@@ -344,27 +367,7 @@ pub fn list_databases(state: State<'_, AppState>) -> Result<serde_json::Value, S
         .assist_config
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
-    let dbs: Vec<serde_json::Value> = config
-        .databases
-        .iter()
-        .map(|d| {
-            // `user` and `schema` are included so the edit form can be
-            // prefilled. `password` is deliberately NOT: it is stored in
-            // plain YAML either way, but there is no reason to hand it to
-            // every list render, and the edit form treats a blank password
-            // as "unchanged" (see `update_database`).
-            serde_json::json!({
-                "name": d.name,
-                "type": d.db_type,
-                "host": d.host,
-                "port": d.port,
-                "user": d.user,
-                "database": d.database,
-                "schema": d.schema,
-                "options": d.options,
-            })
-        })
-        .collect();
+    let dbs: Vec<serde_json::Value> = config.databases.iter().map(database_summary_json).collect();
     Ok(serde_json::json!({ "databases": dbs }))
 }
 
@@ -378,16 +381,7 @@ pub fn get_active_database(state: State<'_, AppState>) -> Result<serde_json::Val
     let db = config
         .active_database()
         .map_err(|e| cmd_err("active_database", e))?;
-    Ok(serde_json::json!({
-        "name": db.name,
-        "type": db.db_type,
-        "host": db.host,
-        "port": db.port,
-        "user": db.user,
-        "database": db.database,
-        "schema": db.schema,
-        "options": db.options,
-    }))
+    Ok(database_summary_json(db))
 }
 
 /// Add a new database configuration to OlapAssist.yaml
@@ -395,16 +389,48 @@ pub fn get_active_database(state: State<'_, AppState>) -> Result<serde_json::Val
 pub fn add_database(
     state: State<'_, AppState>,
     database: DatabaseConfig,
+    allow_config_storage: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    let mut database = database;
     let mut config = state
         .assist_config
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
 
-    edit_databases(&mut config, |cfg| {
-        // A duplicate name is rejected rather than merged: the name is the key
-        // that both `active` and `remove_database` address an entry by, so two
-        // entries sharing one would make those operations ambiguous.
+    if config.databases.iter().any(|d| d.name == database.name) {
+        return Err(cmd_err(
+            "add_database",
+            format!("Database with name '{}' already exists", database.name),
+        ));
+    }
+
+    let raw_password = database.password.clone();
+    if DatabaseConfig::is_env_password_ref(&raw_password) {
+        database.set_env_password_ref(raw_password.clone());
+    }
+
+    let mut dry = config.clone();
+    dry.databases.push(database.clone());
+    dry.validate().map_err(|e| cmd_err("add_database", e))?;
+
+    let mut wrote_keychain = false;
+    if !raw_password.is_empty() && !DatabaseConfig::is_env_password_ref(&raw_password) {
+        match crate::credentials::save_database_password(&database.name, &raw_password) {
+            Ok(()) => {
+                database.set_password_storage(raw_password, PasswordStorage::Keychain);
+                wrote_keychain = true;
+            }
+            Err(fault) => {
+                if !allow_config_storage.unwrap_or(false) {
+                    return Err(cmd_fault("add_database", fault));
+                }
+                database.set_password_storage(raw_password, PasswordStorage::ConfigFile);
+            }
+        }
+    }
+
+    let db_name = database.name.clone();
+    if let Err(err) = edit_databases(&mut config, |cfg| {
         if cfg.databases.iter().any(|d| d.name == database.name) {
             return Err(format!(
                 "Database with name '{}' already exists",
@@ -413,7 +439,12 @@ pub fn add_database(
         }
         cfg.databases.push(database);
         Ok(())
-    })?;
+    }) {
+        if wrote_keychain {
+            let _ = crate::credentials::forget_database_password(&db_name);
+        }
+        return Err(err);
+    }
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -430,6 +461,7 @@ pub fn update_database(
     state: State<'_, AppState>,
     previous_name: String,
     database: DatabaseConfig,
+    allow_config_storage: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let mut database = database;
     let mut config = state
@@ -437,39 +469,112 @@ pub fn update_database(
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
 
-    edit_databases(&mut config, |cfg| {
+    let Some(pos) = config.databases.iter().position(|d| d.name == previous_name) else {
+        return Err(cmd_err(
+            "update_database",
+            format!("Database '{previous_name}' not found"),
+        ));
+    };
+    if database.name != previous_name && config.databases.iter().any(|d| d.name == database.name) {
+        return Err(cmd_err(
+            "update_database",
+            format!(
+                "Cannot rename '{previous_name}' to '{}': that name is already in use",
+                database.name
+            ),
+        ));
+    }
+
+    let existing = config.databases[pos].clone();
+    let raw_password = database.password.clone();
+
+    if DatabaseConfig::is_env_password_ref(&raw_password) {
+        database.set_env_password_ref(raw_password.clone());
+    } else if raw_password.is_empty() {
+        // Blank password means "leave stored credentials unchanged".
+        database.password = existing.password.clone();
+        database.credential_ref = existing.credential_ref.clone();
+        database.store_password_in_config = existing.store_password_in_config;
+    }
+
+    let mut dry = config.clone();
+    dry.databases[pos] = database.clone();
+    dry.validate().map_err(|e| cmd_err("update_database", e))?;
+
+    let mut wrote_new_keychain = false;
+    let mut old_key_to_forget: Option<String> = None;
+
+    if !raw_password.is_empty() && !DatabaseConfig::is_env_password_ref(&raw_password) {
+        match crate::credentials::save_database_password(&database.name, &raw_password) {
+            Ok(()) => {
+                database.set_password_storage(raw_password, PasswordStorage::Keychain);
+                wrote_new_keychain = true;
+            }
+            Err(fault) => {
+                if !allow_config_storage.unwrap_or(false) {
+                    return Err(cmd_fault("update_database", fault));
+                }
+                database.set_password_storage(raw_password, PasswordStorage::ConfigFile);
+            }
+        }
+        if existing.credential_ref.is_some() && previous_name != database.name {
+            old_key_to_forget = Some(previous_name.clone());
+        }
+    } else if DatabaseConfig::is_env_password_ref(&raw_password) {
+        if existing.credential_ref.is_some() {
+            old_key_to_forget = Some(previous_name.clone());
+        }
+    } else if existing.credential_ref.is_some() && previous_name != database.name {
+        match crate::credentials::resolve_database_password(&existing) {
+            Ok(secret) => match crate::credentials::save_database_password(&database.name, &secret)
+            {
+                Ok(()) => {
+                    database.credential_ref =
+                        Some(crate::credentials::db_keyring_account(&database.name));
+                    wrote_new_keychain = true;
+                    old_key_to_forget = Some(previous_name.clone());
+                }
+                Err(fault) => {
+                    if !allow_config_storage.unwrap_or(false) {
+                        return Err(cmd_fault("update_database", fault));
+                    }
+                    database.set_password_storage(secret, PasswordStorage::ConfigFile);
+                    old_key_to_forget = Some(previous_name.clone());
+                }
+            },
+            Err(fault) if fault.code == "keychain.missing_db_credential" => {
+                database.credential_ref =
+                    Some(crate::credentials::db_keyring_account(&database.name));
+            }
+            Err(fault) => return Err(cmd_fault("update_database", fault)),
+        }
+    }
+
+    let new_name = database.name.clone();
+    if let Err(err) = edit_databases(&mut config, |cfg| {
         let Some(pos) = cfg.databases.iter().position(|d| d.name == previous_name) else {
             return Err(format!("Database '{previous_name}' not found"));
         };
-        // Renaming onto another entry's name would produce two databases the
-        // config can no longer distinguish, for the same reason `add` rejects
-        // duplicates.
-        if database.name != previous_name && cfg.databases.iter().any(|d| d.name == database.name) {
+        if new_name != previous_name && cfg.databases.iter().any(|d| d.name == new_name) {
             return Err(format!(
-                "Cannot rename '{previous_name}' to '{}': that name is already in use",
-                database.name
+                "Cannot rename '{previous_name}' to '{new_name}': that name is already in use"
             ));
         }
-        // A blank password means "leave it alone", not "clear it".
-        //
-        // `list_databases` deliberately does not return passwords, so the edit
-        // form cannot prefill this field and submits an empty string for a
-        // database whose password the user never touched. Treating that as a
-        // literal value would silently destroy the credential on every rename
-        // or host fix - and the connection would only fail later, at connect
-        // time, far from the edit that broke it.
-        if database.password.is_empty() {
-            database.password = cfg.databases[pos].password.clone();
-        }
         cfg.databases[pos] = database;
-        // A rename must follow through to `active`, or the file is left
-        // pointing at a database that no longer exists and every later read of
-        // `active_database()` fails.
         if cfg.active.as_deref() == Some(previous_name.as_str()) {
-            cfg.active = Some(cfg.databases[pos].name.clone());
+            cfg.active = Some(new_name.clone());
         }
         Ok(())
-    })?;
+    }) {
+        if wrote_new_keychain {
+            let _ = crate::credentials::forget_database_password(&new_name);
+        }
+        return Err(err);
+    }
+
+    if let Some(old_name) = old_key_to_forget {
+        let _ = crate::credentials::forget_database_password(&old_name);
+    }
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -484,6 +589,20 @@ pub fn remove_database(
         .assist_config
         .lock()
         .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+
+    let Some(existing) = config.databases.iter().find(|d| d.name == name).cloned() else {
+        return Err(cmd_err("remove_database", format!("Database '{name}' not found")));
+    };
+    if config.databases.len() <= 1 {
+        return Err(cmd_err(
+            "remove_database",
+            "OlapAssist.yaml must define at least one database",
+        ));
+    }
+    if existing.credential_ref.is_some() {
+        crate::credentials::forget_database_password(&name)
+            .map_err(|f| cmd_fault("remove_database", f))?;
+    }
 
     edit_databases(&mut config, |cfg| {
         let before = cfg.databases.len();
@@ -1225,16 +1344,17 @@ pub async fn probe_database(
             .cloned()
             .ok_or_else(|| cmd_err("probe_database", format!("Database '{name}' not found")))?
     };
+    let password = resolve_db_password_for_cmd(&db, "probe_database")?;
     match db.db_type.trim().to_ascii_lowercase().as_str() {
-        "starrocks" | "doris" => probe_http_sql_engine(&db).await,
-        "iceberg_rest" => probe_iceberg_rest(&db).await,
+        "starrocks" | "doris" => probe_http_sql_engine(&db, &password).await,
+        "iceberg_rest" => probe_iceberg_rest(&db, &password).await,
         "duckdb" => probe_duckdb_path(&db),
         _ => {
             crate::commands::probe_connection(
                 db.host,
                 db.port,
                 Some(db.user),
-                Some(db.password),
+                Some(password),
                 Some(db.database),
             )
             .await
@@ -1242,7 +1362,7 @@ pub async fn probe_database(
     }
 }
 
-async fn probe_http_sql_engine(db: &DatabaseConfig) -> Result<serde_json::Value, String> {
+async fn probe_http_sql_engine(db: &DatabaseConfig, password: &str) -> Result<serde_json::Value, String> {
     let host = db.host.trim();
     if host.is_empty() {
         return Err(cmd_err("probe_database", "host is required"));
@@ -1278,10 +1398,10 @@ async fn probe_http_sql_engine(db: &DatabaseConfig) -> Result<serde_json::Value,
     if !db.user.trim().is_empty() {
         req = req.basic_auth(
             db.user.trim(),
-            if db.password.is_empty() {
+            if password.is_empty() {
                 None
             } else {
-                Some(db.password.as_str())
+                Some(password)
             },
         );
     }
@@ -1308,7 +1428,7 @@ async fn probe_http_sql_engine(db: &DatabaseConfig) -> Result<serde_json::Value,
     }
 }
 
-async fn probe_iceberg_rest(db: &DatabaseConfig) -> Result<serde_json::Value, String> {
+async fn probe_iceberg_rest(db: &DatabaseConfig, password: &str) -> Result<serde_json::Value, String> {
     let base = db
         .options
         .get("catalog_uri")
@@ -1331,14 +1451,15 @@ async fn probe_iceberg_rest(db: &DatabaseConfig) -> Result<serde_json::Value, St
 
     // Resolve OAuth2 bearer token when user+password (client credentials) are configured.
     let mut bearer_token = None;
-    if !db.user.trim().is_empty() && !db.password.trim().is_empty() {
+    let pw_trimmed = password.trim();
+    if !db.user.trim().is_empty() && !pw_trimmed.is_empty() {
         let token_url = format!("{base}/v1/oauth/tokens");
         let resp = client
             .post(&token_url)
             .form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", db.user.trim()),
-                ("client_secret", db.password.trim()),
+                ("client_secret", pw_trimmed),
                 (
                     "scope",
                     db.options
@@ -1366,8 +1487,8 @@ async fn probe_iceberg_rest(db: &DatabaseConfig) -> Result<serde_json::Value, St
             .get("access_token")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-    } else if !db.password.trim().is_empty() {
-        bearer_token = Some(db.password.trim().to_string());
+    } else if !pw_trimmed.is_empty() {
+        bearer_token = Some(pw_trimmed.to_string());
     }
 
     let config_url = format!("{base}/v1/config");
@@ -1627,6 +1748,7 @@ async fn clickhouse_http_json(
     if host.is_empty() {
         return Err(cmd_err(command, "ClickHouse host is required"));
     }
+    let password = resolve_db_password_for_cmd(db, command)?;
     let hp = http_port(db.port);
     let url = format!("http://{host}:{hp}/");
     let client = reqwest::Client::builder()
@@ -1640,10 +1762,10 @@ async fn clickhouse_http_json(
     if !db.user.trim().is_empty() {
         req = req.basic_auth(
             db.user.trim(),
-            if db.password.is_empty() {
+            if password.is_empty() {
                 None
             } else {
-                Some(db.password.as_str())
+                Some(password.as_str())
             },
         );
     }
@@ -1718,6 +1840,7 @@ async fn http_sql_query(
     if host.is_empty() {
         return Err(cmd_err(command, "host is required"));
     }
+    let password = resolve_db_password_for_cmd(db, command)?;
     let port = db
         .options
         .get("fe_http_port")
@@ -1754,10 +1877,10 @@ async fn http_sql_query(
     if !db.user.trim().is_empty() {
         req = req.basic_auth(
             db.user.trim(),
-            if db.password.is_empty() {
+            if password.is_empty() {
                 None
             } else {
-                Some(db.password.as_str())
+                Some(password.as_str())
             },
         );
     }
@@ -1862,6 +1985,8 @@ async fn iceberg_rest_session(
     db: &DatabaseConfig,
     command: &str,
 ) -> Result<(reqwest::Client, String, Option<String>, Option<String>), String> {
+    let password = resolve_db_password_for_cmd(db, command)?;
+    let pw_trimmed = password.trim();
     let base = db
         .options
         .get("catalog_uri")
@@ -1883,14 +2008,14 @@ async fn iceberg_rest_session(
         .map_err(|e| cmd_err(command, e))?;
 
     let mut bearer_token = None;
-    if !db.user.trim().is_empty() && !db.password.trim().is_empty() {
+    if !db.user.trim().is_empty() && !pw_trimmed.is_empty() {
         let token_url = format!("{base}/v1/oauth/tokens");
         let resp = client
             .post(&token_url)
             .form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", db.user.trim()),
-                ("client_secret", db.password.trim()),
+                ("client_secret", pw_trimmed),
                 (
                     "scope",
                     db.options
@@ -1918,8 +2043,8 @@ async fn iceberg_rest_session(
             .get("access_token")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-    } else if !db.password.trim().is_empty() {
-        bearer_token = Some(db.password.trim().to_string());
+    } else if !pw_trimmed.is_empty() {
+        bearer_token = Some(pw_trimmed.to_string());
     }
 
     let warehouse = db
@@ -2505,6 +2630,8 @@ mod tests {
             port: 9000,
             user: "rolap".into(),
             password: "rolap".into(),
+            credential_ref: None,
+            store_password_in_config: true,
             database: "foodmart".into(),
             schema: None,
             options: Default::default(),
@@ -2692,23 +2819,11 @@ mod tests {
         // The list is rendered on every visit and feeds a prefilled form; there is
         // no reason for a stored credential to travel to it.
         let cfg = config_with(&[("foodmart", "clickhouse")]);
-        let listed: Vec<serde_json::Value> = cfg
-            .databases
-            .iter()
-            .map(|d| {
-                serde_json::json!({
-                    "name": d.name,
-                    "type": d.db_type,
-                    "host": d.host,
-                    "port": d.port,
-                    "user": d.user,
-                    "database": d.database,
-                    "schema": d.schema,
-                })
-            })
-            .collect();
+        let listed: Vec<serde_json::Value> = cfg.databases.iter().map(database_summary_json).collect();
         let text = serde_json::to_string(&listed).unwrap();
         assert!(!text.contains("\"password\""), "password leaked: {text}");
+        assert!(text.contains("\"credential_storage\""), "{text}");
+        assert!(text.contains("\"password_in_config\":true"), "{text}");
         // The fields the edit form needs to prefill must be there.
         assert!(text.contains("\"user\""), "{text}");
         assert!(text.contains("\"schema\""), "{text}");

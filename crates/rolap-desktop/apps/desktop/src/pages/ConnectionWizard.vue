@@ -42,6 +42,8 @@ const selectedType = ref<SupportedDbType>('clickhouse')
 const form = ref<ConnectionDraft>(buildDraftForEngine('clickhouse'))
 const showAdvanced = ref(false)
 const setAsActive = ref(true)
+const allowConfigStorage = ref(false)
+const showConfigStorageOptIn = ref(false)
 
 const probingHost = ref(false)
 const hostProbeStatus = ref<{ ok: boolean; message: string } | null>(null)
@@ -129,7 +131,7 @@ const saveAndVerify = async (runVerify: boolean) => {
 
   saving.value = true
   try {
-    await connStore.save(form.value)
+    await connStore.save(form.value, undefined, allowConfigStorage.value)
     const savedName = form.value.name.trim()
     if (setAsActive.value) {
       await connStore.setActive(savedName)
@@ -161,7 +163,11 @@ const saveAndVerify = async (runVerify: boolean) => {
       verifyMessage,
     }
   } catch (e: any) {
-    toast.error(typeof e === 'string' ? e : e?.message || 'Failed to save connection')
+    const msg = typeof e === 'string' ? e : e?.message || 'Failed to save connection'
+    if (msg.toLowerCase().includes('keychain')) {
+      showConfigStorageOptIn.value = true
+    }
+    toast.error(msg)
   } finally {
     saving.value = false
   }
@@ -362,12 +368,12 @@ onMounted(() => {
             <Input id="wiz-conn-user" v-model="form.user" placeholder="rolap" />
           </div>
           <div class="space-y-1.5">
-            <Label for="wiz-conn-pw">Password (stored in local OlapAssist.yaml — prefer read-only role)</Label>
+            <Label for="wiz-conn-pw">Password (OS keychain or env:VAR_NAME — prefer read-only role)</Label>
             <Input
               id="wiz-conn-pw"
               type="password"
               v-model="form.password"
-              placeholder="Optional for unauthenticated local dev"
+              placeholder="Optional for unauthenticated local dev, or env:CH_PASS"
               autocomplete="new-password"
             />
           </div>
@@ -546,6 +552,16 @@ onMounted(() => {
         <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
           <input type="checkbox" v-model="setAsActive" class="accent-primary" />
           Set as the active workspace connection immediately after saving
+        </label>
+
+        <label
+          v-if="showConfigStorageOptIn"
+          class="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-warning"
+        >
+          <input type="checkbox" v-model="allowConfigStorage" class="mt-0.5 accent-primary" />
+          <span>
+            OS keychain could not store this secret. Store password in local OlapAssist.yaml instead (less protected; badged on connection cards).
+          </span>
         </label>
 
         <!-- Optional Pre-Save ClickHouse HTTP Probe -->

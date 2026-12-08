@@ -8,7 +8,7 @@
 //! Everything here is transport-agnostic: no axum types, so the rules are unit
 //! and integration testable without a running server.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rolap_connector::DatabaseConnector;
@@ -23,14 +23,30 @@ use serde_json::{json, Value};
 /// rather than escaped — simpler and safer to reason about. Kept as
 /// documentation of the contract; the check itself is hand-rolled to avoid
 /// pulling in a regex dependency.
-const IDENT: &str = r"^[A-Za-z_][A-Za-z0-9_]*$";
+const IDENT: &str = r"^[A-Za-z_][A-Za-z0-9_-]*$";
 
-/// Enforce [`IDENT`] without a regex engine.
+/// Enforce [`IDENT`] without a regex engine. Allows standard warehouse
+/// identifiers (including hyphenated Iceberg/StarRocks catalog names) while
+/// rejecting quotes, spaces, semicolons, dots, and control characters.
 fn is_safe_ident(s: &str) -> bool {
     let _ = IDENT;
     !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && !s.starts_with('-')
         && !s.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn quote_engine_ident(engine: &str, ident: &str) -> String {
+    match engine {
+        "starrocks" | "doris" => format!("`{}`", ident.replace('`', "``")),
+        _ => format!("\"{}\"", ident.replace('"', "\"\"")),
+    }
+}
+
+fn escape_sql_literal(val: &str) -> String {
+    val.replace('\'', "''")
 }
 
 /// Split `catalog.schema.table` or `schema.table` into `(catalog, schema, table)`.
@@ -56,6 +72,7 @@ pub struct PhysicalCatalog {
     connector: Arc<dyn DatabaseConnector + Send + Sync>,
     datasource: String,
     allowed_datasources: Vec<String>,
+    connectors: BTreeMap<String, Arc<dyn DatabaseConnector + Send + Sync>>,
 }
 
 impl PhysicalCatalog {
@@ -64,6 +81,7 @@ impl PhysicalCatalog {
             connector,
             datasource,
             allowed_datasources: Vec::new(),
+            connectors: BTreeMap::new(),
         }
     }
 
@@ -72,67 +90,95 @@ impl PhysicalCatalog {
         self
     }
 
+    pub fn with_datasource_connector(
+        mut self,
+        name: impl Into<String>,
+        connector: Arc<dyn DatabaseConnector + Send + Sync>,
+    ) -> Self {
+        self.connectors.insert(name.into(), connector);
+        self
+    }
+
     pub fn datasource(&self) -> &str {
         &self.datasource
     }
 
+    fn connector_for(&self, datasource: Option<&str>) -> &Arc<dyn DatabaseConnector + Send + Sync> {
+        datasource
+            .filter(|ds| !ds.trim().is_empty())
+            .and_then(|ds| self.connectors.get(ds))
+            .unwrap_or(&self.connector)
+    }
+
     fn allows_datasource(&self, ds: &str) -> bool {
-        ds == self.datasource || self.allowed_datasources.iter().any(|n| n == ds)
+        ds == self.datasource
+            || self.allowed_datasources.iter().any(|n| n == ds)
+            || self.connectors.contains_key(ds)
     }
 
     /// Lightweight reachability check before per-table introspection.
-    async fn probe(&self) -> Result<(), String> {
-        match self.connector.name() {
-            "starrocks" | "doris" | "duckdb" => self
-                .connector
+    async fn probe(&self, datasource: Option<&str>) -> Result<(), String> {
+        let conn = self.connector_for(datasource);
+        match conn.name() {
+            "starrocks" | "doris" | "duckdb" => conn
                 .execute("SELECT 1")
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
-            _ => self.tables(None, &self.datasource).await.map(|_| ()),
+            _ => {
+                let db = datasource.unwrap_or(&self.datasource);
+                self.tables(datasource, None, db).await.map(|_| ())
+            }
         }
     }
 
     /// Table names present in `(catalog, schema)`, or `Err` when unreachable.
     async fn tables(
         &self,
+        datasource: Option<&str>,
         catalog: Option<&str>,
         schema: &str,
     ) -> Result<BTreeSet<String>, String> {
         if catalog.is_some_and(|c| !is_safe_ident(c)) || !is_safe_ident(schema) {
             return Err(format!("unsafe schema identifier: {schema}"));
         }
-        let sql = match self.connector.name() {
+        let conn = self.connector_for(datasource);
+        let engine = conn.name();
+        let schema_lit = escape_sql_literal(schema);
+        let sql = match engine {
             "starrocks" | "doris" => match catalog {
-                Some(cat) if cat != "default_catalog" => format!(
-                    "SELECT table_name FROM {cat}.information_schema.tables WHERE table_schema = '{schema}'"
-                ),
+                Some(cat) if cat != "default_catalog" => {
+                    let quoted_cat = quote_engine_ident(engine, cat);
+                    format!(
+                        "SELECT table_name FROM {quoted_cat}.information_schema.tables WHERE table_schema = '{schema_lit}'"
+                    )
+                }
                 _ => format!(
-                    "SELECT table_name FROM information_schema.tables WHERE table_schema = '{schema}'"
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = '{schema_lit}'"
                 ),
             },
             "duckdb" => match catalog {
-                Some(cat) => format!(
-                    "SELECT table_name FROM duckdb_tables() WHERE database_name = '{cat}' AND schema_name = '{schema}'"
-                ),
+                Some(cat) => {
+                    let cat_lit = escape_sql_literal(cat);
+                    format!(
+                        "SELECT table_name FROM duckdb_tables() WHERE database_name = '{cat_lit}' AND schema_name = '{schema_lit}'"
+                    )
+                }
                 None => format!(
-                    "SELECT table_name FROM duckdb_tables() WHERE schema_name = '{schema}'"
+                    "SELECT table_name FROM duckdb_tables() WHERE schema_name = '{schema_lit}'"
                 ),
             },
             // ClickHouse native protocol: no FORMAT clause so Arrow types decode cleanly.
-            _ => format!("SELECT name FROM system.tables WHERE database = '{schema}'"),
+            _ => format!("SELECT name FROM system.tables WHERE database = '{schema_lit}'"),
         };
-        let batches = self
-            .connector
-            .execute(&sql)
-            .await
-            .map_err(|e| e.to_string())?;
+        let batches = conn.execute(&sql).await.map_err(|e| e.to_string())?;
         collect_first_string_column(&batches)
     }
 
     /// Column names present for `(catalog, schema, table)`, or `Err` when unreachable.
     async fn columns(
         &self,
+        datasource: Option<&str>,
         catalog: Option<&str>,
         schema: &str,
         table: &str,
@@ -143,32 +189,38 @@ impl PhysicalCatalog {
         {
             return Err(format!("unsafe table identifier: {schema}.{table}"));
         }
-        let sql = match self.connector.name() {
+        let conn = self.connector_for(datasource);
+        let engine = conn.name();
+        let schema_lit = escape_sql_literal(schema);
+        let table_lit = escape_sql_literal(table);
+        let sql = match engine {
             "starrocks" | "doris" => match catalog {
-                Some(cat) if cat != "default_catalog" => format!(
-                    "SELECT column_name FROM {cat}.information_schema.columns WHERE table_schema = '{schema}' AND table_name = '{table}'"
-                ),
+                Some(cat) if cat != "default_catalog" => {
+                    let quoted_cat = quote_engine_ident(engine, cat);
+                    format!(
+                        "SELECT column_name FROM {quoted_cat}.information_schema.columns WHERE table_schema = '{schema_lit}' AND table_name = '{table_lit}'"
+                    )
+                }
                 _ => format!(
-                    "SELECT column_name FROM information_schema.columns WHERE table_schema = '{schema}' AND table_name = '{table}'"
+                    "SELECT column_name FROM information_schema.columns WHERE table_schema = '{schema_lit}' AND table_name = '{table_lit}'"
                 ),
             },
             "duckdb" => match catalog {
-                Some(cat) => format!(
-                    "SELECT column_name FROM duckdb_columns() WHERE database_name = '{cat}' AND schema_name = '{schema}' AND table_name = '{table}'"
-                ),
+                Some(cat) => {
+                    let cat_lit = escape_sql_literal(cat);
+                    format!(
+                        "SELECT column_name FROM duckdb_columns() WHERE database_name = '{cat_lit}' AND schema_name = '{schema_lit}' AND table_name = '{table_lit}'"
+                    )
+                }
                 None => format!(
-                    "SELECT column_name FROM duckdb_columns() WHERE schema_name = '{schema}' AND table_name = '{table}'"
+                    "SELECT column_name FROM duckdb_columns() WHERE schema_name = '{schema_lit}' AND table_name = '{table_lit}'"
                 ),
             },
             _ => format!(
-                "SELECT name FROM system.columns WHERE database = '{schema}' AND table = '{table}'"
+                "SELECT name FROM system.columns WHERE database = '{schema_lit}' AND table = '{table_lit}'"
             ),
         };
-        let batches = self
-            .connector
-            .execute(&sql)
-            .await
-            .map_err(|e| e.to_string())?;
+        let batches = conn.execute(&sql).await.map_err(|e| e.to_string())?;
         collect_first_string_column(&batches)
     }
 }
@@ -423,31 +475,50 @@ async fn check_l4(
     let mut degraded = false;
 
     // The cube names a datasource; validate against primary or configured datasources.
-    let mut wanted_tables: BTreeSet<(Option<String>, String, String)> = BTreeSet::new();
-    let mut wanted_cols: Vec<(Option<String>, String, String, String, usize)> = Vec::new();
+    let mut target_datasources: BTreeSet<Option<String>> = BTreeSet::new();
+    let mut wanted_tables: BTreeSet<(Option<String>, Option<String>, String, String)> =
+        BTreeSet::new();
+    let mut wanted_cols: Vec<(Option<String>, Option<String>, String, String, String, usize)> =
+        Vec::new();
 
     for cube in model.cubes() {
-        if !cube.datasource.trim().is_empty() && !catalog.allows_datasource(&cube.datasource) {
-            errors.push(err_at(
-                line_for(source, Some(&cube.name)),
-                format!(
-                    "cube \"{}\" targets datasource \"{}\" but the server is connected to \"{}\"",
-                    cube.name,
-                    cube.datasource,
-                    catalog.datasource()
-                ),
-                "error",
-            ));
+        let cube_ds = (!cube.datasource.trim().is_empty()).then(|| cube.datasource.clone());
+        if let Some(ds) = &cube_ds {
+            if !catalog.allows_datasource(ds) {
+                errors.push(err_at(
+                    line_for(source, Some(&cube.name)),
+                    format!(
+                        "cube \"{}\" targets datasource \"{}\" but the server is connected to \"{}\"",
+                        cube.name,
+                        ds,
+                        catalog.datasource()
+                    ),
+                    "error",
+                ));
+            }
         }
+        target_datasources.insert(cube_ds.clone());
+
         if let Some((cat, s, t)) = split_table_parts(&cube.fact_table) {
-            wanted_tables.insert((cat.map(str::to_string), s.to_string(), t.to_string()));
+            wanted_tables.insert((
+                cube_ds.clone(),
+                cat.map(str::to_string),
+                s.to_string(),
+                t.to_string(),
+            ));
         }
         for d in cube.dimensions() {
             let dim_table = d.effective_table(&cube.fact_table);
             if let Some((cat, s, t)) = split_table_parts(dim_table) {
-                wanted_tables.insert((cat.map(str::to_string), s.to_string(), t.to_string()));
+                wanted_tables.insert((
+                    cube_ds.clone(),
+                    cat.map(str::to_string),
+                    s.to_string(),
+                    t.to_string(),
+                ));
                 if let Some(join) = &d.join {
                     wanted_cols.push((
+                        cube_ds.clone(),
                         cat.map(str::to_string),
                         s.to_string(),
                         t.to_string(),
@@ -458,6 +529,7 @@ async fn check_l4(
                 for h in &d.hierarchies {
                     for l in &h.levels {
                         wanted_cols.push((
+                            cube_ds.clone(),
                             cat.map(str::to_string),
                             s.to_string(),
                             t.to_string(),
@@ -472,6 +544,7 @@ async fn check_l4(
                 (&d.join, split_table_parts(&cube.fact_table))
             {
                 wanted_cols.push((
+                    cube_ds.clone(),
                     cat.map(str::to_string),
                     s.to_string(),
                     t.to_string(),
@@ -488,6 +561,7 @@ async fn check_l4(
                 (m.column.as_deref(), split_table_parts(&cube.fact_table))
             {
                 wanted_cols.push((
+                    cube_ds.clone(),
                     cat.map(str::to_string),
                     s.to_string(),
                     t.to_string(),
@@ -498,26 +572,35 @@ async fn check_l4(
         }
     }
 
-    // Reachability probe: if the catalog cannot be read at all, degrade.
-    if let Err(e) = catalog.probe().await {
-        return (
-            check(
-                "L4",
-                "Physical schema",
-                vec![err_at(
-                    1,
-                    format!(
-                        "datasource \"{}\" unreachable — physical check skipped: {e}",
-                        catalog.datasource()
-                    ),
-                    "warning",
-                )],
-            ),
-            true,
-        );
+    if target_datasources.is_empty() {
+        target_datasources.insert(None);
     }
 
-    for (cat, schema, table) in &wanted_tables {
+    // Reachability probe per target datasource: unreachable datasources degrade
+    // cleanly without blocking offline saves (F7).
+    let mut unreachable_ds: BTreeSet<Option<String>> = BTreeSet::new();
+    for ds in &target_datasources {
+        if let Err(e) = catalog.probe(ds.as_deref()).await {
+            degraded = true;
+            unreachable_ds.insert(ds.clone());
+            errors.push(err_at(
+                1,
+                format!(
+                    "datasource \"{}\" unreachable — physical check skipped: {e}",
+                    ds.as_deref().unwrap_or(catalog.datasource())
+                ),
+                "warning",
+            ));
+        }
+    }
+    if unreachable_ds.len() == target_datasources.len() {
+        return (check("L4", "Physical schema", errors), true);
+    }
+
+    for (ds, cat, schema, table) in &wanted_tables {
+        if unreachable_ds.contains(ds) {
+            continue;
+        }
         let display_name = match cat {
             Some(c) => format!("{c}.{schema}.{table}"),
             None => format!("{schema}.{table}"),
@@ -533,7 +616,7 @@ async fn check_l4(
             ));
             continue;
         }
-        match catalog.tables(cat.as_deref(), schema).await {
+        match catalog.tables(ds.as_deref(), cat.as_deref(), schema).await {
             Ok(names) => {
                 if !names.contains(table) {
                     errors.push(err_at(
@@ -544,31 +627,25 @@ async fn check_l4(
                 }
             }
             Err(e) => {
-                // A read failure here is a reachability problem, not a schema
-                // problem: degrade rather than block the save.
-                return (
-                    check(
-                        "L4",
-                        "Physical schema",
-                        vec![
-                            err_at(1, format!("could not read tables: {e}"), "warning"),
-                            err_at(
-                                1,
-                                format!(
-                                    "datasource \"{}\" unreachable — physical check skipped",
-                                    catalog.datasource()
-                                ),
-                                "warning",
-                            ),
-                        ],
+                degraded = true;
+                unreachable_ds.insert(ds.clone());
+                errors.push(err_at(1, format!("could not read tables: {e}"), "warning"));
+                errors.push(err_at(
+                    1,
+                    format!(
+                        "datasource \"{}\" unreachable — physical check skipped",
+                        ds.as_deref().unwrap_or(catalog.datasource())
                     ),
-                    true,
-                );
+                    "warning",
+                ));
             }
         }
     }
 
-    for (cat, schema, table, column, line) in &wanted_cols {
+    for (ds, cat, schema, table, column, line) in &wanted_cols {
+        if unreachable_ds.contains(ds) {
+            continue;
+        }
         let display_name = match cat {
             Some(c) => format!("{c}.{schema}.{table}"),
             None => format!("{schema}.{table}"),
@@ -581,7 +658,10 @@ async fn check_l4(
             ));
             continue;
         }
-        match catalog.columns(cat.as_deref(), schema, table).await {
+        match catalog
+            .columns(ds.as_deref(), cat.as_deref(), schema, table)
+            .await
+        {
             Ok(cols) => {
                 if !cols.contains(column) {
                     errors.push(err_at(
@@ -598,7 +678,7 @@ async fn check_l4(
                     format!("could not read columns for {display_name}: {e}"),
                     "warning",
                 ));
-                break;
+                unreachable_ds.insert(ds.clone());
             }
         }
     }

@@ -272,7 +272,109 @@ fn yaml_location(yaml_err: &serde_yaml::Error) -> (usize, usize) {
     }
 }
 
+fn find_best_line(content: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 1;
+    }
+    content
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(needle))
+        .map(|(idx, _)| idx + 1)
+        .unwrap_or(1)
+}
+
+fn find_semantic_error_line(content: &str, path: &str, message: &str) -> usize {
+    for part in path.split('>').rev() {
+        if let Some(start) = part.find('\'') {
+            if let Some(end) = part[start + 1..].find('\'') {
+                let name = &part[start + 1..start + 1 + end];
+                let line = find_best_line(content, name);
+                if line > 1 {
+                    return line;
+                }
+            }
+        }
+    }
+    for kw in ["datasource:", "fact_table:", "grain:", "semi_additive:", "offset:", "row_security:"] {
+        if path.contains(kw.trim_end_matches(':')) || message.contains(kw.trim_end_matches(':')) {
+            let line = find_best_line(content, kw);
+            if line > 1 {
+                return line;
+            }
+        }
+    }
+    1
+}
+
+/// Prepare a validation copy where unexpanded `ref:` conformed dimensions are
+/// given a synthetic name and no conflicting local table, while recording any
+/// invalid `ref:` entries as L2 errors.
+fn normalize_ref_dimensions(
+    mut value: serde_yaml::Value,
+    l2: &mut Vec<serde_json::Value>,
+) -> serde_yaml::Value {
+    let cube_key = serde_yaml::Value::String("cube".to_string());
+    let dims_key = serde_yaml::Value::String("dimensions".to_string());
+    let ref_key = serde_yaml::Value::String("ref".to_string());
+    let name_key = serde_yaml::Value::String("name".to_string());
+
+    if let Some(root) = value.as_mapping_mut() {
+        if let Some(cube) = root.get_mut(&cube_key).and_then(|c| c.as_mapping_mut()) {
+            if let Some(dims) = cube.get_mut(&dims_key).and_then(|d| d.as_sequence_mut()) {
+                for (idx, d) in dims.iter_mut().enumerate() {
+                    if let Some(dm) = d.as_mapping_mut() {
+                        if let Some(ref_val) = dm.remove(&ref_key) {
+                            let ref_str = ref_val.as_str().unwrap_or("").trim();
+                            if ref_str.is_empty() {
+                                l2.push(err(
+                                    1,
+                                    1,
+                                    "conformed dimension `ref` must be a non-empty schema path"
+                                        .to_string(),
+                                ));
+                            }
+                            let has_name = dm
+                                .get(&name_key)
+                                .and_then(|n| n.as_str())
+                                .is_some_and(|n| !n.trim().is_empty());
+                            if !has_name {
+                                let stem = ref_str
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or("conformed")
+                                    .trim_end_matches(".yaml")
+                                    .trim_end_matches(".yml");
+                                dm.insert(
+                                    name_key.clone(),
+                                    serde_yaml::Value::String(format!("__ref_{idx}_{stem}")),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    value
+}
+
+fn format_semantic_yaml_err(raw: &str) -> String {
+    if raw.contains("Relationship")
+        || raw.contains("relationship")
+        || raw.contains("many_to_many")
+    {
+        format!("invalid relationship: {raw}")
+    } else {
+        raw.to_string()
+    }
+}
+
 /// L1+L2 for YAML. Returns (l1_errors, l2_errors, warnings).
+///
+/// L1 checks YAML syntax and the top-level `cube:` mapping. L2 delegates
+/// structural and semantic validation directly to `rolap_semantic::SemanticModel::load_str`
+/// so editor diagnostics match the runtime engine rules.
 fn check_yaml(
     content: &str,
 ) -> (
@@ -310,160 +412,74 @@ fn check_yaml(
             return (l1, l2, warnings);
         }
     };
-    let s = |k: &str| {
-        cube.get(serde_yaml::Value::String(k.to_string()))
-            .and_then(|v| v.as_str())
-            .map(|v| v.to_string())
-    };
-    if s("name").map(|n| n.trim().is_empty()).unwrap_or(true) {
+
+    if cube
+        .get(serde_yaml::Value::String("name".to_string()))
+        .and_then(|v| v.as_str())
+        .is_none_or(|n| n.trim().is_empty())
+    {
         l2.push(err(
-            1,
+            find_best_line(content, "name:"),
             1,
             "cube.name is required and must not be empty".to_string(),
         ));
     }
-    if s("fact_table").map(|n| n.trim().is_empty()).unwrap_or(true) {
-        l2.push(err(1, 1, "cube.fact_table is required".to_string()));
-    }
-    if s("grain").map(|n| n.trim().is_empty()).unwrap_or(true) {
-        l2.push(err(
-            1,
-            1,
-            "cube.grain is required (what one fact row represents)".to_string(),
-        ));
-    }
-    let valid_rels = ["one_to_one", "many_to_one", "one_to_many"];
-    let valid_aggs = ["sum", "count", "count_distinct", "avg", "min", "max"];
-    if let Some(measures) = cube
-        .get(serde_yaml::Value::String("measures".to_string()))
-        .and_then(|v| v.as_sequence())
-    {
-        for m in measures {
-            let mm = match m.as_mapping() {
-                Some(mm) => mm,
-                None => {
-                    l2.push(err(1, 1, "each measure must be a mapping".to_string()));
-                    continue;
-                }
-            };
-            let name = mm
-                .get(serde_yaml::Value::String("name".to_string()))
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            let calculated = mm
-                .get(serde_yaml::Value::String("calculated".to_string()))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if calculated {
-                let expr = mm
-                    .get(serde_yaml::Value::String("expression".to_string()))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if expr.is_empty() {
-                    l2.push(err(
-                        1,
-                        1,
-                        format!("calculated measure \"{name}\" must have an expression"),
-                    ));
-                }
-            } else {
-                let col = mm
-                    .get(serde_yaml::Value::String("column".to_string()))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let agg = mm
-                    .get(serde_yaml::Value::String("aggregation".to_string()))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if col.is_empty() {
-                    l2.push(err(1, 1, format!("measure \"{name}\" requires a column")));
-                }
-                if !valid_aggs.contains(&agg) {
-                    l2.push(err(
-                        1,
-                        1,
-                        format!("measure \"{name}\" has invalid aggregation \"{agg}\""),
-                    ));
-                }
-            }
-        }
-    }
-    let fact_table_trimmed = s("fact_table").unwrap_or_default().trim().to_string();
-    if let Some(dims) = cube
+
+    let has_ref_dims = cube
         .get(serde_yaml::Value::String("dimensions".to_string()))
         .and_then(|v| v.as_sequence())
-    {
-        for d in dims {
-            let dm = match d.as_mapping() {
-                Some(dm) => dm,
-                None => {
-                    l2.push(err(1, 1, "each dimension must be a mapping".to_string()));
-                    continue;
-                }
-            };
-            let name = dm
-                .get(serde_yaml::Value::String("name".to_string()))
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            let has_ref = dm.contains_key(serde_yaml::Value::String("ref".to_string()));
-            let table_key = serde_yaml::Value::String("table".to_string());
-            let explicit_table = dm.get(&table_key);
-            let table_name = explicit_table
-                .and_then(|v| v.as_str())
-                .map(|t| t.trim())
-                .unwrap_or("");
-            if !has_ref && matches!(explicit_table, Some(v) if !v.is_null()) && table_name.is_empty()
-            {
-                l2.push(err(
-                    1,
-                    1,
-                    format!(
-                        "dimension \"{name}\" table cannot be blank when specified (omit `table` for degenerate dimensions)"
-                    ),
-                ));
+        .is_some_and(|dims| {
+            dims.iter().any(|d| {
+                d.as_mapping().is_some_and(|m| {
+                    m.contains_key(serde_yaml::Value::String("ref".to_string()))
+                })
+            })
+        });
+
+    let normalized_text = if has_ref_dims {
+        let normalized_val = normalize_ref_dimensions(value, &mut l2);
+        match serde_yaml::to_string(&normalized_val) {
+            Ok(s) => s,
+            Err(e) => {
+                l2.push(err(1, 1, format!("Schema serialization failed: {e}")));
+                return (l1, l2, warnings);
             }
-            if let Some(join) = dm
-                .get(serde_yaml::Value::String("join".to_string()))
-                .and_then(|v| v.as_mapping())
-            {
-                let g = |k: &str| {
-                    join.get(serde_yaml::Value::String(k.to_string()))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string()
-                };
-                if g("fact_column").is_empty() || g("dim_column").is_empty() {
-                    l2.push(err(
-                        1,
-                        1,
-                        format!(
-                            "dimension \"{name}\" join must specify fact_column and dim_column"
-                        ),
-                    ));
-                }
-                if !valid_rels.contains(&g("relationship").as_str()) {
-                    l2.push(err(
-                        1,
-                        1,
-                        format!("dimension \"{name}\" has invalid relationship"),
-                    ));
-                }
-            } else if !has_ref
-                && !table_name.is_empty()
-                && table_name != fact_table_trimmed.as_str()
-            {
+        }
+    } else {
+        content.to_string()
+    };
+
+    // Capture exact YAML (line, col) locations when serde_yaml rejects an enum/field type.
+    if let Err(yaml_err) = serde_yaml::from_str::<rolap_semantic::SchemaFile>(&normalized_text) {
+        let (line, col) = if has_ref_dims {
+            (1, 1)
+        } else {
+            yaml_location(&yaml_err)
+        };
+        l2.push(err(line, col, format_semantic_yaml_err(&yaml_err.to_string())));
+        return (l1, l2, warnings);
+    }
+
+    match rolap_semantic::SemanticModel::load_str(&normalized_text, "<editor>") {
+        Ok(_) => {}
+        Err(rolap_semantic::Error::Validation(errs)) => {
+            for ve in errs {
+                let line = find_semantic_error_line(content, &ve.path, &ve.message);
                 l2.push(err(
+                    line,
                     1,
-                    1,
-                    format!("dimension \"{name}\" must declare a join"),
+                    format!("[{}] {}: {}", ve.rule, ve.path, ve.message),
                 ));
             }
         }
+        Err(rolap_semantic::Error::Yaml { message, .. }) => {
+            l2.push(err(1, 1, format_semantic_yaml_err(&message)));
+        }
+        Err(other) => {
+            l2.push(err(1, 1, other.to_string()));
+        }
     }
+
     (l1, l2, warnings)
 }
 
@@ -1258,6 +1274,7 @@ mod tests {
     fn degenerate_dimension_passes_l2_and_many_to_many_fails() {
         let deg_yaml = r#"cube:
   name: WideOrders
+  datasource: clickhouse_prod
   fact_table: sales.orders
   grain: one row per order
   measures:
@@ -1277,6 +1294,7 @@ mod tests {
 
         let m2m_yaml = r#"cube:
   name: BadRel
+  datasource: clickhouse_prod
   fact_table: sales.orders
   grain: one row per order
   measures: []
@@ -1298,6 +1316,47 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("invalid relationship")));
+    }
+
+    #[test]
+    fn schema_l2_enforces_rolap_semantic_rules() {
+        let bad_semantic = r#"cube:
+  name: BadSemantic
+  datasource: clickhouse_prod
+  fact_table: sales.orders
+  grain: one row per order
+  measures:
+    - name: Revenue
+      column: amount
+      aggregation: sum
+      offset: "last year please"
+      exclude_dimensions:
+        - MissingDim
+      semi_additive: last_non_empty
+    - name: Revenue
+      column: amount
+      aggregation: sum
+  dimensions:
+    - name: Channel
+      hierarchies:
+        - name: Channel
+          levels:
+            - name: Sales Channel
+              column: sales_channel
+"#;
+        let report = validate_local_report("bad_sem.yaml", bad_semantic, "");
+        assert_eq!(report["ok"], false);
+        let msgs: Vec<&str> = report["checks"][1]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["message"].as_str())
+            .collect();
+        let joined = msgs.join("\n");
+        assert!(joined.contains("unique-measure-names"), "{joined}");
+        assert!(joined.contains("invalid-measure-offset"), "{joined}");
+        assert!(joined.contains("unknown-excluded-dimension"), "{joined}");
+        assert!(joined.contains("semi-additive-requires-calendar"), "{joined}");
     }
 
     #[test]

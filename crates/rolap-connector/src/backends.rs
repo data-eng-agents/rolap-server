@@ -234,7 +234,7 @@ impl DuckDBConnector {
             supports_rollup_grouping_sets: true,
             supports_array_join: false,
             supports_query_comment_tags: true,
-            supports_kill_query: false,
+            supports_kill_query: true,
             supports_iceberg_external: true,
             dialect_id: "duckdb",
         }
@@ -335,6 +335,16 @@ impl DatabaseConnector for DuckDBConnector {
         self.pool.execute(&self.endpoint, sql).await
     }
 
+    async fn execute_with_id(
+        &self,
+        sql: &str,
+        query_id: &str,
+    ) -> Result<Vec<arrow::record_batch::RecordBatch>, Error> {
+        self.pool
+            .execute_with_id(&self.endpoint, sql, Some(query_id))
+            .await
+    }
+
     fn capabilities(&self) -> Capabilities {
         Self::profile()
     }
@@ -344,7 +354,7 @@ impl DatabaseConnector for DuckDBConnector {
     }
 
     async fn cancel(&self, query_id: &str) -> Result<(), Error> {
-        super::duckdb::cancel(query_id).await
+        self.pool.cancel(query_id).await
     }
 }
 
@@ -376,7 +386,7 @@ mod tests {
         assert!(ch.capabilities().supports_kill_query);
         assert!(doris.capabilities().supports_kill_query);
         assert!(sr.capabilities().supports_kill_query);
-        assert!(!dd.capabilities().supports_kill_query);
+        assert!(dd.capabilities().supports_kill_query);
         assert_eq!(ch.capabilities().dialect_id, "clickhouse");
         assert_eq!(doris.capabilities().dialect_id, "doris");
         assert_eq!(sr.capabilities().dialect_id, "starrocks");
@@ -393,7 +403,7 @@ mod tests {
             let dd = DuckDBConnector::connect("dummy.duckdb", "", "", "").unwrap();
             assert!(matches!(
                 dd.cancel("anything").await,
-                Err(Error::NotImplemented(_))
+                Err(Error::Execution(_))
             ));
         });
     }

@@ -53,7 +53,7 @@ import {
   CUBE_STARTER_TEMPLATES,
   type CubeStarterTemplate,
 } from '@/lib/wizardFlows'
-import { dispatchClientEvent } from '@/lib/eventDispatcher'
+import { emitWorkspaceEvent } from '@/lib/events'
 import { invoke, isTauriRuntime } from '@/lib/tauri'
 import { useLogger } from '@/composables/useLogger'
 import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
@@ -178,22 +178,20 @@ const importSqlSelect = () => {
     sqlImportWarnings.value = res.warnings
     showSqlImport.value = false
     currentStep.value = 2
-    dispatchClientEvent({
-      eventType: 'sql_view_imported',
-      category: 'wizard',
-      target: draft.name,
-      detail: `Imported SQL SELECT over ${draft.factTable}: ${draft.measures.length} measures, ${draft.dimensions.length} dimensions`,
-    })
+    emitWorkspaceEvent(
+      'wizard:sql-imported',
+      {
+        cubeName: draft.name,
+        factTable: draft.factTable,
+        measureCount: draft.measures.length,
+        dimensionCount: draft.dimensions.length,
+      },
+      { source: 'wizard' },
+    )
     toast.success(`Imported '${draft.name}' from SQL SELECT`)
   } catch (e: any) {
     const msg = typeof e === 'string' ? e : e?.message || 'Failed to parse SQL SELECT'
-    dispatchClientEvent({
-      eventType: 'sql_view_imported',
-      status: 'error',
-      category: 'wizard',
-      target: 'sql_import',
-      detail: msg,
-    })
+    emitWorkspaceEvent('wizard:sql-import-failed', { message: msg }, { source: 'wizard' })
     toast.error(msg)
   }
 }

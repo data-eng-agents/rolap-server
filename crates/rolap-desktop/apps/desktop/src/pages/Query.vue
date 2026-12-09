@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, RouterLink } from 'vue-router'
-import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft, Table2, Code2, Sparkles } from '@lucide/vue'
+import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft, Table2, Code2, Sparkles, Wand2, AlertTriangle, Braces, Files, Search } from '@lucide/vue'
 import { createColumnHelper, getCoreRowModel, useVueTable } from '@tanstack/vue-table'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useQueryTabsStore, type QueryTab } from '@/stores/queryTabs'
@@ -13,7 +13,7 @@ import { buildCsv } from '@/lib/csv'
 import { formatSql } from '@/lib/sqlFormat'
 import { formatCell } from '@/lib/formatCell'
 import { computeColumnWidths } from '@/lib/computeColumnWidths'
-import type { CubeMeta } from '@/lib/mdxLanguage'
+import { MDX_SNIPPETS, type CubeMeta, type MdxDiagnostic, type MdxSnippetTemplate } from '@/lib/mdxLanguage'
 import { decodePivotShareState, type PivotZoneConfig } from '@/lib/pivotMatrix'
 import { buildStarterQueriesForCube } from '@/lib/wizardFlows'
 import Editor from '@/components/QueryEditor.vue'
@@ -41,9 +41,15 @@ const saveDialogOpen = ref(false)
 const saveName = ref('')
 const renamingSavedId = ref<string | null>(null)
 const renameValue = ref('')
+const renamingTabId = ref<string | null>(null)
+const renameTabValue = ref('')
 const historyPage = ref(0)
 const historyPageSize = 20
 const wrapSql = ref(true)
+const snippetsOpen = ref(false)
+const mdxDiagnostics = ref<MdxDiagnostic[]>([])
+const cursorState = ref({ line: 1, col: 1, hasSelection: false })
+const resultFilter = ref('')
 
 const examples = [
   {
@@ -171,6 +177,15 @@ const gridColumns = computed(() => {
   )
 })
 
+const filteredResultRows = computed(() => {
+  const rows = activeTab.value?.result?.rows || []
+  const q = resultFilter.value.trim().toLowerCase()
+  if (!q) return rows
+  return rows.filter((row) =>
+    row.some((cell) => cell !== null && cell !== undefined && String(cell).toLowerCase().includes(q)),
+  )
+})
+
 const table = useVueTable({
   // Getters, not snapshots: `useVueTable` re-reads these when the store
   // changes, so a new result set actually reaches the row model.
@@ -178,7 +193,7 @@ const table = useVueTable({
     return gridColumns.value
   },
   get data() {
-    return activeTab.value?.result?.rows || []
+    return filteredResultRows.value
   },
   getRowId: (_: any, index: number) => index.toString(),
   getCoreRowModel: getCoreRowModel(),
@@ -264,25 +279,18 @@ const statusBadge = computed(() => {
   return { type: 'idle', label: 'Ready' }
 })
 
-/**
- * Pill colours resolve through tokens, so a theme switch needs no `dark:`
- * duplicates. The previous idle class was `bg-muted text-muted-foreground`,
- * which read as a near-white chip in dark theme - the token is a surface, not
- * a state colour. `bg-surface-3` / `text-fg-secondary` is a chrome chip in both
- * themes and keeps >= 4.5:1.
- */
-const statusBadgeClass = computed(() => {
+const statusBadgeTextClass = computed(() => {
   switch (statusBadge.value?.type) {
     case 'running':
-      return 'bg-primary text-primary-foreground'
+      return 'text-primary'
     case 'success':
-      return 'bg-success/12 text-success ring-1 ring-inset ring-success/25'
+      return 'text-success'
     case 'error':
-      return 'bg-destructive/12 text-destructive ring-1 ring-inset ring-destructive/25'
+      return 'text-destructive'
     case 'cancelled':
-      return 'bg-warning/12 text-warning ring-1 ring-inset ring-warning/25'
+      return 'text-warning'
     default:
-      return 'bg-surface-3 text-fg-secondary ring-1 ring-inset ring-border'
+      return 'text-fg-tertiary'
   }
 })
 
@@ -292,6 +300,23 @@ const newTab = () => {
 
 const closeTab = (id: string) => {
   store.closeTab(id)
+}
+
+const duplicateTab = (tab: QueryTab) => {
+  const dup = store.createTab(tab.mdx, `${tab.title} (copy)`)
+  toast.success(`Duplicated "${dup.title}"`)
+}
+
+const startRenameTab = (tab: QueryTab) => {
+  renamingTabId.value = tab.id
+  renameTabValue.value = tab.title
+}
+
+const commitRenameTab = () => {
+  if (renamingTabId.value && renameTabValue.value.trim()) {
+    store.renameTab(renamingTabId.value, renameTabValue.value.trim())
+  }
+  renamingTabId.value = null
 }
 
 const activateTab = (id: string) => {
@@ -321,18 +346,20 @@ const runFromHistory = (mdx: string) => {
   executeQuery()
 }
 
-const executeQuery = async () => {
+const executeQuery = async (overrideMdx?: string) => {
   const tab = activeTab.value
   if (!tab) {
     toast.error('No active query tab — create one with +')
     return
   }
-  if (!tab.mdx?.trim()) {
+  const statement = (overrideMdx ?? tab.mdx ?? '').trim()
+  if (!statement) {
     toast.error('Query is empty')
     return
   }
   if (tab.running) return
 
+  resultFilter.value = ''
   store.setTabRunning(tab.id, true)
   store.setTabResult(tab.id, null, null)
 
@@ -344,24 +371,20 @@ const executeQuery = async () => {
       row_count: number
       elapsed_ms: number
       sql?: string
-    }>('execute_mdx', { mdx: tab.mdx })
+    }>('execute_mdx', { mdx: statement })
     const result = {
       columns: res.columns.map(c => ({ name: c.name, type: c.type ?? null })),
       rows: res.rows,
       rowCount: res.row_count,
       executionTimeMs: res.elapsed_ms,
-      // Kept on the tab so switching tabs does not lose it: the point of showing
-      // the SQL is to compare it against the numbers next to it.
       sql: res.sql,
     }
-    // Detached via Cancel while in flight ? discard the late response
-    // instead of resurrecting a dead query.
     if (store.tabs.find(t => t.id === tab.id)?.cancelled) {
       return
     }
     store.setTabResult(tab.id, result, null)
     store.addHistory({
-      mdx: tab.mdx,
+      mdx: statement,
       executedAt: Date.now(),
       rowCount: result.rowCount,
       executionTimeMs: result.executionTimeMs,
@@ -378,11 +401,10 @@ const executeQuery = async () => {
     )
     toast.success(`Query executed — ${result.rowCount} rows in ${result.executionTimeMs}ms`)
   } catch (e: any) {
-    // Tauri rejects with a plain string for Err(String) — preserve it verbatim
     const errorMsg = typeof e === 'string' && e ? e : (e?.message || 'Query failed')
     store.setTabResult(tab.id, null, errorMsg)
     store.addHistory({
-      mdx: tab.mdx,
+      mdx: statement,
       executedAt: Date.now(),
       rowCount: 0,
       executionTimeMs: 0,
@@ -399,6 +421,49 @@ const executeQuery = async () => {
   }
 }
 
+const executeSelection = () => {
+  const selected = editorRef.value?.getSelectionText()?.trim()
+  if (!selected) {
+    toast.info('Select an MDX statement in the editor first')
+    return
+  }
+  void executeQuery(selected)
+}
+
+const formatActiveMdx = () => {
+  if (!activeTab.value?.mdx?.trim()) return
+  const changed = editorRef.value?.formatMdxDocument() ?? false
+  if (changed) {
+    toast.success('Formatted MDX')
+  }
+}
+
+const insertTemplateSnippet = (tpl: MdxSnippetTemplate) => {
+  snippetsOpen.value = false
+  const tab = activeTab.value
+  if (!tab) {
+    store.createTab(tpl.mdx, tpl.label)
+    return
+  }
+  if (!tab.mdx.trim()) {
+    store.updateTabMdx(tab.id, tpl.mdx)
+    return
+  }
+  store.createTab(tpl.mdx, tpl.label)
+  toast.success(`Opened snippet "${tpl.label}" in a new tab`)
+}
+
+const copyActiveMdx = async () => {
+  const mdx = activeTab.value?.mdx
+  if (!mdx?.trim()) return
+  try {
+    await navigator.clipboard.writeText(mdx)
+    toast.success('MDX copied')
+  } catch {
+    toast.error('Could not copy MDX')
+  }
+}
+
 const cancelQuery = () => {
   const tab = activeTab.value
   if (tab?.running) {
@@ -408,18 +473,13 @@ const cancelQuery = () => {
   }
 }
 
-/**
- * Whether the results pane shows the generated SQL instead of the grid.
- *
- * Reset when the active tab changes: left on, it would show one tab's SQL over
- * another tab's numbers, which is worse than either view on its own.
- */
 const showSql = ref(false)
 
 watch(
   () => activeTab.value?.id,
   () => {
     showSql.value = false
+    resultFilter.value = ''
   },
 )
 
@@ -452,6 +512,20 @@ const copyCsv = () => {
   if (!tab?.result) return
   navigator.clipboard.writeText(buildCsv(tab.result.columns, tab.result.rows))
   toast.success('Copied as CSV')
+}
+
+const copyJson = async () => {
+  const res = activeTab.value?.result
+  if (!res) return
+  const payload = filteredResultRows.value.map((row) =>
+    Object.fromEntries(res.columns.map((c, idx) => [c.name, row[idx] ?? null])),
+  )
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(payload, null, 2))
+    toast.success(`Copied ${payload.length} rows as JSON`)
+  } catch {
+    toast.error('Could not copy JSON')
+  }
 }
 
 const downloadCsv = () => {
@@ -548,6 +622,11 @@ const openCubeQuery = (payload: { cubeName: string; mdx: string }) => {
   toast.success(`Opened "${tab.title}" in a new tab`)
 }
 
+const openCubePivot = (payload: { cubeName: string }) => {
+  initialPivotCube.value = payload.cubeName
+  consoleMode.value = 'pivot'
+}
+
 const openPivotMdx = (payload: { cubeName: string; mdx: string }) => {
   const tab = store.createTab(payload.mdx, payload.cubeName)
   consoleMode.value = 'console'
@@ -589,24 +668,25 @@ async function hydratePivotFromRoute() {
   }
 }
 
+const jumpToDiagnostic = (diag: MdxDiagnostic) => {
+  editorRef.value?.revealLine(diag.startLine, diag.startCol)
+}
+
 const onKeydown = (e: KeyboardEvent) => {
-  // Capture-phase listener, so these run *before* the editor sees the key.
-  //
-  // Monaco binds keydown on its own hidden textarea in the bubble phase and
-  // stops propagation for keys it handles, so a bubble-phase listener on window
-  // fires after the editor and never receives Ctrl+Enter or Ctrl+S at all. The
-  // stub binds nothing, which is why this tested green until the suite ran
-  // against the real editor.
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && consoleMode.value === 'console') {
     e.preventDefault()
-    // Stop here so the editor does not also act on a shortcut the console owns.
     e.stopPropagation()
-    executeQuery()
+    void executeQuery()
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && consoleMode.value === 'console') {
     e.preventDefault()
     e.stopPropagation()
     openSaveDialog()
+  }
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f' && consoleMode.value === 'console') {
+    e.preventDefault()
+    e.stopPropagation()
+    formatActiveMdx()
   }
 }
 
@@ -648,7 +728,31 @@ onUnmounted(() => {
             class="h-1.5 w-1.5 flex-shrink-0 rounded-full"
             :class="store.isDirty(tab) ? 'bg-warning' : tab.result ? 'bg-success' : tab.error ? 'bg-destructive' : 'bg-fg-disabled'"
           />
-          <span class="flex-1 truncate text-xs">{{ tab.title }}</span>
+          <input
+            v-if="renamingTabId === tab.id"
+            v-model="renameTabValue"
+            @click.stop
+            @keydown.enter="commitRenameTab"
+            @keydown.escape="renamingTabId = null"
+            @blur="commitRenameTab"
+            class="h-5 min-w-0 flex-1 rounded border border-input bg-background px-1 text-xs outline-none focus:ring-1 focus:ring-ring"
+            :ref="(el) => { if (el) (el as HTMLInputElement).focus() }"
+          />
+          <span
+            v-else
+            @dblclick.stop="startRenameTab(tab)"
+            class="flex-1 truncate text-xs"
+            title="Double-click to rename tab"
+          >
+            {{ tab.title }}
+          </span>
+          <button
+            @click.stop="duplicateTab(tab)"
+            class="rounded p-0.5 opacity-0 hover:bg-accent group-hover:opacity-100"
+            title="Duplicate tab"
+          >
+            <Files class="h-3 w-3" />
+          </button>
           <button
             @click.stop="closeTab(tab.id)"
             class="rounded p-0.5 opacity-0 hover:bg-accent group-hover:opacity-100"
@@ -668,6 +772,7 @@ onUnmounted(() => {
       v-if="showExplorer"
       @insert="insertFromExplorer"
       @new-query="openCubeQuery"
+      @open-pivot="openCubePivot"
       @cubes-loaded="onCubesLoaded"
     />
 
@@ -700,12 +805,22 @@ onUnmounted(() => {
           </div>
           <template v-if="consoleMode === 'console'">
             <button
-              @click="executeQuery"
+              @click="executeQuery()"
               :disabled="!activeTab?.mdx?.trim() || activeTab?.running"
               class="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
             >
               <Play class="h-3 w-3" />
               Run
+            </button>
+            <button
+              v-if="cursorState.hasSelection && !activeTab?.running"
+              @click="executeSelection"
+              data-testid="run-selection"
+              class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+              title="Run currently highlighted MDX selection"
+            >
+              <Play class="h-3 w-3 text-primary" />
+              Run Selection
             </button>
             <button
               v-if="activeTab?.running"
@@ -715,7 +830,59 @@ onUnmounted(() => {
               <Square class="h-3 w-3" />
               Cancel
             </button>
-            <span class="hidden xl:inline text-xs text-muted-foreground">Ctrl+Enter</span>
+            <button
+              type="button"
+              @click="formatActiveMdx"
+              :disabled="!activeTab?.mdx?.trim()"
+              data-testid="format-mdx"
+              class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-input px-2 text-xs font-medium transition-colors hover:bg-accent disabled:opacity-50"
+              title="Format MDX (Ctrl+Shift+F)"
+            >
+              <Wand2 class="h-3 w-3" />
+              Format
+            </button>
+            <div class="relative">
+              <button
+                type="button"
+                @click="snippetsOpen = !snippetsOpen"
+                data-testid="mdx-snippets-trigger"
+                class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-input px-2 text-xs font-medium transition-colors hover:bg-accent"
+                title="Insert MDX pattern snippet"
+              >
+                <Code2 class="h-3 w-3" />
+                Snippets
+              </button>
+              <div
+                v-if="snippetsOpen"
+                class="absolute left-0 top-8 z-30 w-72 rounded-md border border-border bg-surface p-1 shadow-lg"
+                data-testid="mdx-snippets-menu"
+              >
+                <div class="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-tertiary">
+                  <span>MDX Templates</span>
+                  <button type="button" @click="snippetsOpen = false" class="hover:text-foreground">
+                    <X class="h-3 w-3" />
+                  </button>
+                </div>
+                <button
+                  v-for="tpl in MDX_SNIPPETS"
+                  :key="tpl.id"
+                  type="button"
+                  @click="insertTemplateSnippet(tpl)"
+                  class="flex w-full flex-col items-start rounded px-2 py-1.5 text-left transition-colors hover:bg-accent"
+                >
+                  <span class="text-xs font-medium text-foreground">{{ tpl.label }}</span>
+                  <span class="text-[11px] text-fg-tertiary">{{ tpl.description }}</span>
+                </button>
+              </div>
+            </div>
+            <button
+              @click="copyActiveMdx"
+              :disabled="!activeTab?.mdx?.trim()"
+              class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-input px-2 text-xs font-medium transition-colors hover:bg-accent disabled:opacity-50"
+              title="Copy MDX statement"
+            >
+              <Copy class="h-3 w-3" />
+            </button>
             <button
               @click="openSaveDialog"
               :disabled="!activeTab?.mdx?.trim()"
@@ -742,12 +909,17 @@ onUnmounted(() => {
         <div class="flex items-center gap-2">
           <span
             v-if="statusBadge && consoleMode === 'console'"
-            class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium"
-            :class="statusBadgeClass"
+            class="inline-flex items-center gap-1.5 text-xs font-medium tabular-nums"
+            :class="statusBadgeTextClass"
           >
-            <Loader2 v-if="statusBadge.type === 'running'" class="h-3 w-3 animate-spin" />
-            <CheckCircle2 v-else-if="statusBadge.type === 'success'" class="h-3 w-3" />
-            <XCircle v-else-if="statusBadge.type === 'error'" class="h-3 w-3" />
+            <Loader2 v-if="statusBadge.type === 'running'" class="h-3.5 w-3.5 animate-spin" />
+            <CheckCircle2 v-else-if="statusBadge.type === 'success'" class="h-3.5 w-3.5" />
+            <XCircle v-else-if="statusBadge.type === 'error'" class="h-3.5 w-3.5" />
+            <span
+              v-else-if="statusBadge.type === 'cancelled'"
+              class="h-1.5 w-1.5 bg-warning"
+            />
+            <span v-else class="h-1.5 w-1.5 bg-fg-disabled" />
             {{ statusBadge.label }}
           </span>
         </div>
@@ -805,31 +977,81 @@ onUnmounted(() => {
         </RouterLink>
       </div>
 
-      <!-- Editor -->
-      <div class="min-h-48 flex-1">
-        <Editor
+      <!-- Editor + Live Diagnostics Status Strip -->
+      <div class="flex min-h-48 flex-1 flex-col">
+        <div class="min-h-0 flex-1">
+          <Editor
+            v-if="activeTab"
+            ref="editorRef"
+            :model-key="activeTab.id"
+            :content="activeTab.mdx"
+            :cubes="semanticCubes"
+            language="mdx"
+            @update:content="onEditorChange"
+            @diagnostics="mdxDiagnostics = $event"
+            @cursor-change="cursorState = $event"
+          />
+          <div v-else class="flex h-full items-center justify-center text-sm text-muted-foreground">
+            Select or create a query tab
+          </div>
+        </div>
+        <div
           v-if="activeTab"
-          ref="editorRef"
-          :model-key="activeTab.id"
-          :content="activeTab.mdx"
-          :cubes="semanticCubes"
-          language="mdx"
-          @update:content="onEditorChange"
-        />
-        <div v-else class="flex h-full items-center justify-center text-sm text-muted-foreground">
-          Select or create a query tab
+          class="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface-2/40 px-3 text-[11px]"
+          data-testid="mdx-editor-statusbar"
+        >
+          <div class="flex min-w-0 items-center gap-2">
+            <template v-if="mdxDiagnostics.length > 0">
+              <button
+                type="button"
+                @click="jumpToDiagnostic(mdxDiagnostics[0])"
+                class="inline-flex min-w-0 items-center gap-1 truncate text-left transition-colors hover:underline"
+                :class="mdxDiagnostics[0].severity === 'error' ? 'text-destructive' : 'text-warning'"
+                :title="`Click to jump to line ${mdxDiagnostics[0].startLine}:${mdxDiagnostics[0].startCol}`"
+              >
+                <AlertTriangle class="h-3 w-3 shrink-0" />
+                <span class="truncate">
+                  L{{ mdxDiagnostics[0].startLine }}:{{ mdxDiagnostics[0].startCol }} · {{ mdxDiagnostics[0].message }}
+                </span>
+                <span v-if="mdxDiagnostics.length > 1" class="shrink-0 tabular-nums text-fg-tertiary">
+                  (+{{ mdxDiagnostics.length - 1 }})
+                </span>
+              </button>
+            </template>
+            <span v-else class="text-fg-tertiary">
+              MDX syntax valid · Ctrl+Enter Run · Ctrl+Shift+F Format
+            </span>
+          </div>
+          <span class="shrink-0 font-mono text-[11px] tabular-nums text-fg-tertiary">
+            Ln {{ cursorState.line }}, Col {{ cursorState.col }}
+          </span>
         </div>
       </div>
 
       <!-- Results -->
       <div class="flex min-h-64 flex-1 flex-col border-t">
-        <div class="flex h-8 items-center justify-between border-b px-3">
+        <div class="flex h-8 items-center justify-between gap-2 border-b px-3">
           <span class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Results</span>
           <div class="flex items-center gap-1">
-            <!--
-              Grid/SQL switch. Only offered once there is a result, because there
-              is no SQL to show before a query has run.
-            -->
+            <div v-if="activeTab?.result && !showSql" class="relative mr-1 hidden sm:flex items-center">
+              <Search class="pointer-events-none absolute left-1.5 h-3 w-3 text-muted-foreground" />
+              <input
+                v-model="resultFilter"
+                type="text"
+                placeholder="Filter rows..."
+                aria-label="Filter result rows"
+                class="h-6 w-36 rounded border border-input bg-background pl-6 pr-5 text-[11px] outline-none placeholder:text-muted-foreground focus:ring-1 focus:ring-ring"
+              />
+              <button
+                v-if="resultFilter"
+                type="button"
+                @click="resultFilter = ''"
+                class="absolute right-1 text-muted-foreground hover:text-foreground"
+                aria-label="Clear result filter"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </div>
             <button
               v-if="activeTab?.result"
               @click="showSql = !showSql"
@@ -840,6 +1062,14 @@ onUnmounted(() => {
               title="Toggle the generated ClickHouse SQL"
             >
               {{ showSql ? 'Grid' : 'SQL' }}
+            </button>
+            <button
+              @click="copyJson"
+              :disabled="!activeTab?.result"
+              class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50"
+              title="Copy JSON"
+            >
+              <Braces class="h-3.5 w-3.5" />
             </button>
             <button
               @click="copyCsv"
@@ -876,7 +1106,7 @@ onUnmounted(() => {
                 <Copy class="h-3 w-3" /> Copy error
               </button>
               <button
-                @click="executeQuery"
+                @click="executeQuery()"
                 class="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs transition-colors hover:bg-accent"
               >
                 <Play class="h-3 w-3" /> Retry
@@ -887,7 +1117,7 @@ onUnmounted(() => {
           <div v-else-if="activeTab?.cancelled" class="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
             <span>Query cancelled — late results were discarded</span>
             <button
-              @click="executeQuery"
+              @click="executeQuery()"
               class="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs transition-colors hover:bg-accent"
             >
               <Play class="h-3 w-3" /> Run again

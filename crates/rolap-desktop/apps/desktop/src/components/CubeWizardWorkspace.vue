@@ -932,7 +932,7 @@ defineExpose({
     >
       <div class="flex items-center justify-between gap-2">
         <span class="text-xs font-semibold text-foreground">
-          Import Cube from SQL SELECT (fact + JOIN + SUM/COUNT/AVG/MIN/MAX)
+          Import Cube from SQL SELECT (WITH CTEs · Subqueries · CASE · Ratios · Multi-key JOINs)
         </span>
         <button
           type="button"
@@ -951,7 +951,7 @@ defineExpose({
       />
       <div class="flex items-center justify-between gap-2">
         <span class="text-[11px] text-muted-foreground">
-          Extracts fact table, dimension joins, levels, and aggregated measures cleanly into Steps 1–4.
+          Tokenizes SQL queries including CTEs, date functions, ratios, and joins into editable Steps 1–4.
         </span>
         <Button
           type="button"

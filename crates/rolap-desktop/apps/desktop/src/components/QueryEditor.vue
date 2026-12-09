@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { monaco } from '@/monaco'
-import { registerMdxLanguage, type CubeMeta } from '@/lib/mdxLanguage'
+import {
+  formatMdx,
+  registerMdxLanguage,
+  validateMdxSyntax,
+  type CubeMeta,
+  type MdxDiagnostic,
+} from '@/lib/mdxLanguage'
 import { useThemeStore } from '@/stores/theme'
 
 /**
  * One Monaco editor for the lifetime of this component, with a *model* per tab.
  *
- * Previously this was keyed per tab (`:key="activeTab.id"`), so switching tabs
- * destroyed and rebuilt the whole editor. That made every tab switch do the most
- * expensive possible Monaco operation. Model swapping keeps tab switching cheap
- * and preserves each tab's text and undo state while it is open.
+ * Switching tabs calls `editor.setModel()` rather than recreating the editor,
+ * preserving per-tab text and undo state cheaply.
  */
 const props = defineProps<{
   content: string
@@ -18,57 +22,39 @@ const props = defineProps<{
   /** Identifies the document behind `content` (the query tab id). */
   modelKey?: string
   theme?: string
-  /** Semantic cubes used for MDX autocomplete suggestions. */
+  /** Semantic cubes used for MDX autocomplete, hover metadata, and live linting. */
   cubes?: CubeMeta[]
 }>()
 
-const emit = defineEmits<{ 'update:content': [value: string] }>()
+const emit = defineEmits<{
+  'update:content': [value: string]
+  diagnostics: [items: MdxDiagnostic[]]
+  'cursor-change': [pos: { line: number; col: number; hasSelection: boolean }]
+}>()
 
 const editorRef = ref<HTMLDivElement>()
 
 /**
- * The editor instance is a plain variable, deliberately NOT a `ref`.
- *
- * Vue deep-proxies a `ref`'s value, and Monaco mutates its own fields constantly
- * - view state, decorations, scroll position, the model pointer. Every one of
- * those writes then goes through the reactivity proxy, which recurses and wedges
- * the renderer with no crash and no memory growth: the page simply stops
- * answering. It reproduced on `editor.setModel()` when a second query tab opened,
- * which is why the symptom looked like a layout freeze and survived every layout
- * change.
- *
- * See microsoft/monaco-editor#3154. `ready` below stays a `ref` because the
- * template renders it; the editor itself is never rendered by Vue.
+ * Keep the Monaco instance out of `ref()` (microsoft/monaco-editor#3154):
+ * Vue's deep reactivity proxy wedges inside `editor.setModel()`.
  */
 let editor: monaco.editor.IStandaloneCodeEditor | null = null
-/**
- * True once the editor exists and has painted its first frame.
- *
- * Exposed on the container as data-ready because Monaco's first layout can be
- * expensive and synchronous. Tests and interactions should use this observable
- * readiness signal rather than assuming mount completion means interactivity.
- */
 const ready = ref(false)
 let model: monaco.editor.ITextModel | null = null
-/** One model per open tab, so switching tabs is a setModel and nothing more. */
 const models = new Map<string, monaco.editor.ITextModel>()
-/** Guards the content watcher while we push text into the editor ourselves. */
 let applying = false
+let lintTimer: ReturnType<typeof setTimeout> | null = null
 
 const themeStore = useThemeStore()
 
-const currentTheme = () => {
-  if (themeStore.mode === 'dark') return 'vs-dark'
-  if (themeStore.mode === 'light') return 'vs'
-  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'vs-dark' : 'vs'
+const isDarkTheme = () => {
+  if (themeStore.mode === 'dark') return true
+  if (themeStore.mode === 'light') return false
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
 }
 
 const requestedLanguage = () => (props.language || 'plaintext').toLowerCase()
 
-/**
- * Resolve a registered Monaco language ID (falling back to `plaintext` if a
- * caller passes an unregistered language id).
- */
 const languageId = () => {
   const requested = requestedLanguage()
   if (monaco.languages.getLanguages().some((entry) => entry.id === requested)) {
@@ -77,13 +63,61 @@ const languageId = () => {
   return 'plaintext'
 }
 
+const currentTheme = () => {
+  const dark = isDarkTheme()
+  if (requestedLanguage() === 'mdx') {
+    return dark ? 'olap-mdx-dark' : 'olap-mdx-light'
+  }
+  return dark ? 'vs-dark' : 'vs'
+}
+
+const runMdxDiagnostics = (immediate = false) => {
+  if (lintTimer) clearTimeout(lintTimer)
+  const execute = () => {
+    const activeModel = editor?.getModel()
+    if (!activeModel || requestedLanguage() !== 'mdx') {
+      emit('diagnostics', [])
+      if (activeModel) {
+        monaco.editor?.setModelMarkers?.(activeModel, 'mdx-lint', [])
+      }
+      return
+    }
+    const items = validateMdxSyntax(activeModel.getValue(), props.cubes ?? [])
+    emit('diagnostics', items)
+    monaco.editor?.setModelMarkers?.(
+      activeModel,
+      'mdx-lint',
+      items.map((d) => ({
+        severity:
+          d.severity === 'error'
+            ? (monaco.MarkerSeverity?.Error ?? 8)
+            : (monaco.MarkerSeverity?.Warning ?? 4),
+        message: d.message,
+        startLineNumber: d.startLine,
+        startColumn: d.startCol,
+        endLineNumber: d.endLine,
+        endColumn: Math.max(d.startCol + 1, d.endCol),
+      })),
+    )
+  }
+
+  if (immediate) execute()
+  else lintTimer = setTimeout(execute, 180)
+}
+
+const emitCursor = () => {
+  if (!editor) return
+  const sel = editor.getSelection?.()
+  const pos = sel
+    ? { line: sel.startLineNumber, col: sel.startColumn }
+    : { line: 1, col: 1 }
+  const hasSelection = sel ? !sel.isEmpty() : false
+  emit('cursor-change', { ...pos, hasSelection })
+}
+
 const modelKeyFor = (key?: string) => key ?? '__shared__'
 
 const createModel = (value: string, key?: string) => {
-  // A URI keeps each tab's model distinct; without one, Monaco reuses the
-  // "inmemory://model/1" default and two tabs would share text. The extension
-  // follows the resolved language so Monaco does not infer an unregistered
-  // language from the resource path either.
   const resolved = languageId()
   const extension = resolved === 'plaintext' ? 'txt' : resolved
   const uri = key
@@ -96,9 +130,6 @@ const setModel = (value: string) => {
   if (!editor) return
   applying = true
   try {
-    // Keep one model per open tab instead of disposing the previous one on
-    // every switch. This also preserves per-tab undo history while the tab is
-    // open. All models are released together on unmount.
     const key = modelKeyFor(props.modelKey)
     let next = models.get(key)
     if (!next || next.isDisposed()) {
@@ -111,12 +142,11 @@ const setModel = (value: string) => {
   } finally {
     applying = false
   }
-  // Keep layout responsive after document switches.
   editor.layout()
+  runMdxDiagnostics(true)
+  emitCursor()
 }
 
-/// Scroll to and select a 1-indexed line — used by click-to-error in the
-/// validation panel (SCHEMA_SPEC.md §2.4).
 const revealLine = (line: number, col = 1) => {
   if (!editor) return
   const m = editor.getModel()
@@ -135,7 +165,7 @@ const insertSnippet = (text: string): boolean => {
   if (!m) return false
   const lineCount = m.getLineCount()
   const endCol = m.getLineMaxColumn(lineCount)
-  const range = editor.getSelection() ?? new monaco.Range(lineCount, endCol, lineCount, endCol)
+  const range = editor.getSelection?.() ?? new monaco.Range(lineCount, endCol, lineCount, endCol)
   editor.executeEdits('cube-explorer', [
     {
       range,
@@ -147,7 +177,39 @@ const insertSnippet = (text: string): boolean => {
   return true
 }
 
-defineExpose({ revealLine, insertSnippet })
+/** Read currently highlighted text (used by `Run Selection` in Query Console). */
+const getSelectionText = (): string => {
+  if (!editor) return ''
+  const m = editor.getModel()
+  const sel = editor.getSelection?.()
+  if (!m || !sel || sel.isEmpty()) return ''
+  return m.getValueInRange(sel)
+}
+
+/** Format the current MDX document deterministically while preserving undo history. */
+const formatMdxDocument = (): boolean => {
+  if (!editor || requestedLanguage() !== 'mdx') return false
+  const current = editor.getValue()
+  const formatted = formatMdx(current)
+  if (!formatted || formatted === current) return false
+  const m = editor.getModel()
+  if (m && typeof m.getFullModelRange === 'function') {
+    editor.executeEdits('format-mdx', [
+      {
+        range: m.getFullModelRange(),
+        text: formatted,
+        forceMoveMarkers: true,
+      },
+    ])
+  } else {
+    editor.setValue(formatted)
+  }
+  runMdxDiagnostics(true)
+  editor.focus()
+  return true
+}
+
+defineExpose({ revealLine, insertSnippet, getSelectionText, formatMdxDocument })
 
 onMounted(async () => {
   await nextTick()
@@ -173,25 +235,31 @@ onMounted(async () => {
   })
 
   editor.onDidChangeModelContent(() => {
-    // Ignore our own writes, or this echoes back into the store and re-enters.
     if (applying) return
     emit('update:content', editor!.getValue())
+    runMdxDiagnostics(false)
   })
 
-  // Let Monaco finish its first layout before declaring the editor usable.
+  editor.onDidChangeCursorPosition?.(() => {
+    emitCursor()
+  })
+  editor.onDidChangeCursorSelection?.(() => {
+    emitCursor()
+  })
+
   editor.onDidLayoutChange(() => {
     if (!ready.value) ready.value = true
   })
-  // Belt and braces: some configurations never fire onDidLayoutChange.
   requestAnimationFrame(() => {
     if (!ready.value) ready.value = true
   })
+
+  runMdxDiagnostics(true)
+  emitCursor()
 })
 
 onUnmounted(() => {
-  // Release everything here rather than during normal tab switches. Detach the
-  // active model before disposing the editor, then dispose every retained model.
-  // getModel() returns null after the editor is disposed, so read it first.
+  if (lintTimer) clearTimeout(lintTimer)
   const attached = editor?.getModel() ?? null
   editor?.setModel(null)
   editor?.dispose()
@@ -205,7 +273,6 @@ onUnmounted(() => {
   ready.value = false
 })
 
-// A different document: swap the model rather than rebuilding the editor.
 watch(
   () => props.modelKey,
   () => {
@@ -214,7 +281,6 @@ watch(
   },
 )
 
-// Same document, new text (typing, or a loadExample into the current tab).
 watch(
   () => props.content,
   (newVal) => {
@@ -226,7 +292,16 @@ watch(
     } finally {
       applying = false
     }
+    runMdxDiagnostics(false)
   },
+)
+
+watch(
+  () => props.cubes,
+  () => {
+    runMdxDiagnostics(true)
+  },
+  { deep: false },
 )
 
 watch(

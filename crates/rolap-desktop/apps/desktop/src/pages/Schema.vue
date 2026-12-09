@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   FileText, Save, RefreshCw, CheckCircle, History, Plus, Search,
-  AlertTriangle, XCircle, Upload, Copy, Box, SquareDimensions, GitBranch, Database, Wand2,
+  AlertTriangle, XCircle, Upload, Copy, Box, SquareDimensions, GitBranch, Database, Wand2, FolderTree,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -17,6 +17,24 @@ import Editor from '@/components/QueryEditor.vue'
 import SchemaPicker from '@/components/SchemaPicker.vue'
 import SchemaPanel from '@/components/SchemaPanel.vue'
 import CubeWizard from '@/components/CubeWizard.vue'
+import SemanticLayerTree from '@/components/SemanticLayerTree.vue'
+import type { CubeMeta } from '@/lib/mdxLanguage'
+import {
+  deleteDimensionFromYaml,
+  deleteLevelFromYaml,
+  deleteMeasureFromYaml,
+  findSemanticNodeLine,
+  parseCubeYamlToMeta,
+  updateCubeMetadataInYaml,
+  upsertDimensionInYaml,
+  upsertLevelInYaml,
+  upsertMeasureInYaml,
+  type SemanticCubeInput,
+  type SemanticDimensionInput,
+  type SemanticLevelInput,
+  type SemanticLineTarget,
+  type SemanticMeasureInput,
+} from '@/lib/semanticManager'
 import { useSchemaStore, type ValidationCheck } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 
@@ -26,6 +44,7 @@ const store = useSchemaStore()
 const toast = useToast()
 const { setBreadcrumbs } = useBreadcrumbs()
 
+const leftTab = ref<'files' | 'tree'>('files')
 const wizardOpen = ref(false)
 const newFileDialogOpen = ref(false)
 const newFilePath = ref('schemas/examples/new_cube.yaml')
@@ -123,6 +142,28 @@ const filteredFiles = computed(() =>
 )
 
 const activeFile = computed(() => store.activeFile())
+
+/**
+ * Live semantic cubes driving the `Semantic Tree` view: parses active YAML
+ * buffer directly so unsaved tree edits reflect instantaneously, falling back
+ * to server `get_cube_graph` metadata for XML or multi-cube definitions.
+ */
+const treeCubes = computed<CubeMeta[]>(() => {
+  if (activeFile.value?.kind === 'yaml' && editorContent.value.trim()) {
+    const parsed = parseCubeYamlToMeta(editorContent.value, activeFile.value.path)
+    if (parsed.length > 0) return parsed
+  }
+  return modelCubes.value.map((c) => ({
+    name: c.name || 'Cube',
+    description: c.description ?? null,
+    datasource: c.datasource ?? null,
+    fact_table: c.fact_table ?? null,
+    grain: c.grain ?? null,
+    source_file: c.source_file ?? null,
+    measures: (c.measures as CubeMeta['measures']) ?? [],
+    dimensions: (c.dimensions as CubeMeta['dimensions']) ?? [],
+  }))
+})
 
 const validationIcon = (check: ValidationCheck) => {
   if (check.passed && check.errors.length === 0) return CheckCircle
@@ -297,6 +338,113 @@ const goToError = (line: number, col: number) => {
   editorRef.value?.revealLine(line, col)
 }
 
+const applyYamlMutation = (
+  result: { yaml: string; error?: string },
+  successMessage: string,
+) => {
+  if (result.error) {
+    toast.error(result.error)
+    return
+  }
+  if (!activeFile.value || activeFile.value.kind !== 'yaml') {
+    toast.error('Semantic tree editing requires an active YAML schema file')
+    return
+  }
+  onEditorChange(result.yaml)
+  toast.success(successMessage)
+}
+
+const onRevealSemanticNode = (target: SemanticLineTarget) => {
+  if (!editorContent.value) return
+  const line = findSemanticNodeLine(editorContent.value, target)
+  editorRef.value?.revealLine(line, 1)
+}
+
+const onSaveSemanticCube = (payload: { input: SemanticCubeInput }) => {
+  applyYamlMutation(
+    updateCubeMetadataInYaml(editorContent.value, payload.input),
+    `Updated cube '${payload.input.name}'`,
+  )
+}
+
+const onSaveSemanticMeasure = (payload: {
+  cubeName: string
+  originalName?: string
+  input: SemanticMeasureInput
+}) => {
+  applyYamlMutation(
+    upsertMeasureInYaml(editorContent.value, payload.input, payload.originalName),
+    payload.originalName
+      ? `Updated measure '${payload.input.name}'`
+      : `Added measure '${payload.input.name}'`,
+  )
+}
+
+const onDeleteSemanticMeasure = (payload: { cubeName: string; name: string }) => {
+  applyYamlMutation(
+    deleteMeasureFromYaml(editorContent.value, payload.name),
+    `Removed measure '${payload.name}'`,
+  )
+}
+
+const onSaveSemanticDimension = (payload: {
+  cubeName: string
+  originalName?: string
+  input: SemanticDimensionInput
+}) => {
+  applyYamlMutation(
+    upsertDimensionInYaml(editorContent.value, payload.input, payload.originalName),
+    payload.originalName
+      ? `Updated dimension '${payload.input.name}'`
+      : `Added dimension '${payload.input.name}'`,
+  )
+}
+
+const onDeleteSemanticDimension = (payload: { cubeName: string; name: string }) => {
+  applyYamlMutation(
+    deleteDimensionFromYaml(editorContent.value, payload.name),
+    `Removed dimension '${payload.name}'`,
+  )
+}
+
+const onSaveSemanticLevel = (payload: {
+  cubeName: string
+  dimensionName: string
+  hierarchyName?: string
+  originalName?: string
+  input: SemanticLevelInput
+}) => {
+  applyYamlMutation(
+    upsertLevelInYaml(
+      editorContent.value,
+      payload.dimensionName,
+      payload.input,
+      payload.originalName,
+      payload.hierarchyName,
+    ),
+    payload.originalName
+      ? `Updated level '${payload.input.name}'`
+      : `Added level '${payload.input.name}'`,
+  )
+}
+
+const onDeleteSemanticLevel = (payload: {
+  cubeName: string
+  dimensionName: string
+  hierarchyName?: string
+  name: string
+}) => {
+  applyYamlMutation(
+    deleteLevelFromYaml(
+      editorContent.value,
+      payload.dimensionName,
+      payload.name,
+      payload.hierarchyName,
+    ),
+    `Removed level '${payload.name}'`,
+  )
+}
+
 const onKeydown = (e: KeyboardEvent) => {
   if ((e.ctrlKey || e.metaKey) && e.key === 's') {
     e.preventDefault()
@@ -452,6 +600,15 @@ onUnmounted(() => {
             <span class="font-medium">{{ modelJoins }}</span> join(s)
           </span>
           <span v-if="modelLoading" class="text-muted-foreground">loading…</span>
+          <button
+            type="button"
+            data-testid="toggle-schema-semantic-tree"
+            @click="leftTab = leftTab === 'tree' ? 'files' : 'tree'"
+            class="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-xs font-medium text-foreground hover:bg-accent"
+          >
+            <FolderTree class="h-3.5 w-3.5 text-primary" />
+            {{ leftTab === 'tree' ? 'Show Files' : 'Semantic Tree' }}
+          </button>
         </div>
       </div>
 
@@ -498,31 +655,73 @@ onUnmounted(() => {
     </Card>
 
     <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
-      <Card class="lg:col-span-1">
-        <div class="p-3 border-b">
-          <div class="relative">
-            <Search class="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input ref="searchInput" v-model="search" type="text" class="pl-8 h-8 text-xs" placeholder="Search files" />
-          </div>
+      <Card class="lg:col-span-1 flex flex-col overflow-hidden">
+        <div class="grid grid-cols-2 border-b bg-muted/60 p-1 text-xs">
+          <button
+            type="button"
+            data-testid="schema-left-tab-files"
+            @click="leftTab = 'files'"
+            class="rounded py-1 font-medium transition-colors"
+            :class="leftTab === 'files' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+          >
+            Files ({{ store.files.length }})
+          </button>
+          <button
+            type="button"
+            data-testid="schema-left-tab-tree"
+            @click="leftTab = 'tree'"
+            class="rounded py-1 font-medium transition-colors"
+            :class="leftTab === 'tree' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+          >
+            Semantic Tree
+          </button>
         </div>
-        <ScrollArea class="h-[calc(100vh-280px)]">
-          <ul class="space-y-0.5 p-2">
-            <li v-for="file in filteredFiles" :key="file.path">
-              <button
-                @click="selectFile(file.path)"
-                class="w-full flex items-center gap-2 rounded px-2 py-1.5 text-xs transition-colors hover:bg-accent"
-                :class="{ 'bg-accent text-accent-foreground': store.activePath === file.path }"
-              >
-                <FileText class="h-3.5 w-3.5 flex-shrink-0" />
-                <span class="truncate flex-1 text-left">{{ file.name }}</span>
-                <span v-if="file.dirty" class="h-1.5 w-1.5 rounded-full bg-warning flex-shrink-0" />
-              </button>
-            </li>
-          </ul>
-          <div v-if="filteredFiles.length === 0" class="p-4 text-center text-xs text-muted-foreground">
-            No schema files found.
+
+        <template v-if="leftTab === 'files'">
+          <div class="p-3 border-b">
+            <div class="relative">
+              <Search class="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input ref="searchInput" v-model="search" type="text" class="pl-8 h-8 text-xs" placeholder="Search files" />
+            </div>
           </div>
-        </ScrollArea>
+          <ScrollArea class="h-[calc(100vh-320px)]">
+            <ul class="space-y-0.5 p-2">
+              <li v-for="file in filteredFiles" :key="file.path">
+                <button
+                  @click="selectFile(file.path)"
+                  class="w-full flex items-center gap-2 rounded px-2 py-1.5 text-xs transition-colors hover:bg-accent"
+                  :class="{ 'bg-accent text-accent-foreground': store.activePath === file.path }"
+                >
+                  <FileText class="h-3.5 w-3.5 flex-shrink-0" />
+                  <span class="truncate flex-1 text-left">{{ file.name }}</span>
+                  <span v-if="file.dirty" class="h-1.5 w-1.5 rounded-full bg-warning flex-shrink-0" />
+                </button>
+              </li>
+            </ul>
+            <div v-if="filteredFiles.length === 0" class="p-4 text-center text-xs text-muted-foreground">
+              No schema files found.
+            </div>
+          </ScrollArea>
+        </template>
+
+        <div v-else class="h-[calc(100vh-280px)] min-h-[380px] flex flex-col">
+          <SemanticLayerTree
+            mode="manage"
+            title="Model Structure"
+            :cubes="treeCubes"
+            :loading="modelLoading"
+            :show-refresh="false"
+            @open-wizard="wizardOpen = true"
+            @reveal-node="onRevealSemanticNode"
+            @save-cube="onSaveSemanticCube"
+            @save-measure="onSaveSemanticMeasure"
+            @delete-measure="onDeleteSemanticMeasure"
+            @save-dimension="onSaveSemanticDimension"
+            @delete-dimension="onDeleteSemanticDimension"
+            @save-level="onSaveSemanticLevel"
+            @delete-level="onDeleteSemanticLevel"
+          />
+        </div>
       </Card>
 
       <Card class="lg:col-span-2 flex flex-col">

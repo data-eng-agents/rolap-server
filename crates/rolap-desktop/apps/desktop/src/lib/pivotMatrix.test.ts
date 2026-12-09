@@ -2,14 +2,21 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import {
+  buildCompressedXlsxBytes,
   buildCrossTabMatrix,
+  buildDrillthroughCsv,
   buildDrillthroughMdx,
+  buildMemberLookupMdx,
   buildOdcDocument,
+  buildPbidsDocument,
   buildPivotCsv,
   buildPivotMdx,
   buildXlsxBytes,
   decodePivotShareState,
   encodePivotShareState,
+  formatFilterMemberLabel,
+  parseMemberLookupRows,
+  sliceDrillthroughPage,
   type PivotZoneConfig,
 } from './pivotMatrix.ts'
 
@@ -286,6 +293,139 @@ describe('pivotMatrix', () => {
     assert.ok(xlsxAscii.includes('&apos;=CMD()'))
     assert.ok(xlsxAscii.includes('&apos;+HYPERLINK()'))
     assert.ok(xlsxAscii.includes('<v>-25</v>'))
+  })
+
+  it('deduplicates repeated labels in xl/sharedStrings.xml and compresses XLSX entries with DEFLATE method 8', async () => {
+    const rows = Array.from({ length: 12 }, (_, idx) => [
+      idx % 2 === 0 ? 'North America Enterprise' : 'Europe Retail',
+      idx % 3 === 0 ? '2025' : '2026',
+      (idx + 1) * 100,
+    ])
+    const matrix = buildCrossTabMatrix(
+      [
+        { name: 'Store_Region', type: 'string' },
+        { name: 'Time_Year', type: 'string' },
+        { name: 'Revenue', type: 'number' },
+      ],
+      rows,
+      {
+        cube: 'Sales',
+        rows: [{ dimension: 'Store', level: 'Region' }],
+        columns: [{ dimension: 'Time', level: 'Year' }],
+        values: ['Revenue'],
+        filters: [],
+      },
+    )
+
+    const uncompressed = buildXlsxBytes({ sheetName: 'Sales', matrix })
+    const uncompressedText = new TextDecoder().decode(uncompressed)
+    assert.ok(uncompressedText.includes('xl/sharedStrings.xml'))
+    assert.ok(uncompressedText.includes('spreadsheetml.sheet.main+xml'))
+    assert.ok(uncompressedText.includes('sharedStrings+xml'))
+    assert.ok(uncompressedText.includes('t="s"'))
+
+    const compressed = await buildCompressedXlsxBytes({ sheetName: 'Sales', matrix })
+    assert.ok(compressed.length < uncompressed.length)
+
+    // Parse local ZIP file headers and round-trip decompress method=8 entries via DecompressionStream('deflate-raw').
+    const view = new DataView(compressed.buffer, compressed.byteOffset, compressed.byteLength)
+    let cursor = 0
+    const files = new Map<string, { method: number; text: string }>()
+    while (cursor + 30 <= compressed.length && view.getUint32(cursor, true) === 0x04034b50) {
+      const method = view.getUint16(cursor + 8, true)
+      const compSize = view.getUint32(cursor + 18, true)
+      const nameLen = view.getUint16(cursor + 26, true)
+      const extraLen = view.getUint16(cursor + 28, true)
+      const name = new TextDecoder().decode(compressed.subarray(cursor + 30, cursor + 30 + nameLen))
+      const payload = compressed.subarray(cursor + 30 + nameLen + extraLen, cursor + 30 + nameLen + extraLen + compSize)
+      let rawBytes = payload
+      if (method === 8) {
+        const ds = new DecompressionStream('deflate-raw')
+        const writer = ds.writable.getWriter()
+        const copy = new Uint8Array(payload.byteLength)
+        copy.set(payload)
+        void writer.write(copy)
+        void writer.close()
+        rawBytes = new Uint8Array(await new Response(ds.readable).arrayBuffer())
+      }
+      files.set(name, { method, text: new TextDecoder().decode(rawBytes) })
+      cursor += 30 + nameLen + extraLen + compSize
+    }
+
+    assert.ok(files.has('xl/sharedStrings.xml'))
+    assert.ok(files.has('xl/worksheets/sheet1.xml'))
+    assert.equal(files.get('xl/worksheets/sheet1.xml')?.method, 8)
+    assert.ok(files.get('xl/sharedStrings.xml')!.text.includes('North America Enterprise'))
+    assert.ok(files.get('xl/sharedStrings.xml')!.text.includes('uniqueCount='))
+    assert.ok(files.get('[Content_Types].xml')!.text.includes('spreadsheetml.sheet.main+xml'))
+  })
+
+  it('builds metadata member lookup MDX, parses deduplicated options, and formats compact filter labels', () => {
+    const mdx = buildMemberLookupMdx(
+      'Sales',
+      { dimension: 'Store', level: 'Country' },
+      'Unit Sales',
+    )
+    assert.equal(
+      mdx,
+      'SELECT {[Measures].[Unit Sales]} ON COLUMNS, NON EMPTY [Store].[Country].Members ON ROWS FROM [Sales]',
+    )
+
+    const options = parseMemberLookupRows(
+      [
+        { name: 'Store_Country', type: 'string' },
+        { name: 'Unit Sales', type: 'number' },
+      ],
+      [
+        ['USA', 100],
+        ['Canada', 50],
+        ['USA', 25],
+        [null, 10],
+        ['Mexico', 40],
+      ],
+      { dimension: 'Store', level: 'Country' },
+    )
+    assert.deepEqual(options, [
+      { label: 'Canada', member: '[Store].[Country].[Canada]' },
+      { label: 'Mexico', member: '[Store].[Country].[Mexico]' },
+      { label: 'USA', member: '[Store].[Country].[USA]' },
+    ])
+    assert.equal(formatFilterMemberLabel('[Store].[Country].[USA]'), 'Store · Country = USA')
+  })
+
+  it('paginates drillthrough rows cleanly and escapes CSV drillthrough cells', () => {
+    const rows = Array.from({ length: 53 }, (_, i) => [i + 1, i === 0 ? '=CMD()' : `SKU-${i + 1}`, (i + 1) * 2.5])
+    const page2 = sliceDrillthroughPage(rows, 2, 25)
+    assert.equal(page2.page, 2)
+    assert.equal(page2.pageCount, 3)
+    assert.equal(page2.total, 53)
+    assert.equal(page2.startRow, 26)
+    assert.equal(page2.endRow, 50)
+    assert.equal(page2.items.length, 25)
+    assert.equal(page2.items[0]?.[0], 26)
+
+    const clamped = sliceDrillthroughPage(rows, 99, 25)
+    assert.equal(clamped.page, 3)
+    assert.equal(clamped.startRow, 51)
+    assert.equal(clamped.endRow, 53)
+    assert.equal(clamped.items.length, 3)
+
+    const csv = buildDrillthroughCsv(['id', 'sku', 'amount'], rows.slice(0, 2))
+    assert.equal(csv, "id,sku,amount\r\n1,'=CMD(),2.5\r\n2,SKU-2,5")
+  })
+
+  it('emits a zero-secret Power BI .pbids bundle targeting PG-Wire', () => {
+    const raw = buildPbidsDocument({ host: '10.0.0.12', port: 5433, catalog: 'RetailDW' })
+    const parsed = JSON.parse(raw) as {
+      version: string
+      connections: { details: { protocol: string; address: { server: string; database: string } }; mode: string }[]
+    }
+    assert.equal(parsed.version, '0.1')
+    assert.equal(parsed.connections[0]?.details.protocol, 'postgresql')
+    assert.equal(parsed.connections[0]?.details.address.server, '10.0.0.12:5433')
+    assert.equal(parsed.connections[0]?.details.address.database, 'RetailDW')
+    assert.equal(parsed.connections[0]?.mode, 'DirectQuery')
+    assert.ok(!raw.toLowerCase().includes('password'))
   })
 })
 

@@ -526,6 +526,165 @@ export function buildPivotCsv(matrix: PivotCrossTabMatrix): string {
   return lines.join('\r\n')
 }
 
+export interface PivotMemberOption {
+  label: string
+  member: string
+}
+
+/**
+ * Builds an MDX query that lists populated members for a dimension level
+ * to power PivotMatrix's metadata-driven filter picker.
+ */
+export function buildMemberLookupMdx(
+  cubeName: string,
+  field: PivotFieldRef,
+  measureName?: string,
+): string {
+  const cube = escapeMdxBracket(cubeName.trim() || 'Cube')
+  const levelSet = formatLevelMembersSet(field)
+  const colAxis =
+    measureName && measureName.trim()
+      ? `{${formatMeasureRef(measureName)}} ON COLUMNS`
+      : '{} ON COLUMNS'
+  return `SELECT ${colAxis}, NON EMPTY ${levelSet} ON ROWS FROM ${cube}`
+}
+
+/**
+ * Extracts deduplicated, sorted member filter options from `execute_mdx` output
+ * for a requested dimension level.
+ */
+export function parseMemberLookupRows(
+  columns: TabularColumn[],
+  rows: unknown[][],
+  field: PivotFieldRef,
+): PivotMemberOption[] {
+  const candidates = [
+    `${field.dimension}_${field.level}`,
+    `${field.dimension}.${field.level}`,
+    field.level,
+    field.dimension,
+  ]
+    .map(normalizeColKey)
+    .filter(Boolean)
+
+  let colIdx = -1
+  for (const norm of candidates) {
+    colIdx = columns.findIndex((c) => normalizeColKey(c.name) === norm)
+    if (colIdx >= 0) break
+  }
+  if (colIdx < 0) {
+    for (const norm of candidates) {
+      colIdx = columns.findIndex((c) => normalizeColKey(c.name).endsWith(norm))
+      if (colIdx >= 0) break
+    }
+  }
+  if (colIdx < 0) colIdx = 0
+
+  const seen = new Set<string>()
+  const options: PivotMemberOption[] = []
+  for (const row of rows) {
+    const raw = row[colIdx]
+    if (raw === null || raw === undefined) continue
+    const label = String(raw).trim()
+    if (!label || seen.has(label)) continue
+    seen.add(label)
+    options.push({
+      label,
+      member: formatCoordinateMember(field, label),
+    })
+  }
+  return options.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }))
+}
+
+/** Formats `[Dim].[Level].[Member]` as a compact readable filter label (`Dim · Level = Member`). */
+export function formatFilterMemberLabel(member: string): string {
+  const parts = member
+    .split('.')
+    .map((p) => p.trim().replace(/^\[|\]$/g, '').replace(/\]\]/g, ']'))
+    .filter(Boolean)
+  if (parts.length >= 3) {
+    return `${parts.slice(0, parts.length - 1).join(' · ')} = ${parts[parts.length - 1]}`
+  }
+  return member
+}
+
+export interface DrillthroughPage<T = unknown[]> {
+  items: T[]
+  page: number
+  pageSize: number
+  pageCount: number
+  total: number
+  startRow: number
+  endRow: number
+}
+
+/** Slices drillthrough rows into bounded client pages cleanly. */
+export function sliceDrillthroughPage<T>(
+  rows: T[],
+  requestedPage: number,
+  requestedPageSize = 25,
+): DrillthroughPage<T> {
+  const total = rows.length
+  const pageSize = Math.max(1, Math.min(500, Math.floor(requestedPageSize || 25)))
+  const pageCount = Math.max(1, Math.ceil(total / pageSize))
+  const page = Math.max(1, Math.min(pageCount, Math.floor(requestedPage || 1)))
+  const startIdx = (page - 1) * pageSize
+  const items = rows.slice(startIdx, startIdx + pageSize)
+  return {
+    items,
+    page,
+    pageSize,
+    pageCount,
+    total,
+    startRow: total === 0 ? 0 : startIdx + 1,
+    endRow: startIdx + items.length,
+  }
+}
+
+/** Exports drillthrough detail rows as formula-injection-safe RFC 4180 CSV. */
+export function buildDrillthroughCsv(columns: string[], rows: unknown[][]): string {
+  const lines: string[] = [columns.map(escapeCsvCell).join(',')]
+  for (const row of rows) {
+    lines.push(row.map(escapeCsvCell).join(','))
+  }
+  return lines.join('\r\n')
+}
+
+/**
+ * Generates a Power BI `.pbids` connection bundle targeting ROLAP's PG-Wire BI
+ * endpoint (without embedding plaintext credentials per spec §5.2).
+ */
+export function buildPbidsDocument(options: {
+  host: string
+  port?: number
+  catalog?: string
+  mode?: 'DirectQuery' | 'Import'
+}): string {
+  const host = options.host.trim() || '127.0.0.1'
+  const port = options.port ?? 5433
+  const database = options.catalog?.trim() || 'FoodMart'
+  return JSON.stringify(
+    {
+      version: '0.1',
+      connections: [
+        {
+          details: {
+            protocol: 'postgresql',
+            address: {
+              server: `${host}:${port}`,
+              database,
+            },
+          },
+          options: {},
+          mode: options.mode ?? 'DirectQuery',
+        },
+      ],
+    },
+    null,
+    2,
+  )
+}
+
 function escapeXml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -573,7 +732,7 @@ xmlns="http://www.w3.org/TR/REC-html40">
 }
 
 // ---------------------------------------------------------------------------
-// Zero-dependency OOXML `.xlsx` generator (PKZIP STORE + CRC-32)
+// Zero-dependency OOXML `.xlsx` generator (`sharedStrings.xml` + CRC-32 + DEFLATE/STORE)
 // ---------------------------------------------------------------------------
 
 const CRC_TABLE = (() => {
@@ -607,7 +766,10 @@ function columnLetters(colIndex: number): string {
   return out
 }
 
-function renderSheetXml(matrix: PivotCrossTabMatrix): string {
+function renderSheetAndSharedStrings(matrix: PivotCrossTabMatrix): {
+  sheetXml: string
+  sharedStringsXml: string
+} {
   const showRowTotal = hasAdditiveRowTotals(matrix)
   const header = [
     ...matrix.rowFieldLabels,
@@ -634,6 +796,21 @@ function renderSheetXml(matrix: PivotCrossTabMatrix): string {
     ])
   }
 
+  const uniqueStrings: string[] = []
+  const stringMap = new Map<string, number>()
+  let totalStringCount = 0
+
+  const internString = (raw: string): number => {
+    const safe = sanitizeFormulaText(raw)
+    totalStringCount += 1
+    const existing = stringMap.get(safe)
+    if (existing !== undefined) return existing
+    const idx = uniqueStrings.length
+    uniqueStrings.push(safe)
+    stringMap.set(safe, idx)
+    return idx
+  }
+
   const rowXml = allRows
     .map((cells, rIdx) => {
       const rowNum = rIdx + 1
@@ -646,8 +823,9 @@ function renderSheetXml(matrix: PivotCrossTabMatrix): string {
             const style = isHeaderOrTotal ? '1' : '2'
             return `<c r="${ref}" s="${style}"><v>${val}</v></c>`
           }
+          const strIdx = internString(String(val))
           const style = isHeaderOrTotal ? ' s="1"' : ''
-          return `<c r="${ref}"${style} t="inlineStr"><is><t>${escapeXml(sanitizeFormulaText(String(val)))}</t></is></c>`
+          return `<c r="${ref}"${style} t="s"><v>${strIdx}</v></c>`
         })
         .filter(Boolean)
         .join('')
@@ -655,16 +833,26 @@ function renderSheetXml(matrix: PivotCrossTabMatrix): string {
     })
     .join('')
 
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowXml}</sheetData></worksheet>`
+  const sharedStringsBody = uniqueStrings
+    .map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`)
+    .join('')
+
+  return {
+    sheetXml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowXml}</sheetData></worksheet>`,
+    sharedStringsXml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${totalStringCount}" uniqueCount="${uniqueStrings.length}">${sharedStringsBody}</sst>`,
+  }
 }
 
 interface ZipEntry {
   name: string
   data: Uint8Array
+  compressedData?: Uint8Array
+  method?: number
 }
 
-function buildZipStore(entries: ZipEntry[]): Uint8Array {
+function packZipEntries(entries: ZipEntry[]): Uint8Array {
   const encoder = new TextEncoder()
   const localParts: Uint8Array[] = []
   const centralParts: Uint8Array[] = []
@@ -672,24 +860,26 @@ function buildZipStore(entries: ZipEntry[]): Uint8Array {
 
   for (const entry of entries) {
     const nameBytes = encoder.encode(entry.name)
-    const data = entry.data
-    const crc = crc32(data)
+    const rawData = entry.data
+    const payload = entry.compressedData ?? rawData
+    const method = entry.method ?? 0
+    const crc = crc32(rawData)
 
-    const local = new Uint8Array(30 + nameBytes.length + data.length)
+    const local = new Uint8Array(30 + nameBytes.length + payload.length)
     const lv = new DataView(local.buffer)
     lv.setUint32(0, 0x04034b50, true) // local file header signature
     lv.setUint16(4, 20, true) // version needed to extract
     lv.setUint16(6, 0x0800, true) // UTF-8 filename flag
-    lv.setUint16(8, 0, true) // compression method = STORE
+    lv.setUint16(8, method, true) // 0 = STORE, 8 = DEFLATE
     lv.setUint16(10, 0, true)
     lv.setUint16(12, 0, true)
     lv.setUint32(14, crc, true)
-    lv.setUint32(18, data.length, true)
-    lv.setUint32(22, data.length, true)
+    lv.setUint32(18, payload.length, true)
+    lv.setUint32(22, rawData.length, true)
     lv.setUint16(26, nameBytes.length, true)
     lv.setUint16(28, 0, true)
     local.set(nameBytes, 30)
-    local.set(data, 30 + nameBytes.length)
+    local.set(payload, 30 + nameBytes.length)
     localParts.push(local)
 
     const central = new Uint8Array(46 + nameBytes.length)
@@ -698,12 +888,12 @@ function buildZipStore(entries: ZipEntry[]): Uint8Array {
     cv.setUint16(4, 20, true)
     cv.setUint16(6, 20, true)
     cv.setUint16(8, 0x0800, true)
-    cv.setUint16(10, 0, true)
+    cv.setUint16(10, method, true)
     cv.setUint16(12, 0, true)
     cv.setUint16(14, 0, true)
     cv.setUint32(16, crc, true)
-    cv.setUint32(20, data.length, true)
-    cv.setUint32(24, data.length, true)
+    cv.setUint32(20, payload.length, true)
+    cv.setUint32(24, rawData.length, true)
     cv.setUint16(28, nameBytes.length, true)
     cv.setUint16(30, 0, true)
     cv.setUint16(32, 0, true)
@@ -744,14 +934,10 @@ function buildZipStore(entries: ZipEntry[]): Uint8Array {
   return out
 }
 
-/**
- * Generates a valid binary OOXML workbook (`.xlsx`) from a `PivotCrossTabMatrix`
- * without third-party dependencies or legacy HTML `.xls` fallbacks.
- */
-export function buildXlsxBytes(options: {
+function buildXlsxEntries(options: {
   sheetName?: string
   matrix: PivotCrossTabMatrix
-}): Uint8Array {
+}): ZipEntry[] {
   const encoder = new TextEncoder()
   const safeSheet =
     (options.sheetName?.trim() || options.matrix.cube || 'Pivot')
@@ -765,6 +951,7 @@ export function buildXlsxBytes(options: {
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
 </Types>`
 
   const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -781,6 +968,7 @@ export function buildXlsxBytes(options: {
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
 </Relationships>`
 
   const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -796,16 +984,71 @@ export function buildXlsxBytes(options: {
   </cellXfs>
 </styleSheet>`
 
-  const sheetXml = renderSheetXml(options.matrix)
+  const { sheetXml, sharedStringsXml } = renderSheetAndSharedStrings(options.matrix)
 
-  return buildZipStore([
+  return [
     { name: '[Content_Types].xml', data: encoder.encode(contentTypes) },
     { name: '_rels/.rels', data: encoder.encode(rootRels) },
     { name: 'xl/workbook.xml', data: encoder.encode(workbookXml) },
     { name: 'xl/_rels/workbook.xml.rels', data: encoder.encode(workbookRels) },
     { name: 'xl/styles.xml', data: encoder.encode(stylesXml) },
+    { name: 'xl/sharedStrings.xml', data: encoder.encode(sharedStringsXml) },
     { name: 'xl/worksheets/sheet1.xml', data: encoder.encode(sheetXml) },
-  ])
+  ]
+}
+
+/**
+ * Generates a valid binary OOXML workbook (`.xlsx`) with `sharedStrings.xml`
+ * string deduplication using synchronous PKZIP STORE.
+ */
+export function buildXlsxBytes(options: {
+  sheetName?: string
+  matrix: PivotCrossTabMatrix
+}): Uint8Array {
+  return packZipEntries(buildXlsxEntries(options))
+}
+
+async function deflateRawBytes(input: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof CompressionStream !== 'function') return null
+  try {
+    const cs = new CompressionStream('deflate-raw')
+    const writer = cs.writable.getWriter()
+    const copy = new Uint8Array(input.byteLength)
+    copy.set(input)
+    void writer.write(copy)
+    void writer.close()
+    const buf = await new Response(cs.readable).arrayBuffer()
+    return new Uint8Array(buf)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Generates a DEFLATE-compressed OOXML `.xlsx` archive (`sharedStrings.xml` +
+ * PKZIP method `8`), falling back gracefully to STORE when `CompressionStream`
+ * is unavailable.
+ */
+export async function buildCompressedXlsxBytes(options: {
+  sheetName?: string
+  matrix: PivotCrossTabMatrix
+}): Promise<Uint8Array> {
+  const entries = buildXlsxEntries(options)
+  const packedEntries = await Promise.all(
+    entries.map(async (entry): Promise<ZipEntry> => {
+      const compressed = await deflateRawBytes(entry.data)
+      if (compressed && compressed.length < entry.data.length) {
+        return {
+          name: entry.name,
+          data: entry.data,
+          compressedData: compressed,
+          method: 8,
+        }
+      }
+      return { ...entry, method: 0 }
+    }),
+  )
+  return packZipEntries(packedEntries)
 }
 
 // ---------------------------------------------------------------------------

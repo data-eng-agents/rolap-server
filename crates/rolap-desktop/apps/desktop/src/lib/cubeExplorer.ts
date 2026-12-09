@@ -3,6 +3,9 @@ import {
   formatCubeMdx,
   formatDimensionLevelMdx,
   formatMeasureMdx,
+  type CubeDimensionMeta,
+  type CubeLevelMeta,
+  type CubeMeasureMeta,
   type CubeMeta,
 } from './mdxLanguage.ts'
 
@@ -14,6 +17,39 @@ export type CubeTreeNodeKind =
   | 'hierarchy'
   | 'level'
 
+export type CubeTreeKindFilter = 'all' | 'measures' | 'dimensions'
+
+export interface CubeTreeNodeMeta {
+  description?: string | null
+  datasource?: string | null
+  factTable?: string | null
+  grain?: string | null
+  measureCount?: number
+  dimensionCount?: number
+  column?: string | null
+  aggregation?: string | null
+  calculated?: boolean
+  expression?: string | null
+  formatString?: string | null
+  folder?: string | null
+  hidden?: boolean
+  offset?: string | null
+  offsetKey?: string | null
+  semiAdditive?: string | null
+  table?: string | null
+  ref?: string | null
+  degenerate?: boolean
+  join?: { fact_column?: string; dim_column?: string; relationship?: string } | null
+  isCalendar?: boolean
+  hierarchyName?: string
+  parentDimension?: string
+  timePart?: string | null
+  cubeSpec?: CubeMeta
+  measureSpec?: CubeMeasureMeta
+  dimensionSpec?: CubeDimensionMeta
+  levelSpec?: CubeLevelMeta
+}
+
 export interface CubeTreeNode {
   id: string
   kind: CubeTreeNodeKind
@@ -22,6 +58,7 @@ export interface CubeTreeNode {
   mdxSnippet?: string
   starterMdx?: string
   cubeName: string
+  meta?: CubeTreeNodeMeta
   children: CubeTreeNode[]
 }
 
@@ -29,13 +66,14 @@ export interface CubeExplorerOptions {
   includeHidden?: boolean
 }
 
-function buildMeasureNode(cube: CubeMeta, cubeKey: string, m: CubeMeta['measures'][number], mi: number): CubeTreeNode {
+function buildMeasureNode(cube: CubeMeta, cubeKey: string, m: CubeMeasureMeta, mi: number): CubeTreeNode {
   const subtitleParts: string[] = []
   if (m.aggregation) subtitleParts.push(m.aggregation)
   if (m.column) subtitleParts.push(m.column)
   if (m.offset) subtitleParts.push(m.offset)
   if (m.semi_additive) subtitleParts.push(m.semi_additive)
   if (m.hidden) subtitleParts.push('hidden')
+  const isCalculated = m.aggregation === 'calculated' || Boolean(m.expression && !m.column)
   return {
     id: `${cubeKey}:m:${mi}:${m.name}`,
     kind: 'measure',
@@ -43,12 +81,25 @@ function buildMeasureNode(cube: CubeMeta, cubeKey: string, m: CubeMeta['measures
     subtitle: subtitleParts.join(' · ') || undefined,
     mdxSnippet: formatMeasureMdx(m.name),
     cubeName: cube.name,
+    meta: {
+      column: m.column ?? null,
+      aggregation: m.aggregation ?? null,
+      calculated: isCalculated,
+      expression: m.expression ?? null,
+      formatString: m.format_string ?? null,
+      folder: m.folder ?? null,
+      hidden: m.hidden === true,
+      offset: m.offset ?? null,
+      offsetKey: m.offset_key ?? null,
+      semiAdditive: m.semi_additive ?? null,
+      measureSpec: m,
+    },
     children: [],
   }
 }
 
 /**
- * Project semantic cube definitions into a hierarchical Cube Explorer tree:
+ * Project semantic cube definitions into a hierarchical Cube Explorer / Semantic Layer tree:
  * Cube -> [Measures section (-> Folder subsections) -> Measures, Dimensions section -> Dimensions -> Hierarchies -> Levels].
  */
 export function buildCubeExplorerTree(
@@ -83,6 +134,7 @@ export function buildCubeExplorerTree(
       label: folder,
       subtitle: String(children.length),
       cubeName: cube.name,
+      meta: { folder },
       children,
     }))
     const measureNodes: CubeTreeNode[] = [...folderNodes, ...rootMeasures]
@@ -103,6 +155,15 @@ export function buildCubeExplorerTree(
             subtitle: levelParts.join(' · ') || undefined,
             mdxSnippet: formatDimensionLevelMdx(d.name, h.name, l.name),
             cubeName: cube.name,
+            meta: {
+              column: l.column ?? null,
+              timePart: l.time_part ?? null,
+              hierarchyName: h.name,
+              parentDimension: d.name,
+              table: d.table ?? null,
+              join: d.join ?? null,
+              levelSpec: l,
+            },
             children: [],
           }
         })
@@ -112,6 +173,10 @@ export function buildCubeExplorerTree(
           label: h.name,
           subtitle: `${levelNodes.length} level${levelNodes.length === 1 ? '' : 's'}`,
           cubeName: cube.name,
+          meta: {
+            hierarchyName: h.name,
+            parentDimension: d.name,
+          },
           children: levelNodes,
         }
       })
@@ -132,6 +197,14 @@ export function buildCubeExplorerTree(
         label: d.name,
         subtitle: dimSubtitle,
         cubeName: cube.name,
+        meta: {
+          table: d.table ?? null,
+          ref: d.ref ?? null,
+          degenerate: isDegenerate,
+          join: d.join ?? null,
+          isCalendar: d.is_calendar === true,
+          dimensionSpec: d,
+        },
         children: hierarchyNodes,
       }
     })
@@ -172,23 +245,48 @@ export function buildCubeExplorerTree(
       mdxSnippet: formatCubeMdx(cube.name),
       starterMdx: buildStarterMdxForCube(cube),
       cubeName: cube.name,
+      meta: {
+        description: cube.description ?? null,
+        datasource: cube.datasource ?? null,
+        factTable: cube.fact_table ?? null,
+        grain: cube.grain ?? null,
+        measureCount: rawMeasures.length,
+        dimensionCount: (cube.dimensions ?? []).length,
+        cubeSpec: cube,
+      },
       children: sections,
     }
   })
 }
 
 /**
- * Filter a Cube Explorer tree by search query, keeping matching nodes and their
- * full ancestor paths intact without mutating the source nodes.
+ * Filter a Cube Explorer tree by search query and optional semantic section filter
+ * (`all` | `measures` | `dimensions`), preserving ancestor paths without mutation.
  */
-export function filterCubeTree(nodes: CubeTreeNode[], query: string): CubeTreeNode[] {
+export function filterCubeTree(
+  nodes: CubeTreeNode[],
+  query: string,
+  kindFilter: CubeTreeKindFilter = 'all',
+): CubeTreeNode[] {
+  const sectionScoped =
+    kindFilter === 'all'
+      ? nodes
+      : nodes.map((cubeNode) => ({
+          ...cubeNode,
+          children: cubeNode.children.filter((sec) =>
+            kindFilter === 'measures' ? sec.label === 'Measures' : sec.label === 'Dimensions',
+          ),
+        }))
+
   const q = query.trim().toLowerCase()
-  if (!q) return nodes
+  if (!q) return sectionScoped
 
   const visit = (node: CubeTreeNode): CubeTreeNode | null => {
     const selfMatches =
       node.label.toLowerCase().includes(q) ||
-      (node.subtitle?.toLowerCase().includes(q) ?? false)
+      (node.subtitle?.toLowerCase().includes(q) ?? false) ||
+      (node.meta?.expression?.toLowerCase().includes(q) ?? false) ||
+      (node.meta?.folder?.toLowerCase().includes(q) ?? false)
 
     if (selfMatches) {
       return {
@@ -214,7 +312,7 @@ export function filterCubeTree(nodes: CubeTreeNode[], query: string): CubeTreeNo
   }
 
   const out: CubeTreeNode[] = []
-  for (const node of nodes) {
+  for (const node of sectionScoped) {
     const kept = visit(node)
     if (kept) out.push(kept)
   }
@@ -230,5 +328,20 @@ export function defaultExpandedCubeIds(nodes: CubeTreeNode[]): Set<string> {
   for (const sec of firstCube.children) {
     ids.add(sec.id)
   }
+  return ids
+}
+
+/** Collect every node id that has children, supporting Expand All actions. */
+export function collectExpandableCubeIds(nodes: CubeTreeNode[]): Set<string> {
+  const ids = new Set<string>()
+  const walk = (list: CubeTreeNode[]) => {
+    for (const node of list) {
+      if (node.children.length > 0) {
+        ids.add(node.id)
+        walk(node.children)
+      }
+    }
+  }
+  walk(nodes)
   return ids
 }

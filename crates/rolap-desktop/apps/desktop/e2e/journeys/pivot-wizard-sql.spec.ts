@@ -52,10 +52,20 @@ test.describe('J9 OLAP shorthands, Browser Pivot, Drillthrough & MCP/PG-Wire sni
     await expect(page.getByTestId('drillthrough-drawer')).toBeVisible()
     await expect(page.getByRole('columnheader', { name: 'product_id' })).toBeVisible()
     await expect(page.getByText('14.2')).toBeVisible()
+    await expect(page.getByTestId('drillthrough-page-size')).toBeVisible()
+    const [dtCsvDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByTestId('export-drillthrough-csv').click(),
+    ])
+    expect(dtCsvDownload.suggestedFilename()).toMatch(/-drillthrough\.csv$/)
     const drillArgs = await invokeArgs(page, 'semantic_drillthrough')
     expect(drillArgs?.payload).toBeTruthy()
     await page.getByTestId('close-drillthrough').click()
     await expect(page.getByTestId('drillthrough-drawer')).toHaveCount(0)
+
+    // Metadata member picker populates filter options from execute_mdx.
+    await page.getByTestId('pivot-fetch-members').click()
+    await expect(page.getByTestId('pivot-member-picker-list')).toBeVisible()
 
     // Verify clean OOXML .xlsx download.
     const [xlsxDownload] = await Promise.all([
@@ -70,6 +80,13 @@ test.describe('J9 OLAP shorthands, Browser Pivot, Drillthrough & MCP/PG-Wire sni
       page.getByTestId('export-pivot-odc').click(),
     ])
     expect(odcDownload.suggestedFilename()).toMatch(/\.odc$/)
+
+    // Verify Power BI .pbids download.
+    const [pbidsDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByTestId('export-pivot-pbids').click(),
+    ])
+    expect(pbidsDownload.suggestedFilename()).toMatch(/\.pbids$/)
 
     // Verify CSV download.
     const [csvDownload] = await Promise.all([

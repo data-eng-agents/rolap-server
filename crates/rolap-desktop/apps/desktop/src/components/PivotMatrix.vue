@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import {
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  Database,
   Download,
   FileSpreadsheet,
   Filter,
@@ -11,21 +15,27 @@ import {
   Search,
   Table2,
   X,
-  Code2,
 } from '@lucide/vue'
 import type { CubeMeta } from '@/lib/mdxLanguage'
 import {
+  buildCompressedXlsxBytes,
   buildCrossTabMatrix,
+  buildDrillthroughCsv,
   buildDrillthroughMdx,
+  buildMemberLookupMdx,
   buildOdcDocument,
+  buildPbidsDocument,
   buildPivotCsv,
   buildPivotMdx,
-  buildXlsxBytes,
   encodePivotShareState,
+  formatFilterMemberLabel,
   hasAdditiveRowTotals,
+  parseMemberLookupRows,
+  sliceDrillthroughPage,
   type PivotCrossTabMatrix,
   type PivotFieldRef,
   type PivotFilterSpec,
+  type PivotMemberOption,
   type PivotZoneConfig,
 } from '@/lib/pivotMatrix'
 import { emitWorkspaceEvent } from '@/lib/events'
@@ -54,6 +64,11 @@ const colFields = ref<PivotFieldRef[]>([])
 const selectedValues = ref<string[]>([])
 const filters = ref<PivotFilterSpec[]>([])
 const filterInput = ref('')
+const filterLevelKey = ref('')
+const filterMemberSearch = ref('')
+const filterMemberOptions = ref<PivotMemberOption[]>([])
+const loadingMembers = ref(false)
+const memberLookupError = ref<string | null>(null)
 const showHiddenMeasures = ref(false)
 const reportTitle = ref('')
 const serverUrl = ref('http://127.0.0.1:8081')
@@ -66,6 +81,8 @@ const executionTimeMs = ref<number | null>(null)
 const matrix = ref<PivotCrossTabMatrix | null>(null)
 const shareUrl = ref<string | null>(null)
 const showMdxPreview = ref(false)
+const drillPage = ref(1)
+const drillPageSize = ref(25)
 
 // Drillthrough drawer state
 interface DrillthroughState {
@@ -150,6 +167,43 @@ const currentConfig = computed<PivotZoneConfig>(() => ({
   values: selectedValues.value,
   filters: filters.value,
 }))
+
+const selectedFilterLevel = computed<LevelCandidate | null>(() => {
+  return (
+    availableLevels.value.find((item) => item.key === filterLevelKey.value) ??
+    availableLevels.value[0] ??
+    null
+  )
+})
+
+const filteredMemberOptions = computed<PivotMemberOption[]>(() => {
+  const q = filterMemberSearch.value.trim().toLowerCase()
+  if (!q) return filterMemberOptions.value
+  return filterMemberOptions.value.filter(
+    (opt) => opt.label.toLowerCase().includes(q) || opt.member.toLowerCase().includes(q),
+  )
+})
+
+const pagedDrillthrough = computed(() =>
+  sliceDrillthroughPage(drillthrough.value.rows, drillPage.value, drillPageSize.value),
+)
+
+watch(
+  availableLevels,
+  (levels) => {
+    if (levels.length === 0) {
+      filterLevelKey.value = ''
+      filterMemberOptions.value = []
+      return
+    }
+    if (!levels.some((l) => l.key === filterLevelKey.value)) {
+      filterLevelKey.value = levels[0].key
+      filterMemberOptions.value = []
+      memberLookupError.value = null
+    }
+  },
+  { immediate: true },
+)
 
 function applyConfig(cfg: PivotZoneConfig) {
   selectedCubeName.value = cfg.cube
@@ -291,6 +345,40 @@ function addFilterMember() {
   filterInput.value = ''
 }
 
+function toggleFilterMember(member: string) {
+  const existingIdx = filters.value.findIndex((f) => f.member === member)
+  if (existingIdx >= 0) {
+    filters.value.splice(existingIdx, 1)
+  } else {
+    filters.value.push({ member })
+  }
+}
+
+async function fetchFilterMembers() {
+  const level = selectedFilterLevel.value
+  const cubeName = currentCube.value?.name || selectedCubeName.value
+  if (!level || !cubeName) return
+  loadingMembers.value = true
+  memberLookupError.value = null
+  try {
+    const measureName = selectedValues.value[0] ?? availableMeasures.value[0]?.name
+    const mdx = buildMemberLookupMdx(cubeName, level.field, measureName)
+    const res = await invoke<{
+      columns: { name: string; type?: string | null }[]
+      rows: unknown[][]
+    }>('execute_mdx', { mdx })
+    filterMemberOptions.value = parseMemberLookupRows(res.columns, res.rows, level.field)
+  } catch (e: unknown) {
+    const msg =
+      typeof e === 'string' && e
+        ? e
+        : (e as { message?: string })?.message || 'Could not load members'
+    memberLookupError.value = msg
+  } finally {
+    loadingMembers.value = false
+  }
+}
+
 function removeFilter(idx: number) {
   filters.value.splice(idx, 1)
 }
@@ -345,6 +433,7 @@ async function openDrillthroughCell(rowIdx: number, colIdx: number) {
   const coords = Array.from(new Set([...rh.coordinates, ...ch.coordinates]))
   const mdx = buildDrillthroughMdx(currentConfig.value, coords, 1000)
 
+  drillPage.value = 1
   drillthrough.value = {
     open: true,
     loading: true,
@@ -424,9 +513,12 @@ function triggerDownload(data: BlobPart, mime: string, filename: string) {
   URL.revokeObjectURL(url)
 }
 
-function exportXlsx() {
+async function exportXlsx() {
   if (!matrix.value) return
-  const bytes = buildXlsxBytes({ sheetName: currentConfig.value.cube, matrix: matrix.value })
+  const bytes = await buildCompressedXlsxBytes({
+    sheetName: currentConfig.value.cube,
+    matrix: matrix.value,
+  })
   const buf = new ArrayBuffer(bytes.byteLength)
   new Uint8Array(buf).set(bytes)
   triggerDownload(
@@ -443,15 +535,28 @@ function exportXlsx() {
     },
     { source: 'pivot' },
   )
-  toast.success('Exported .xlsx workbook')
+  toast.success('Exported compressed .xlsx workbook')
 }
 
-function exportOdc() {
-  const activeCatalog =
+function resolveActiveCatalog(): string {
+  return (
     currentConfig.value.catalog?.trim() ||
     connStore.activeConnection?.options?.catalog?.trim() ||
     connStore.activeConnection?.database?.trim() ||
     'FoodMart'
+  )
+}
+
+function resolveServerHost(): string {
+  try {
+    return new URL(serverUrl.value).hostname || '127.0.0.1'
+  } catch {
+    return '127.0.0.1'
+  }
+}
+
+function exportOdc() {
+  const activeCatalog = resolveActiveCatalog()
   const odc = buildOdcDocument({
     serverUrl: serverUrl.value,
     catalog: activeCatalog,
@@ -470,6 +575,30 @@ function exportOdc() {
   toast.success('Downloaded Excel .odc connection')
 }
 
+function exportPbids() {
+  const activeCatalog = resolveActiveCatalog()
+  const pbids = buildPbidsDocument({
+    host: resolveServerHost(),
+    port: 5433,
+    catalog: activeCatalog,
+    mode: 'DirectQuery',
+  })
+  triggerDownload(
+    pbids,
+    'application/json;charset=utf-8',
+    `${activeCatalog.toLowerCase()}-pgwire.pbids`,
+  )
+  emitWorkspaceEvent(
+    'pivot:exported',
+    {
+      cube: currentConfig.value.cube,
+      format: 'pbids',
+    },
+    { source: 'pivot' },
+  )
+  toast.success('Downloaded Power BI .pbids DirectQuery bundle')
+}
+
 function exportCsv() {
   if (!matrix.value) return
   const csv = buildPivotCsv(matrix.value)
@@ -484,6 +613,17 @@ function exportCsv() {
     { source: 'pivot' },
   )
   toast.success('Exported CSV')
+}
+
+function exportDrillthroughCsv() {
+  if (drillthrough.value.columns.length === 0) return
+  const csv = buildDrillthroughCsv(drillthrough.value.columns, drillthrough.value.rows)
+  triggerDownload(
+    csv,
+    'text/csv;charset=utf-8',
+    `${currentConfig.value.cube.toLowerCase()}-drillthrough.csv`,
+  )
+  toast.success(`Exported ${drillthrough.value.rows.length} drillthrough rows to CSV`)
 }
 
 async function createShareLink() {
@@ -610,6 +750,16 @@ function openGeneratedMdx() {
         </button>
         <button
           type="button"
+          data-testid="export-pivot-pbids"
+          @click="exportPbids"
+          class="inline-flex h-7 items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent"
+          title="Download Power BI DirectQuery .pbids connection bundle"
+        >
+          <Database class="h-3.5 w-3.5 text-primary" />
+          .pbids
+        </button>
+        <button
+          type="button"
           data-testid="export-pivot-csv"
           @click="exportCsv"
           :disabled="!matrix"
@@ -720,7 +870,7 @@ function openGeneratedMdx() {
       <!-- 4 Zones: Filters, Columns, Rows, Values -->
       <div class="lg:col-span-8 grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3">
         <!-- Zone 1: Filters -->
-        <div class="rounded-md border border-border bg-background p-2 space-y-1.5">
+        <div class="rounded-md border border-border bg-background p-2 space-y-1.5" data-testid="pivot-zone-filters">
           <div class="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
             <span class="inline-flex items-center gap-1"><Filter class="h-3 w-3" /> Filters</span>
             <span>{{ filters.length }}</span>
@@ -729,18 +879,75 @@ function openGeneratedMdx() {
             <span
               v-for="(flt, idx) in filters"
               :key="flt.member"
-              class="inline-flex items-center gap-1 rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px]"
+              :title="flt.member"
+              class="inline-flex items-center gap-1 rounded border border-border bg-surface-2 px-1.5 py-0.5 text-[11px]"
             >
-              {{ flt.member }}
+              {{ formatFilterMemberLabel(flt.member) }}
               <button type="button" @click="removeFilter(idx)" class="text-muted-foreground hover:text-destructive">
                 <X class="h-3 w-3" />
               </button>
             </span>
           </div>
+
+          <!-- Metadata Member Picker -->
+          <div v-if="availableLevels.length > 0" class="flex items-center gap-1 pt-0.5">
+            <select
+              v-model="filterLevelKey"
+              data-testid="pivot-filter-level-select"
+              @change="filterMemberOptions = []; memberLookupError = null"
+              class="h-6 max-w-36 rounded border border-input bg-background px-1.5 text-[11px] outline-none focus:ring-1 focus:ring-ring"
+            >
+              <option v-for="lvl in availableLevels" :key="lvl.key" :value="lvl.key">
+                {{ lvl.label }}
+              </option>
+            </select>
+            <input
+              v-model="filterMemberSearch"
+              data-testid="pivot-filter-member-search"
+              placeholder="Search members..."
+              class="h-6 min-w-0 flex-1 rounded border border-input bg-background px-2 text-[11px] outline-none focus:ring-1 focus:ring-ring"
+            />
+            <button
+              type="button"
+              data-testid="pivot-fetch-members"
+              @click="fetchFilterMembers"
+              :disabled="loadingMembers"
+              class="inline-flex h-6 items-center gap-1 whitespace-nowrap shrink-0 rounded border border-input bg-surface-2 px-2 text-[11px] font-medium hover:bg-accent disabled:opacity-50"
+            >
+              <Loader2 v-if="loadingMembers" class="h-3 w-3 animate-spin" />
+              <Search v-else class="h-3 w-3" />
+              Members
+            </button>
+          </div>
+          <div v-if="memberLookupError" class="text-[10px] text-destructive">
+            {{ memberLookupError }}
+          </div>
+          <div
+            v-if="filterMemberOptions.length > 0"
+            data-testid="pivot-member-picker-list"
+            class="flex max-h-24 flex-wrap gap-1 overflow-y-auto rounded border border-border/70 bg-surface-1 p-1.5"
+          >
+            <button
+              v-for="opt in filteredMemberOptions"
+              :key="opt.member"
+              type="button"
+              @click="toggleFilterMember(opt.member)"
+              class="rounded border px-1.5 py-0.5 text-[11px] transition-colors"
+              :class="filters.some((f) => f.member === opt.member)
+                ? 'border-primary bg-primary/10 text-primary font-medium'
+                : 'border-border bg-background text-foreground hover:bg-accent'"
+            >
+              {{ opt.label }}
+            </button>
+            <span v-if="filteredMemberOptions.length === 0" class="text-[10px] text-muted-foreground">
+              No members match "{{ filterMemberSearch }}"
+            </span>
+          </div>
+
           <form @submit.prevent="addFilterMember" class="flex gap-1">
             <input
               v-model="filterInput"
-              placeholder="[Store].[Country].[USA]"
+              placeholder="Manual MDX: [Store].[Country].[USA]"
               class="h-6 min-w-0 flex-1 rounded border border-input bg-background px-2 font-mono text-[11px] outline-none focus:ring-1 focus:ring-ring"
             />
             <button
@@ -990,6 +1197,54 @@ function openGeneratedMdx() {
             <div v-if="drillthrough.truncated" class="rounded border border-warning/40 bg-warning/10 px-2 py-1 text-[11px] text-warning">
               Result truncated at MAXROWS limit.
             </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span class="tabular-nums">
+                Showing {{ pagedDrillthrough.startRow }}–{{ pagedDrillthrough.endRow }} of {{ pagedDrillthrough.total }}
+              </span>
+              <div class="flex items-center gap-1">
+                <select
+                  v-model.number="drillPageSize"
+                  data-testid="drillthrough-page-size"
+                  @change="drillPage = 1"
+                  class="h-6 rounded border border-input bg-background px-1.5 text-[11px] outline-none"
+                >
+                  <option :value="25">25 / page</option>
+                  <option :value="50">50 / page</option>
+                  <option :value="100">100 / page</option>
+                </select>
+                <button
+                  type="button"
+                  data-testid="drillthrough-prev-page"
+                  :disabled="pagedDrillthrough.page <= 1"
+                  @click="drillPage = pagedDrillthrough.page - 1"
+                  class="inline-flex h-6 w-6 items-center justify-center rounded border border-input hover:bg-accent disabled:opacity-40"
+                >
+                  <ChevronLeft class="h-3.5 w-3.5" />
+                </button>
+                <span class="px-1 tabular-nums">
+                  {{ pagedDrillthrough.page }}/{{ pagedDrillthrough.pageCount }}
+                </span>
+                <button
+                  type="button"
+                  data-testid="drillthrough-next-page"
+                  :disabled="pagedDrillthrough.page >= pagedDrillthrough.pageCount"
+                  @click="drillPage = pagedDrillthrough.page + 1"
+                  class="inline-flex h-6 w-6 items-center justify-center rounded border border-input hover:bg-accent disabled:opacity-40"
+                >
+                  <ChevronRight class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="export-drillthrough-csv"
+                  :disabled="drillthrough.rows.length === 0"
+                  @click="exportDrillthroughCsv"
+                  class="inline-flex h-6 items-center gap-1 rounded border border-input px-2 text-[11px] font-medium text-foreground hover:bg-accent disabled:opacity-40"
+                >
+                  <Download class="h-3 w-3" />
+                  CSV
+                </button>
+              </div>
+            </div>
             <div class="overflow-x-auto rounded border border-border">
               <table class="w-full border-collapse text-[11px]">
                 <thead class="bg-surface-2">
@@ -1004,7 +1259,7 @@ function openGeneratedMdx() {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="(r, idx) in drillthrough.rows" :key="idx" class="border-b border-border/50">
+                  <tr v-for="(r, idx) in pagedDrillthrough.items" :key="idx" class="border-b border-border/50">
                     <td
                       v-for="(cell, ci) in r"
                       :key="ci"
@@ -1013,7 +1268,7 @@ function openGeneratedMdx() {
                       {{ cell === null || cell === undefined ? '—' : String(cell) }}
                     </td>
                   </tr>
-                  <tr v-if="drillthrough.rows.length === 0">
+                  <tr v-if="pagedDrillthrough.items.length === 0">
                     <td :colspan="Math.max(1, drillthrough.columns.length)" class="px-2 py-3 text-center text-muted-foreground">
                       No matching rows returned.
                     </td>

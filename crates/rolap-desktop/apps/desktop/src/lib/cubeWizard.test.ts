@@ -292,4 +292,76 @@ describe('cubeWizard helpers', () => {
     assert.ok(draft.dimensions.some((d) => d.degenerate && d.isCalendar && d.levels.some((l) => l.timePart === 'day')))
     assert.ok(warnings.some((w) => w.includes('WHERE')))
   })
+
+  it('parses WITH CTEs, multi-key JOINs, DATE_TRUNC, CASE WHEN, and ratio measures via SQL AST parser', () => {
+    const complexSql = `
+      WITH paid_orders AS (
+        SELECT
+          o.order_id,
+          o.store_id,
+          o.tenant_id,
+          o.order_date,
+          o.net_amount,
+          o.gross_profit
+        FROM analytics.fact_orders o
+        WHERE o.status = 'paid'
+      )
+      SELECT
+        s.region AS store_region,
+        DATE_TRUNC('month', c.order_date) AS order_month,
+        CASE WHEN c.net_amount > 500 THEN 'Enterprise' ELSE 'Standard' END AS deal_tier,
+        SUM(CASE WHEN c.net_amount > 0 THEN c.net_amount ELSE 0 END) AS paid_revenue,
+        SUM(c.gross_profit) / NULLIF(SUM(c.net_amount), 0) AS margin_ratio
+      FROM paid_orders c
+      INNER JOIN analytics.dim_store s
+        ON (c.tenant_id = s.tenant_id AND c.store_id = s.store_id)
+      GROUP BY 1, 2, 3
+    `
+
+    const { draft, warnings } = parseSqlSelectToDraft(complexSql, { datasource: 'ch_prod' })
+    assert.equal(draft.factTable, 'analytics.fact_orders')
+    assert.equal(draft.datasource, 'ch_prod')
+
+    const validation = validateWizardDraft(draft)
+    assert.equal(validation.valid, true, validation.errors.join('; '))
+
+    // Base measures + calculated ratio measure
+    assert.ok(draft.measures.some((m) => !m.calculated && m.name === 'Paid Revenue' && m.column === 'net_amount' && m.aggregation === 'sum'))
+    assert.ok(draft.measures.some((m) => !m.calculated && m.column === 'gross_profit' && m.aggregation === 'sum'))
+    const calc = draft.measures.find((m) => m.calculated && m.name === 'Margin Ratio')
+    assert.ok(calc)
+    assert.ok(calc.expression.includes('[Measures].'))
+    assert.ok(calc.expression.includes('/'))
+
+    // Multi-key JOIN dimension + DATE_TRUNC month calendar dimension + CASE tier dimension
+    assert.ok(draft.dimensions.some((d) => d.table === 'analytics.dim_store' && d.factColumn === 'tenant_id' && d.dimColumn === 'tenant_id'))
+    assert.ok(draft.dimensions.some((d) => d.isCalendar && d.levels.some((l) => l.column === 'order_date' && l.timePart === 'month')))
+    assert.ok(draft.dimensions.some((d) => d.degenerate && d.levels.some((l) => l.column === 'net_amount' && l.name === 'Deal Tier')))
+
+    assert.ok(warnings.some((w) => w.includes("Resolved CTE 'paid_orders'")))
+    assert.ok(warnings.some((w) => w.includes('Multi-key JOIN')))
+    assert.ok(warnings.some((w) => w.includes('Conditional CASE')))
+  })
+
+  it('unwraps derived FROM subqueries and arithmetic aggregates without failing draft validation', () => {
+    const subSql = `
+      SELECT
+        EXTRACT(YEAR FROM sub.order_ts) AS order_year,
+        SUM(sub.qty * sub.unit_price) AS gross_sales
+      FROM (
+        SELECT order_ts, qty, unit_price FROM ecommerce.order_lines
+      ) sub
+      GROUP BY 1
+    `
+    const { draft, warnings } = parseSqlSelectToDraft(subSql, { datasource: 'doris_prod', name: 'OrderLines' })
+    assert.equal(draft.name, 'OrderLines')
+    assert.equal(draft.factTable, 'ecommerce.order_lines')
+    assert.equal(draft.measures[0].name, 'Gross Sales')
+    assert.equal(draft.measures[0].aggregation, 'sum')
+    assert.ok(draft.dimensions.some((d) => d.isCalendar && d.levels.some((l) => l.timePart === 'year')))
+    assert.ok(warnings.some((w) => w.includes('Unwrapped derived subquery')))
+    assert.ok(warnings.some((w) => w.includes('Arithmetic expression')))
+    assert.equal(validateWizardDraft(draft).valid, true)
+  })
 })
+

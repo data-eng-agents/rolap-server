@@ -613,174 +613,866 @@ export interface SqlImportResult {
   warnings: string[]
 }
 
-function splitTopLevelCommas(raw: string): string[] {
-  const parts: string[] = []
-  let current = ''
+interface SqlToken {
+  type: 'word' | 'quoted' | 'string' | 'number' | 'op' | 'punct'
+  value: string
+  upper: string
+}
+
+const SQL_CLAUSE_KEYWORDS = new Set([
+  'FROM',
+  'WHERE',
+  'GROUP',
+  'HAVING',
+  'ORDER',
+  'LIMIT',
+  'UNION',
+  'INTERSECT',
+  'EXCEPT',
+  'WINDOW',
+  'QUALIFY',
+  'SETTINGS',
+  'FORMAT',
+])
+
+const SQL_NON_ALIAS_WORDS = new Set([
+  ...SQL_CLAUSE_KEYWORDS,
+  'AS',
+  'JOIN',
+  'INNER',
+  'LEFT',
+  'RIGHT',
+  'FULL',
+  'OUTER',
+  'CROSS',
+  'NATURAL',
+  'ON',
+  'USING',
+  'AND',
+  'OR',
+  'NOT',
+  'IN',
+  'IS',
+  'NULL',
+  'CASE',
+  'WHEN',
+  'THEN',
+  'ELSE',
+  'END',
+  'DISTINCT',
+  'ALL',
+  'BY',
+  'ASC',
+  'DESC',
+  'OVER',
+])
+
+/** Tokenize SQL cleanly preserving strings, quoted identifiers, operators, and nesting delimiters. */
+export function tokenizeSql(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = []
+  let i = 0
+  const n = sql.length
+
+  while (i < n) {
+    const ch = sql[i]
+
+    if (/\s/.test(ch)) {
+      i += 1
+      continue
+    }
+
+    // Line comment -- ...
+    if (ch === '-' && sql[i + 1] === '-') {
+      i += 2
+      while (i < n && sql[i] !== '\n' && sql[i] !== '\r') i += 1
+      continue
+    }
+
+    // Block comment /* ... */
+    if (ch === '/' && sql[i + 1] === '*') {
+      i += 2
+      while (i < n && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1
+      i += 2
+      continue
+    }
+
+    // Single-quoted string literal
+    if (ch === "'") {
+      let val = ''
+      i += 1
+      while (i < n) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          val += "'"
+          i += 2
+        } else if (sql[i] === '\\' && i + 1 < n) {
+          val += sql[i + 1]
+          i += 2
+        } else if (sql[i] === "'") {
+          i += 1
+          break
+        } else {
+          val += sql[i]
+          i += 1
+        }
+      }
+      tokens.push({ type: 'string', value: val, upper: val.toUpperCase() })
+      continue
+    }
+
+    // Quoted identifiers (`...`, "...", [...])
+    if (ch === '`' || ch === '"' || ch === '[') {
+      const endCh = ch === '[' ? ']' : ch
+      let val = ''
+      i += 1
+      while (i < n) {
+        if (sql[i] === endCh && endCh !== ']' && sql[i + 1] === endCh) {
+          val += endCh
+          i += 2
+        } else if (sql[i] === endCh) {
+          i += 1
+          break
+        } else {
+          val += sql[i]
+          i += 1
+        }
+      }
+      tokens.push({ type: 'quoted', value: val, upper: val.toUpperCase() })
+      continue
+    }
+
+    // Numeric literal
+    if (/[0-9]/.test(ch)) {
+      let val = ''
+      while (i < n && /[0-9.]/.test(sql[i])) {
+        val += sql[i]
+        i += 1
+      }
+      tokens.push({ type: 'number', value: val, upper: val })
+      continue
+    }
+
+    // Identifier / keyword
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let val = ''
+      while (i < n && /[a-zA-Z0-9_$]/.test(sql[i])) {
+        val += sql[i]
+        i += 1
+      }
+      tokens.push({ type: 'word', value: val, upper: val.toUpperCase() })
+      continue
+    }
+
+    // Two-character operators
+    const two = sql.slice(i, i + 2)
+    if (two === '<=' || two === '>=' || two === '<>' || two === '!=' || two === '||') {
+      tokens.push({ type: 'op', value: two, upper: two })
+      i += 2
+      continue
+    }
+
+    if ('=<>+-*/%'.includes(ch)) {
+      tokens.push({ type: 'op', value: ch, upper: ch })
+      i += 1
+      continue
+    }
+
+    if ('(),.;'.includes(ch)) {
+      tokens.push({ type: 'punct', value: ch, upper: ch })
+      i += 1
+      continue
+    }
+
+    i += 1
+  }
+
+  return tokens
+}
+
+function findMatchingParen(tokens: SqlToken[], openIdx: number): number {
   let depth = 0
-  let quote: "'" | '"' | null = null
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]
-    if (quote) {
-      current += ch
-      if (ch === quote && raw[i - 1] !== '\\') quote = null
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      current += ch
-      continue
-    }
-    if (ch === '(') depth += 1
-    else if (ch === ')' && depth > 0) depth -= 1
-    if (ch === ',' && depth === 0) {
-      if (current.trim()) parts.push(current.trim())
-      current = ''
-    } else {
-      current += ch
+  for (let i = openIdx; i < tokens.length; i += 1) {
+    if (tokens[i].type === 'punct' && tokens[i].value === '(') depth += 1
+    else if (tokens[i].type === 'punct' && tokens[i].value === ')') {
+      depth -= 1
+      if (depth === 0) return i
     }
   }
-  if (current.trim()) parts.push(current.trim())
+  return tokens.length - 1
+}
+
+function stripOuterParens(tokens: SqlToken[]): SqlToken[] {
+  let start = 0
+  let end = tokens.length
+  while (
+    end - start >= 2 &&
+    tokens[start].type === 'punct' &&
+    tokens[start].value === '(' &&
+    findMatchingParen(tokens, start) === end - 1
+  ) {
+    start += 1
+    end -= 1
+  }
+  return tokens.slice(start, end)
+}
+
+function splitTokensByComma(tokens: SqlToken[]): SqlToken[][] {
+  const groups: SqlToken[][] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i]
+    if (t.type === 'punct' && t.value === '(') depth += 1
+    else if (t.type === 'punct' && t.value === ')' && depth > 0) depth -= 1
+    else if (t.type === 'punct' && t.value === ',' && depth === 0) {
+      if (i > start) groups.push(tokens.slice(start, i))
+      start = i + 1
+    }
+  }
+  if (start < tokens.length) groups.push(tokens.slice(start))
+  return groups
+}
+
+function splitTokensByTopKeyword(tokens: SqlToken[], kw: string): SqlToken[][] {
+  const parts: SqlToken[][] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i]
+    if (t.type === 'punct' && t.value === '(') depth += 1
+    else if (t.type === 'punct' && t.value === ')' && depth > 0) depth -= 1
+    else if (depth === 0 && t.type === 'word' && t.upper === kw) {
+      parts.push(tokens.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(tokens.slice(start))
   return parts
 }
 
-function unquoteSqlIdent(raw: string): string {
-  return raw.trim().replace(/^[`"\[]|[`"\]]$/g, '')
+function readQualifiedName(tokens: SqlToken[], startIdx: number): { name: string; parts: string[]; nextIdx: number } | null {
+  if (startIdx >= tokens.length) return null
+  const first = tokens[startIdx]
+  if (first.type !== 'word' && first.type !== 'quoted') return null
+  const parts = [first.value]
+  let idx = startIdx + 1
+  while (
+    idx + 1 < tokens.length &&
+    tokens[idx].type === 'punct' &&
+    tokens[idx].value === '.' &&
+    (tokens[idx + 1].type === 'word' || tokens[idx + 1].type === 'quoted')
+  ) {
+    parts.push(tokens[idx + 1].value)
+    idx += 2
+  }
+  return { name: parts.join('.'), parts, nextIdx: idx }
 }
 
-function stripSqlComments(sql: string): string {
-  return sql
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\n\r]*/g, ' ')
-    .replace(/\s+/g, ' ')
+function isJoinStartAt(tokens: SqlToken[], idx: number): { joinTokenIdx: number; len: number } | null {
+  const t0 = tokens[idx]
+  if (!t0 || t0.type !== 'word') return null
+  if (t0.upper === 'JOIN') return { joinTokenIdx: idx, len: 1 }
+  if (
+    (t0.upper === 'INNER' || t0.upper === 'CROSS' || t0.upper === 'NATURAL') &&
+    tokens[idx + 1]?.type === 'word' &&
+    tokens[idx + 1].upper === 'JOIN'
+  ) {
+    return { joinTokenIdx: idx, len: 2 }
+  }
+  if (t0.upper === 'LEFT' || t0.upper === 'RIGHT' || t0.upper === 'FULL') {
+    if (tokens[idx + 1]?.type === 'word' && tokens[idx + 1].upper === 'JOIN') {
+      return { joinTokenIdx: idx, len: 2 }
+    }
+    if (
+      tokens[idx + 1]?.type === 'word' &&
+      tokens[idx + 1].upper === 'OUTER' &&
+      tokens[idx + 2]?.type === 'word' &&
+      tokens[idx + 2].upper === 'JOIN'
+    ) {
+      return { joinTokenIdx: idx, len: 3 }
+    }
+  }
+  return null
+}
+
+function tokensToRawString(tokens: SqlToken[]): string {
+  return tokens
+    .map((t) => (t.type === 'string' ? `'${t.value}'` : t.type === 'quoted' ? `"${t.value}"` : t.value))
+    .join(' ')
+    .replace(/\s*\(\s*/g, '(')
+    .replace(/\s*\)\s*/g, ')')
+    .replace(/\s*\.\s*/g, '.')
+    .replace(/\s*,\s*/g, ', ')
     .trim()
 }
 
-/**
- * Parse a SQL `SELECT ... FROM fact [JOIN dim ON f.k = d.k ...]` analytical
- * query into a `WizardCubeDraft` for immediate editing and deployment.
- */
-export function parseSqlSelectToDraft(
-  sql: string,
-  defaults: { datasource?: string; name?: string } = {},
-): SqlImportResult {
-  const normalized = stripSqlComments(sql).replace(/;+\s*$/, '')
-  const selectMatch = /^SELECT\s+(?:DISTINCT\s+)?(.+?)\s+FROM\s+(.+)$/i.exec(normalized)
-  if (!selectMatch) {
+interface JoinTableSpec {
+  table: string
+  alias: string
+  factCol: string
+  dimCol: string
+  cols: Array<{ col: string; alias?: string; timePart?: TimePart | '' }>
+  compositeKeys?: boolean
+}
+
+interface ParsedSqlSelectModel {
+  factTable: string
+  factAlias: string
+  joins: JoinTableSpec[]
+  measures: WizardMeasureDraft[]
+  degenerateCols: Array<{ col: string; alias?: string; timePart?: TimePart | '' }>
+  colLineage: Map<string, { table?: string; col: string; agg?: MeasureAggregation }>
+  warnings: string[]
+}
+
+function isAggregateFn(upper: string): boolean {
+  return upper === 'SUM' || upper === 'COUNT' || upper === 'AVG' || upper === 'MIN' || upper === 'MAX'
+}
+
+const TIME_FN_MAP: Record<string, TimePart> = {
+  YEAR: 'year',
+  QUARTER: 'quarter',
+  MONTH: 'month',
+  WEEK: 'day',
+  DAY: 'day',
+  DAYOFMONTH: 'day',
+  TO_YEAR: 'year',
+  TOYEAR: 'year',
+  TOQUARTER: 'quarter',
+  TOMONTH: 'month',
+  TOSTARTOFYEAR: 'year',
+  TOSTARTOFQUARTER: 'quarter',
+  TOSTARTOFMONTH: 'month',
+  TOSTARTOFWEEK: 'day',
+  TODATE: 'day',
+  TO_DATE: 'day',
+  DATE: 'day',
+}
+
+function collectColumnRefs(tokens: SqlToken[]): Array<{ table?: string; col: string }> {
+  const refs: Array<{ table?: string; col: string }> = []
+  let i = 0
+  while (i < tokens.length) {
+    const t = tokens[i]
+    if (
+      (t.type === 'word' || t.type === 'quoted') &&
+      !(t.type === 'word' && SQL_NON_ALIAS_WORDS.has(t.upper))
+    ) {
+      // Skip function calls (followed immediately by '(')
+      if (tokens[i + 1]?.type === 'punct' && tokens[i + 1].value === '(') {
+        i += 1
+        continue
+      }
+      const q = readQualifiedName(tokens, i)
+      if (q) {
+        if (q.parts.length >= 2) {
+          refs.push({ table: q.parts[q.parts.length - 2], col: q.parts[q.parts.length - 1] })
+        } else if (t.type !== 'word' || !SQL_NON_ALIAS_WORDS.has(t.upper)) {
+          refs.push({ col: q.parts[0] })
+        }
+        i = q.nextIdx
+        continue
+      }
+    }
+    i += 1
+  }
+  return refs
+}
+
+function extractTimeExprRef(
+  tokens: SqlToken[],
+): { table?: string; col: string; timePart: TimePart } | null {
+  const inner = stripOuterParens(tokens)
+  if (inner.length < 4 || inner[0].type !== 'word' || inner[1].value !== '(') return null
+  const fnUpper = inner[0].upper
+  const closeIdx = findMatchingParen(inner, 1)
+  if (closeIdx !== inner.length - 1) return null
+  const argsTokens = inner.slice(2, closeIdx)
+
+  if (fnUpper === 'DATE_TRUNC') {
+    const args = splitTokensByComma(argsTokens)
+    if (args.length >= 2 && args[0][0]?.type === 'string') {
+      const partRaw = args[0][0].value.toLowerCase()
+      const part: TimePart =
+        partRaw === 'year' || partRaw === 'quarter' || partRaw === 'month' || partRaw === 'day'
+          ? partRaw
+          : 'day'
+      const refs = collectColumnRefs(args[1])
+      if (refs[0]) return { ...refs[0], timePart: part }
+    }
+  }
+
+  if (fnUpper === 'EXTRACT') {
+    const fromIdx = argsTokens.findIndex((t) => t.type === 'word' && t.upper === 'FROM')
+    if (fromIdx > 0) {
+      const partRaw = argsTokens[0]?.upper.toLowerCase()
+      const part: TimePart =
+        partRaw === 'year' || partRaw === 'quarter' || partRaw === 'month' || partRaw === 'day'
+          ? partRaw
+          : 'day'
+      const refs = collectColumnRefs(argsTokens.slice(fromIdx + 1))
+      if (refs[0]) return { ...refs[0], timePart: part }
+    }
+  }
+
+  if (fnUpper === 'CAST') {
+    const asIdx = argsTokens.findIndex((t) => t.type === 'word' && t.upper === 'AS')
+    const typeName = asIdx >= 0 ? argsTokens[asIdx + 1]?.upper : ''
+    if (typeName === 'DATE' || typeName === 'DATETIME' || typeName === 'TIMESTAMP') {
+      const refs = collectColumnRefs(argsTokens.slice(0, Math.max(0, asIdx)))
+      if (refs[0]) return { ...refs[0], timePart: inferTimePart(refs[0].col, typeName) || 'day' }
+    }
+  }
+
+  if (fnUpper in TIME_FN_MAP) {
+    const refs = collectColumnRefs(argsTokens)
+    if (refs[0]) return { ...refs[0], timePart: TIME_FN_MAP[fnUpper] }
+  }
+
+  return null
+}
+
+function extractCaseBranchColumn(tokens: SqlToken[]): { table?: string; col: string } | null {
+  const thenRefs: Array<{ table?: string; col: string }> = []
+  const allRefs: Array<{ table?: string; col: string }> = []
+  let inResultBranch = false
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i]
+    if (t.type === 'word' && (t.upper === 'THEN' || t.upper === 'ELSE')) {
+      inResultBranch = true
+      continue
+    }
+    if (t.type === 'word' && (t.upper === 'WHEN' || t.upper === 'END')) {
+      inResultBranch = false
+      continue
+    }
+    if (
+      (t.type === 'word' || t.type === 'quoted') &&
+      !(t.type === 'word' && SQL_NON_ALIAS_WORDS.has(t.upper)) &&
+      tokens[i + 1]?.value !== '('
+    ) {
+      const q = readQualifiedName(tokens, i)
+      if (q) {
+        const ref =
+          q.parts.length >= 2
+            ? { table: q.parts[q.parts.length - 2], col: q.parts[q.parts.length - 1] }
+            : { col: q.parts[0] }
+        allRefs.push(ref)
+        if (inResultBranch) thenRefs.push(ref)
+        i = q.nextIdx - 1
+      }
+    }
+  }
+  return thenRefs[0] ?? allRefs[0] ?? null
+}
+
+function resolveSimpleAggregateCall(tokens: SqlToken[]): {
+  fn: 'SUM' | 'COUNT' | 'AVG' | 'MIN' | 'MAX'
+  isDistinct: boolean
+  argTokens: SqlToken[]
+} | null {
+  const inner = stripOuterParens(tokens)
+  if (inner.length < 4 || inner[0].type !== 'word' || !isAggregateFn(inner[0].upper)) return null
+  if (inner[1].value !== '(' || findMatchingParen(inner, 1) !== inner.length - 1) return null
+  const fn = inner[0].upper as 'SUM' | 'COUNT' | 'AVG' | 'MIN' | 'MAX'
+  let argTokens = inner.slice(2, inner.length - 1)
+  let isDistinct = false
+  if (argTokens[0]?.type === 'word' && argTokens[0].upper === 'DISTINCT') {
+    isDistinct = true
+    argTokens = argTokens.slice(1)
+  }
+  return { fn, isDistinct, argTokens }
+}
+
+function splitProjectionAlias(tokens: SqlToken[]): { exprTokens: SqlToken[]; alias?: string } {
+  // Check top-level AS <ident>
+  let depth = 0
+  for (let i = tokens.length - 2; i >= 1; i -= 1) {
+    const t = tokens[i]
+    if (t.type === 'punct' && t.value === ')') depth += 1
+    else if (t.type === 'punct' && t.value === '(' && depth > 0) depth -= 1
+    else if (depth === 0 && t.type === 'word' && t.upper === 'AS' && i === tokens.length - 2) {
+      const next = tokens[tokens.length - 1]
+      if (next.type === 'word' || next.type === 'quoted') {
+        return { exprTokens: tokens.slice(0, i), alias: next.value }
+      }
+    }
+  }
+
+  // Implicit trailing identifier alias (e.g., `SUM(x) revenue` or `CASE ... END bucket`)
+  if (tokens.length >= 2) {
+    const last = tokens[tokens.length - 1]
+    const prev = tokens[tokens.length - 2]
+    const prevIsExprCloser =
+      (prev.type === 'punct' && prev.value === ')') ||
+      (prev.type === 'word' && prev.upper === 'END') ||
+      prev.type === 'word' ||
+      prev.type === 'quoted'
+    if (
+      prevIsExprCloser &&
+      !(prev.type === 'word' && (prev.upper === 'FROM' || prev.upper === 'AS' || SQL_NON_ALIAS_WORDS.has(prev.upper)) && prev.upper !== 'END') &&
+      ((last.type === 'word' && !SQL_NON_ALIAS_WORDS.has(last.upper)) || last.type === 'quoted')
+    ) {
+      // Ensure it is not a qualified `tbl.col` where `prev` is `.`
+      if (prev.value !== '.') {
+        return { exprTokens: tokens.slice(0, tokens.length - 1), alias: last.value }
+      }
+    }
+  }
+
+  return { exprTokens: tokens }
+}
+
+function containsTopOrNestedAggregate(tokens: SqlToken[]): boolean {
+  return tokens.some(
+    (t, idx) => t.type === 'word' && isAggregateFn(t.upper) && tokens[idx + 1]?.value === '(',
+  )
+}
+
+function parseSqlSelectBlock(
+  rawTokens: SqlToken[],
+  ctes: Map<string, ParsedSqlSelectModel>,
+  warnings: string[],
+  measureSeqPrefix = 'sql',
+): ParsedSqlSelectModel {
+  const tokens = stripOuterParens(rawTokens)
+  let cursor = 0
+  if (tokens[cursor]?.type !== 'word' || tokens[cursor].upper !== 'SELECT') {
+    throw new Error('Expected a SQL SELECT statement containing SELECT ... FROM <table>')
+  }
+  cursor += 1
+  if (tokens[cursor]?.type === 'word' && (tokens[cursor].upper === 'DISTINCT' || tokens[cursor].upper === 'ALL')) {
+    cursor += 1
+  }
+
+  // Find top-level FROM
+  let depth = 0
+  let fromIdx = -1
+  for (let i = cursor; i < tokens.length; i += 1) {
+    const t = tokens[i]
+    if (t.value === '(') depth += 1
+    else if (t.value === ')' && depth > 0) depth -= 1
+    else if (depth === 0 && t.type === 'word' && t.upper === 'FROM') {
+      fromIdx = i
+      break
+    }
+  }
+  if (fromIdx < 0 || fromIdx === cursor) {
     throw new Error('Expected a SQL SELECT statement containing SELECT ... FROM <table>')
   }
 
-  const selectClause = selectMatch[1].trim()
-  const fromAndTail = selectMatch[2].trim()
-  const warnings: string[] = []
+  const selectTokens = tokens.slice(cursor, fromIdx)
+  // Find tail clause (WHERE / GROUP BY / HAVING / ORDER BY / LIMIT / UNION ...)
+  let tailIdx = tokens.length
+  depth = 0
+  for (let i = fromIdx + 1; i < tokens.length; i += 1) {
+    const t = tokens[i]
+    if (t.value === '(') depth += 1
+    else if (t.value === ')' && depth > 0) depth -= 1
+    else if (depth === 0 && t.type === 'word' && SQL_CLAUSE_KEYWORDS.has(t.upper) && t.upper !== 'FROM') {
+      tailIdx = i
+      break
+    }
+  }
 
-  const tailClauseRe = /\b(WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT)\b/i
-  const tailMatch = tailClauseRe.exec(fromAndTail)
-  const fromAndJoins = tailMatch ? fromAndTail.slice(0, tailMatch.index).trim() : fromAndTail
-  if (tailMatch && /\bWHERE\b/i.test(fromAndTail.slice(tailMatch.index))) {
+  const tailTokens = tokens.slice(tailIdx)
+  if (tailTokens.some((t) => t.type === 'word' && t.upper === 'WHERE')) {
     warnings.push('WHERE predicates in SQL are not imported automatically; add role security predicates in Schema Studio if needed.')
   }
 
-  // Split FROM table and JOIN clauses
-  const joinKeywordRe = /\b(?:(?:INNER|LEFT|RIGHT|FULL(?:\s+OUTER)?|CROSS)\s+)?JOIN\b/gi
-  const joinSplits: Array<{ index: number; len: number }> = []
-  let jm: RegExpExecArray | null
-  while ((jm = joinKeywordRe.exec(fromAndJoins)) !== null) {
-    joinSplits.push({ index: jm.index, len: jm[0].length })
+  const fromSection = tokens.slice(fromIdx + 1, tailIdx)
+  // Locate top-level JOIN boundaries inside fromSection
+  const joinBoundaries: Array<{ start: number; len: number }> = []
+  depth = 0
+  for (let i = 0; i < fromSection.length; i += 1) {
+    if (fromSection[i].value === '(') depth += 1
+    else if (fromSection[i].value === ')' && depth > 0) depth -= 1
+    else if (depth === 0) {
+      const j = isJoinStartAt(fromSection, i)
+      if (j) {
+        joinBoundaries.push({ start: j.joinTokenIdx, len: j.len })
+        i += j.len - 1
+      }
+    }
   }
 
-  const factSpec = (joinSplits.length > 0 ? fromAndJoins.slice(0, joinSplits[0].index) : fromAndJoins).trim()
-  const factMatch = /^([^\s]+)(?:\s+(?:AS\s+)?([^\s]+))?$/i.exec(factSpec)
-  if (!factMatch) {
-    throw new Error(`Could not parse FROM table specification '${factSpec}'`)
+  const factSpecTokens =
+    joinBoundaries.length > 0 ? fromSection.slice(0, joinBoundaries[0].start) : fromSection
+  const commaInFact = splitTokensByComma(factSpecTokens)
+  if (commaInFact.length > 1) {
+    warnings.push('Comma-separated FROM tables detected; rewrite old-style joins with explicit JOIN ... ON syntax for full dimension inference.')
   }
-  const factTable = unquoteSqlIdent(factMatch[1])
-  const factAlias = unquoteSqlIdent(factMatch[2] || factTable.split('.').pop() || factTable).toLowerCase()
 
-  const aliasToTable = new Map<string, { table: string; alias: string; factCol: string; dimCol: string; cols: Array<{ col: string; alias?: string }> }>()
+  const primaryFrom = commaInFact[0] ?? factSpecTokens
+  let factTable = ''
+  let factAlias = ''
+  let baseCte: ParsedSqlSelectModel | undefined
+
+  if (primaryFrom[0]?.value === '(') {
+    const closeIdx = findMatchingParen(primaryFrom, 0)
+    const innerSub = parseSqlSelectBlock(primaryFrom.slice(1, closeIdx), ctes, warnings, `${measureSeqPrefix}_sub`)
+    factTable = innerSub.factTable
+    baseCte = innerSub
+    const rest = primaryFrom.slice(closeIdx + 1)
+    const aliasTok = rest[0]?.type === 'word' && rest[0].upper === 'AS' ? rest[1] : rest[0]
+    factAlias = (aliasTok?.value || innerSub.factAlias || factTable.split('.').pop() || factTable).toLowerCase()
+    warnings.push(`Unwrapped derived subquery FROM (...) -> physical fact table '${factTable}'.`)
+  } else {
+    const q = readQualifiedName(primaryFrom, 0)
+    if (!q) {
+      throw new Error(`Could not parse FROM table specification '${tokensToRawString(primaryFrom)}'`)
+    }
+    const rest = primaryFrom.slice(q.nextIdx)
+    const aliasTok = rest[0]?.type === 'word' && rest[0].upper === 'AS' ? rest[1] : rest[0]
+    const rawTableName = q.name
+    const matchedCte = ctes.get(rawTableName.toLowerCase())
+    if (matchedCte) {
+      baseCte = matchedCte
+      factTable = matchedCte.factTable
+      factAlias = (aliasTok?.value || rawTableName).toLowerCase()
+      warnings.push(`Resolved CTE '${rawTableName}' -> underlying fact table '${factTable}'.`)
+    } else {
+      factTable = rawTableName
+      factAlias = (aliasTok?.value || factTable.split('.').pop() || factTable).toLowerCase()
+    }
+  }
+
+  const joins: JoinTableSpec[] = baseCte ? baseCte.joins.map((j) => ({ ...j, cols: [...j.cols] })) : []
+  const aliasToJoin = new Map<string, JoinTableSpec>()
   const tableKeyToAlias = new Map<string, string>()
+  for (const existingJoin of joins) {
+    aliasToJoin.set(existingJoin.alias, existingJoin)
+    tableKeyToAlias.set(existingJoin.table.toLowerCase(), existingJoin.alias)
+  }
 
-  for (let i = 0; i < joinSplits.length; i += 1) {
-    const start = joinSplits[i].index + joinSplits[i].len
-    const end = i + 1 < joinSplits.length ? joinSplits[i + 1].index : fromAndJoins.length
-    const clause = fromAndJoins.slice(start, end).trim()
-    const onMatch = /^([^\s]+)(?:\s+(?:AS\s+)?([^\s]+))?\s+ON\s+([^\s=]+)\s*=\s*([^\s=]+)$/i.exec(clause)
-    if (!onMatch) {
-      warnings.push(`Skipped complex JOIN clause '${clause}'; verify join keys manually.`)
+  for (let ji = 0; ji < joinBoundaries.length; ji += 1) {
+    const start = joinBoundaries[ji].start + joinBoundaries[ji].len
+    const end = ji + 1 < joinBoundaries.length ? joinBoundaries[ji + 1].start : fromSection.length
+    const clause = fromSection.slice(start, end)
+    const onIdx = clause.findIndex((t) => t.type === 'word' && t.upper === 'ON')
+    if (onIdx < 0) {
+      warnings.push(`Skipped complex JOIN clause '${tokensToRawString(clause)}'; verify join keys manually.`)
       continue
     }
-    const dimTable = unquoteSqlIdent(onMatch[1])
-    const dimAlias = unquoteSqlIdent(onMatch[2] || dimTable.split('.').pop() || dimTable).toLowerCase()
-    const lhs = onMatch[3].split('.').map(unquoteSqlIdent)
-    const rhs = onMatch[4].split('.').map(unquoteSqlIdent)
+    const targetTokens = clause.slice(0, onIdx)
+    const onTokens = stripOuterParens(clause.slice(onIdx + 1))
 
-    let factCol = lhs[lhs.length - 1] || 'id'
-    let dimCol = rhs[rhs.length - 1] || 'id'
-    if (lhs.length === 2 && lhs[0].toLowerCase() === dimAlias) {
-      dimCol = lhs[1]
-      factCol = rhs[rhs.length - 1] || dimCol
-    } else if (rhs.length === 2 && rhs[0].toLowerCase() === factAlias) {
-      factCol = rhs[1]
-      dimCol = lhs[lhs.length - 1] || factCol
+    let dimTable = ''
+    let dimAlias = ''
+    if (targetTokens[0]?.value === '(') {
+      const closeIdx = findMatchingParen(targetTokens, 0)
+      const subDim = parseSqlSelectBlock(targetTokens.slice(1, closeIdx), ctes, warnings, `${measureSeqPrefix}_j${ji}`)
+      dimTable = subDim.factTable
+      const rest = targetTokens.slice(closeIdx + 1)
+      const aliasTok = rest[0]?.type === 'word' && rest[0].upper === 'AS' ? rest[1] : rest[0]
+      dimAlias = (aliasTok?.value || dimTable.split('.').pop() || dimTable).toLowerCase()
+    } else {
+      const q = readQualifiedName(targetTokens, 0)
+      if (!q) {
+        warnings.push(`Skipped JOIN target '${tokensToRawString(targetTokens)}'.`)
+        continue
+      }
+      const matchedDimCte = ctes.get(q.name.toLowerCase())
+      dimTable = matchedDimCte ? matchedDimCte.factTable : q.name
+      const rest = targetTokens.slice(q.nextIdx)
+      const aliasTok = rest[0]?.type === 'word' && rest[0].upper === 'AS' ? rest[1] : rest[0]
+      dimAlias = (aliasTok?.value || q.name.split('.').pop() || q.name).toLowerCase()
     }
 
-    aliasToTable.set(dimAlias, {
+    const andGroups = splitTokensByTopKeyword(onTokens, 'AND')
+    const eqPairs: Array<{ factCol: string; dimCol: string }> = []
+    for (const predTokensRaw of andGroups) {
+      const predTokens = stripOuterParens(predTokensRaw)
+      const eqPos = predTokens.findIndex((t) => t.type === 'op' && t.value === '=')
+      if (eqPos > 0) {
+        const lq = readQualifiedName(predTokens.slice(0, eqPos), 0)
+        const rq = readQualifiedName(predTokens.slice(eqPos + 1), 0)
+        if (lq && rq) {
+          let fCol = lq.parts[lq.parts.length - 1] || 'id'
+          let dCol = rq.parts[rq.parts.length - 1] || 'id'
+          if (lq.parts.length >= 2 && lq.parts[0].toLowerCase() === dimAlias) {
+            dCol = lq.parts[lq.parts.length - 1]
+            fCol = rq.parts[rq.parts.length - 1] || dCol
+          } else if (rq.parts.length >= 2 && rq.parts[0].toLowerCase() === factAlias) {
+            fCol = rq.parts[rq.parts.length - 1]
+            dCol = lq.parts[lq.parts.length - 1] || fCol
+          }
+          eqPairs.push({ factCol: fCol, dimCol: dCol })
+        }
+      }
+    }
+
+    if (eqPairs.length === 0) {
+      warnings.push(`Skipped non-equi JOIN '${tokensToRawString(clause)}'; verify join keys manually.`)
+      continue
+    }
+    if (eqPairs.length > 1) {
+      warnings.push(
+        `Multi-key JOIN detected on '${dimTable}' (${eqPairs.length} keys); mapped primary key '${eqPairs[0].factCol} = ${eqPairs[0].dimCol}'.`,
+      )
+    }
+
+    const spec: JoinTableSpec = {
       table: dimTable,
       alias: dimAlias,
-      factCol,
-      dimCol,
+      factCol: eqPairs[0].factCol,
+      dimCol: eqPairs[0].dimCol,
       cols: [],
-    })
+      compositeKeys: eqPairs.length > 1,
+    }
+    joins.push(spec)
+    aliasToJoin.set(dimAlias, spec)
     tableKeyToAlias.set(dimTable.toLowerCase(), dimAlias)
   }
 
   const measures: WizardMeasureDraft[] = []
-  const degenerateCols: Array<{ col: string; alias?: string }> = []
-  const projections = splitTopLevelCommas(selectClause)
+  const usedMeasureNames = new Map<string, string>()
+  const ensureBaseMeasure = (
+    id: string,
+    labelHint: string,
+    column: string,
+    aggregation: MeasureAggregation,
+  ): string => {
+    const existingSame = measures.find(
+      (m) => !m.calculated && m.column.toLowerCase() === column.toLowerCase() && m.aggregation === aggregation,
+    )
+    if (existingSame) return existingSame.name
+    let candidate = labelHint
+    let suffix = 2
+    while (usedMeasureNames.has(candidate.toLowerCase())) {
+      candidate = `${labelHint} ${suffix}`
+      suffix += 1
+    }
+    usedMeasureNames.set(candidate.toLowerCase(), candidate)
+    measures.push({
+      id,
+      name: candidate,
+      column,
+      aggregation,
+      formatString: aggregation === 'count' || aggregation === 'count_distinct' ? '#,###' : '#,###.00',
+      calculated: false,
+      expression: '',
+    })
+    return candidate
+  }
 
-  for (let i = 0; i < projections.length; i += 1) {
-    const exprRaw = projections[i].trim()
-    if (exprRaw === '*') {
-      warnings.push('Wildcard `*` was skipped; add concrete measures/levels from the table inspector.')
+  const uniqueMeasureName = (rawName: string): string => {
+    let candidate = rawName
+    let suffix = 2
+    while (usedMeasureNames.has(candidate.toLowerCase())) {
+      candidate = `${rawName} ${suffix}`
+      suffix += 1
+    }
+    usedMeasureNames.set(candidate.toLowerCase(), candidate)
+    return candidate
+  }
+
+  const degenerateCols: Array<{ col: string; alias?: string; timePart?: TimePart | '' }> = []
+  const colLineage = new Map<string, { table?: string; col: string; agg?: MeasureAggregation }>()
+
+  const routeDimensionCol = (
+    table: string | undefined,
+    col: string,
+    alias?: string,
+    timePart?: TimePart | '',
+  ) => {
+    const resolvedFromCte = baseCte?.colLineage.get(col.toLowerCase())
+    const targetTable = table ?? resolvedFromCte?.table
+    const targetCol = resolvedFromCte?.col ?? col
+
+    colLineage.set((alias || col).toLowerCase(), { table: targetTable, col: targetCol })
+
+    if (targetTable) {
+      const key = targetTable.toLowerCase()
+      const joined =
+        aliasToJoin.get(key) ??
+        (tableKeyToAlias.has(key) ? aliasToJoin.get(tableKeyToAlias.get(key)!) : undefined)
+      if (joined) {
+        joined.cols.push({ col: targetCol, alias, timePart })
+        return
+      }
+    }
+    degenerateCols.push({ col: targetCol, alias, timePart })
+  }
+
+  const projections = splitTokensByComma(selectTokens)
+  for (let pi = 0; pi < projections.length; pi += 1) {
+    const rawProj = projections[pi]
+    const rawStr = tokensToRawString(rawProj)
+
+    // Handle `SELECT *` or `alias.*`
+    if (
+      (rawProj.length === 1 && rawProj[0].value === '*') ||
+      (rawProj.length === 3 && rawProj[1].value === '.' && rawProj[2].value === '*')
+    ) {
+      if (baseCte && baseCte.measures.length + baseCte.degenerateCols.length + baseCte.joins.length > 0) {
+        for (const m of baseCte.measures) {
+          if (m.calculated) {
+            measures.push({ ...m, id: `${measureSeqPrefix}_c_${pi}_${measures.length}`, name: uniqueMeasureName(m.name) })
+          } else {
+            ensureBaseMeasure(`${measureSeqPrefix}_c_${pi}_${measures.length}`, m.name, m.column, m.aggregation)
+          }
+        }
+        for (const dc of baseCte.degenerateCols) {
+          degenerateCols.push({ ...dc })
+        }
+      } else {
+        warnings.push('Wildcard `*` was skipped; add concrete measures/levels from the table inspector.')
+      }
       continue
     }
 
-    let exprBody = exprRaw
-    let outputAlias: string | undefined
-    const asMatch = /^(.+?)\s+AS\s+([`"\[]?[\w\s.\-]+[`"\]]?)$/i.exec(exprRaw)
-    if (asMatch) {
-      exprBody = asMatch[1].trim()
-      outputAlias = unquoteSqlIdent(asMatch[2])
-    } else {
-      const trailingAlias = /^(.+\))\s+([a-zA-Z_][\w]*)$/.exec(exprRaw)
-      if (trailingAlias) {
-        exprBody = trailingAlias[1].trim()
-        outputAlias = unquoteSqlIdent(trailingAlias[2])
-      }
-    }
+    const { exprTokens, alias: outputAlias } = splitProjectionAlias(rawProj)
+    const trimmedExpr = stripOuterParens(exprTokens)
 
-    const aggMatch = /^(SUM|COUNT|AVG|MIN|MAX)\s*\(\s*(DISTINCT\s+)?(.+?)\s*\)$/i.exec(exprBody)
-    if (aggMatch) {
-      const fn = aggMatch[1].toUpperCase()
-      const isDistinct = Boolean(aggMatch[2])
-      const argRaw = aggMatch[3].trim()
-      const argColRaw = argRaw === '*' ? 'id' : unquoteSqlIdent(argRaw.split('.').pop() || argRaw)
+    // 1. Direct aggregate call: SUM(...), COUNT(...), AVG(...), MIN(...), MAX(...)
+    const aggCall = resolveSimpleAggregateCall(trimmedExpr)
+    if (aggCall) {
       const aggregation: MeasureAggregation =
-        fn === 'SUM'
+        aggCall.fn === 'SUM'
           ? 'sum'
-          : fn === 'AVG'
+          : aggCall.fn === 'AVG'
             ? 'avg'
-            : fn === 'MIN'
+            : aggCall.fn === 'MIN'
               ? 'min'
-              : fn === 'MAX'
+              : aggCall.fn === 'MAX'
                 ? 'max'
-                : isDistinct
+                : aggCall.isDistinct
                   ? 'count_distinct'
                   : 'count'
-      const label = outputAlias ? humanizeIdentifier(outputAlias) : humanizeIdentifier(argColRaw === 'id' ? 'Row Count' : argColRaw)
+
+      let argCol = 'id'
+      const argRefs = collectColumnRefs(aggCall.argTokens)
+      if (aggCall.argTokens.length === 1 && aggCall.argTokens[0].value === '*') {
+        argCol = 'id'
+      } else if (aggCall.argTokens.some((t) => t.type === 'word' && t.upper === 'CASE')) {
+        const branchRef = extractCaseBranchColumn(aggCall.argTokens)
+        argCol = branchRef?.col || argRefs[0]?.col || 'id'
+        warnings.push(
+          `Conditional CASE inside ${aggCall.fn}(...) mapped to column '${argCol}'; verify predicate or calculated measure.`,
+        )
+      } else if (argRefs.length >= 1) {
+        argCol = argRefs[0].col
+        const hasMathOp = aggCall.argTokens.some((t) => t.type === 'op' && '+-*/'.includes(t.value))
+        if (hasMathOp) {
+          warnings.push(
+            `Arithmetic expression '${tokensToRawString(aggCall.argTokens)}' inside ${aggCall.fn}(...) mapped to column '${argCol}'; consider precomputing a SQL view column or calculated measure.`,
+          )
+        }
+      }
+
+      const mappedCteCol = baseCte?.colLineage.get(argCol.toLowerCase())
+      if (mappedCteCol) argCol = mappedCteCol.col
+
+      const label = uniqueMeasureName(
+        outputAlias
+          ? humanizeIdentifier(outputAlias)
+          : humanizeIdentifier(argCol === 'id' ? 'Row Count' : argCol),
+      )
+      colLineage.set((outputAlias || argCol).toLowerCase(), { col: argCol, agg: aggregation })
       measures.push({
-        id: `sql_m_${i}`,
+        id: `${measureSeqPrefix}_m_${pi}`,
         name: label,
-        column: argColRaw,
+        column: argCol,
         aggregation,
         formatString: aggregation === 'count' || aggregation === 'count_distinct' ? '#,###' : '#,###.00',
         calculated: false,
@@ -789,39 +1481,240 @@ export function parseSqlSelectToDraft(
       continue
     }
 
-    // Non-aggregate projection -> level on matched joined dimension or degenerate fact dimension
-    const qualMatch = /^([`"\[]?[\w.]+[`"\]]?)\.([`"\[]?[\w]+[`"\]]?)$/.exec(exprBody)
-    if (qualMatch) {
-      const tblPrefix = unquoteSqlIdent(qualMatch[1]).toLowerCase()
-      const colName = unquoteSqlIdent(qualMatch[2])
-      const joined = aliasToTable.get(tblPrefix) ?? (tableKeyToAlias.has(tblPrefix) ? aliasToTable.get(tableKeyToAlias.get(tblPrefix)!) : undefined)
-      if (joined) {
-        joined.cols.push({ col: colName, alias: outputAlias })
-      } else {
-        degenerateCols.push({ col: colName, alias: outputAlias })
+    // 2. Composite / ratio aggregate expression, e.g. `SUM(a) / NULLIF(SUM(b), 0) AS ratio`
+    if (containsTopOrNestedAggregate(trimmedExpr)) {
+      let mdxParts: string[] = []
+      let validCalc = true
+      let k = 0
+      while (k < trimmedExpr.length) {
+        const tk = trimmedExpr[k]
+        // Unwrap NULLIF(expr, 0) -> (expr)
+        if (tk.type === 'word' && tk.upper === 'NULLIF' && trimmedExpr[k + 1]?.value === '(') {
+          const closeIdx = findMatchingParen(trimmedExpr, k + 1)
+          const nullifArgs = splitTokensByComma(trimmedExpr.slice(k + 2, closeIdx))
+          const innerSlice = nullifArgs[0] ?? []
+          // Parse inner aggregate tokens recursively via sub-call
+          const innerAgg = resolveSimpleAggregateCall(innerSlice)
+          if (innerAgg) {
+            const agg: MeasureAggregation =
+              innerAgg.fn === 'SUM' ? 'sum' : innerAgg.fn === 'AVG' ? 'avg' : innerAgg.fn === 'MIN' ? 'min' : innerAgg.fn === 'MAX' ? 'max' : innerAgg.isDistinct ? 'count_distinct' : 'count'
+            const innerRefs = collectColumnRefs(innerAgg.argTokens)
+            const col = innerRefs[0]?.col || 'id'
+            const baseName = ensureBaseMeasure(
+              `${measureSeqPrefix}_m_${pi}_${k}`,
+              humanizeIdentifier(col === 'id' ? 'Row Count' : col),
+              col,
+              agg,
+            )
+            mdxParts.push(`[Measures].[${baseName}]`)
+          } else {
+            validCalc = false
+          }
+          k = closeIdx + 1
+          continue
+        }
+
+        if (tk.type === 'word' && isAggregateFn(tk.upper) && trimmedExpr[k + 1]?.value === '(') {
+          const closeIdx = findMatchingParen(trimmedExpr, k + 1)
+          const callSlice = trimmedExpr.slice(k, closeIdx + 1)
+          const call = resolveSimpleAggregateCall(callSlice)
+          if (call) {
+            const agg: MeasureAggregation =
+              call.fn === 'SUM' ? 'sum' : call.fn === 'AVG' ? 'avg' : call.fn === 'MIN' ? 'min' : call.fn === 'MAX' ? 'max' : call.isDistinct ? 'count_distinct' : 'count'
+            const refs = collectColumnRefs(call.argTokens)
+            const col = call.argTokens.length === 1 && call.argTokens[0].value === '*' ? 'id' : (refs[0]?.col || 'id')
+            const baseName = ensureBaseMeasure(
+              `${measureSeqPrefix}_m_${pi}_${k}`,
+              humanizeIdentifier(col === 'id' ? 'Row Count' : col),
+              col,
+              agg,
+            )
+            mdxParts.push(`[Measures].[${baseName}]`)
+          } else {
+            validCalc = false
+          }
+          k = closeIdx + 1
+          continue
+        }
+
+        if (tk.type === 'op' && '+-*/'.includes(tk.value)) {
+          mdxParts.push(tk.value)
+        } else if (tk.type === 'number' || tk.value === '(' || tk.value === ')') {
+          mdxParts.push(tk.value)
+        } else {
+          validCalc = false
+        }
+        k += 1
       }
+
+      if (validCalc && mdxParts.length > 0) {
+        const calcLabel = uniqueMeasureName(humanizeIdentifier(outputAlias || `Calculated ${pi + 1}`))
+        measures.push({
+          id: `${measureSeqPrefix}_cm_${pi}`,
+          name: calcLabel,
+          column: '',
+          aggregation: 'sum',
+          formatString: '#,###.00',
+          calculated: true,
+          expression: mdxParts.join(' ').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')'),
+        })
+        continue
+      }
+      warnings.push(`Skipped unsupported composite aggregate '${rawStr}'.`)
+      continue
+    }
+
+    // 3. Time/Date function wrapper (DATE_TRUNC, EXTRACT, YEAR, MONTH, CAST AS DATE)
+    const timeRef = extractTimeExprRef(trimmedExpr)
+    if (timeRef) {
+      routeDimensionCol(timeRef.table, timeRef.col, outputAlias, timeRef.timePart)
+      continue
+    }
+
+    // 4. Non-aggregate CASE WHEN ... END dimensional expression
+    if (trimmedExpr[0]?.type === 'word' && trimmedExpr[0].upper === 'CASE') {
+      const caseRef = extractCaseBranchColumn(trimmedExpr)
+      if (caseRef) {
+        routeDimensionCol(caseRef.table, caseRef.col, outputAlias)
+        warnings.push(`Mapped CASE dimension expression '${outputAlias || caseRef.col}' to column '${caseRef.col}'.`)
+      } else {
+        warnings.push(`Skipped literal-only CASE expression '${rawStr}'.`)
+      }
+      continue
+    }
+
+    // 5. Qualified or simple dimension column (or pass-through from aggregated CTE measure)
+    const q = readQualifiedName(trimmedExpr, 0)
+    if (q && q.nextIdx === trimmedExpr.length) {
+      const tablePrefix = q.parts.length >= 2 ? q.parts[q.parts.length - 2] : undefined
+      const colName = q.parts[q.parts.length - 1]
+      const cteLineage = baseCte?.colLineage.get(colName.toLowerCase())
+      if (cteLineage?.agg) {
+        const label = uniqueMeasureName(humanizeIdentifier(outputAlias || colName))
+        measures.push({
+          id: `${measureSeqPrefix}_m_${pi}`,
+          name: label,
+          column: cteLineage.col,
+          aggregation: cteLineage.agg,
+          formatString: cteLineage.agg === 'count' || cteLineage.agg === 'count_distinct' ? '#,###' : '#,###.00',
+          calculated: false,
+          expression: '',
+        })
+      } else {
+        routeDimensionCol(tablePrefix, colName, outputAlias)
+      }
+      continue
+    }
+
+    // Fallback: extract any referenced columns inside scalar expression (e.g. COALESCE(col, 'Unknown'))
+    const fallbackRefs = collectColumnRefs(trimmedExpr)
+    if (fallbackRefs.length > 0) {
+      routeDimensionCol(fallbackRefs[0].table, fallbackRefs[0].col, outputAlias)
+      warnings.push(`Extracted source column '${fallbackRefs[0].col}' from SQL expression '${rawStr}'.`)
     } else {
-      const colName = unquoteSqlIdent(exprBody.split('.').pop() || exprBody)
-      if (/^[a-zA-Z_][\w]*$/.test(colName)) {
-        degenerateCols.push({ col: colName, alias: outputAlias })
-      } else {
-        warnings.push(`Skipped unsupported SQL expression '${exprRaw}'.`)
-      }
+      warnings.push(`Skipped unsupported SQL expression '${rawStr}'.`)
     }
   }
 
+  return {
+    factTable,
+    factAlias,
+    joins,
+    measures,
+    degenerateCols,
+    colLineage,
+    warnings,
+  }
+}
+
+/**
+ * Parse a SQL `SELECT ...` analytical query (supporting `WITH` CTEs, derived
+ * subqueries, `JOIN ... ON (... AND ...)`, `CASE`, arithmetic/ratio measures,
+ * and `DATE_TRUNC`/`EXTRACT` time functions) into a `WizardCubeDraft`.
+ */
+export function parseSqlSelectToDraft(
+  sql: string,
+  defaults: { datasource?: string; name?: string } = {},
+): SqlImportResult {
+  const allTokens = tokenizeSql(sql)
+  // Drop trailing semicolons
+  while (allTokens.length > 0 && allTokens[allTokens.length - 1].value === ';') {
+    allTokens.pop()
+  }
+  if (allTokens.length === 0) {
+    throw new Error('Expected a SQL SELECT statement containing SELECT ... FROM <table>')
+  }
+
+  const warnings: string[] = []
+  const ctes = new Map<string, ParsedSqlSelectModel>()
+  let mainTokens = allTokens
+
+  // Handle leading `WITH [RECURSIVE] name [(cols)] AS (...), ...`
+  if (allTokens[0]?.type === 'word' && allTokens[0].upper === 'WITH') {
+    let idx = 1
+    if (allTokens[idx]?.type === 'word' && allTokens[idx].upper === 'RECURSIVE') idx += 1
+
+    while (idx < allTokens.length) {
+      const cteNameTok = allTokens[idx]
+      if (!cteNameTok || (cteNameTok.type !== 'word' && cteNameTok.type !== 'quoted')) break
+      const cteName = cteNameTok.value
+      idx += 1
+
+      // Optional CTE column alias list: `cte_name(c1, c2)`
+      if (allTokens[idx]?.value === '(') {
+        idx = findMatchingParen(allTokens, idx) + 1
+      }
+
+      if (allTokens[idx]?.type !== 'word' || allTokens[idx].upper !== 'AS') {
+        throw new Error(`Expected AS after CTE name '${cteName}'`)
+      }
+      idx += 1
+      if (allTokens[idx]?.value !== '(') {
+        throw new Error(`Expected parenthesized SELECT body for CTE '${cteName}'`)
+      }
+      const closeBodyIdx = findMatchingParen(allTokens, idx)
+      const bodyTokens = allTokens.slice(idx + 1, closeBodyIdx)
+      const cteWarnings: string[] = []
+      const parsedCte = parseSqlSelectBlock(bodyTokens, ctes, cteWarnings, `cte_${cteName.toLowerCase()}`)
+      ctes.set(cteName.toLowerCase(), parsedCte)
+      idx = closeBodyIdx + 1
+
+      if (allTokens[idx]?.value === ',') {
+        idx += 1
+        continue
+      }
+      mainTokens = allTokens.slice(idx)
+      break
+    }
+  }
+
+  const parsed = parseSqlSelectBlock(mainTokens, ctes, warnings, 'sql')
+
   const dimensions: WizardDimensionDraft[] = []
+  const usedDimNames = new Set<string>()
+  const uniqueDimName = (raw: string): string => {
+    let candidate = raw
+    let suffix = 2
+    while (usedDimNames.has(candidate.toLowerCase())) {
+      candidate = `${raw} ${suffix}`
+      suffix += 1
+    }
+    usedDimNames.add(candidate.toLowerCase())
+    return candidate
+  }
+
   let dimIdx = 0
-  for (const [, j] of aliasToTable) {
+  for (const j of parsed.joins) {
     dimIdx += 1
-    const dimName = humanizeIdentifier(j.table)
+    const baseName = humanizeIdentifier(j.table)
+    const dimName = uniqueDimName(baseName)
     const levels: WizardLevelDraft[] =
       j.cols.length > 0
         ? j.cols.map((c, li) => ({
             id: `sql_lvl_${dimIdx}_${li}`,
             name: humanizeIdentifier(c.alias || c.col),
             column: c.col,
-            timePart: inferTimePart(c.col, ''),
+            timePart: c.timePart || inferTimePart(c.col, ''),
           }))
         : [
             {
@@ -846,19 +1739,26 @@ export function parseSqlSelectToDraft(
     })
   }
 
-  if (degenerateCols.length > 0) {
-    const timeCols = degenerateCols.filter((c) => inferTimePart(c.col, '') !== '')
-    const attrCols = degenerateCols.filter((c) => inferTimePart(c.col, '') === '')
+  if (parsed.degenerateCols.length > 0) {
+    const timeCols = parsed.degenerateCols.filter(
+      (c) => Boolean(c.timePart) || inferTimePart(c.col, '') !== '',
+    )
+    const attrCols = parsed.degenerateCols.filter(
+      (c) => !c.timePart && inferTimePart(c.col, '') === '',
+    )
     if (attrCols.length > 0) {
+      const attrName = uniqueDimName(
+        attrCols.length === 1 ? humanizeIdentifier(attrCols[0].alias || attrCols[0].col) : 'Attributes',
+      )
       dimensions.push({
         id: 'sql_deg_attrs',
-        name: attrCols.length === 1 ? humanizeIdentifier(attrCols[0].alias || attrCols[0].col) : 'Attributes',
+        name: attrName,
         table: '',
         degenerate: true,
         factColumn: '',
         dimColumn: '',
         relationship: 'many_to_one',
-        hierarchyName: 'Attributes',
+        hierarchyName: attrName,
         levels: attrCols.map((c, li) => ({
           id: `sql_dlvl_${li}`,
           name: humanizeIdentifier(c.alias || c.col),
@@ -868,9 +1768,10 @@ export function parseSqlSelectToDraft(
       })
     }
     if (timeCols.length > 0) {
+      const timeName = uniqueDimName('Time')
       dimensions.push({
         id: 'sql_deg_time',
-        name: 'Time',
+        name: timeName,
         table: '',
         degenerate: true,
         factColumn: '',
@@ -882,28 +1783,28 @@ export function parseSqlSelectToDraft(
           id: `sql_tlvl_${li}`,
           name: humanizeIdentifier(c.alias || c.col),
           column: c.col,
-          timePart: inferTimePart(c.col, ''),
+          timePart: c.timePart || inferTimePart(c.col, ''),
         })),
       })
     }
   }
 
-  const cubeName = defaults.name?.trim() || suggestCubeName(factTable)
+  const cubeName = defaults.name?.trim() || suggestCubeName(parsed.factTable)
   const draft: WizardCubeDraft = {
     name: cubeName,
-    description: `Generated from SQL SELECT over ${factTable}`,
+    description: `Generated from SQL SELECT over ${parsed.factTable}`,
     datasource: defaults.datasource?.trim() || 'default',
-    factTable,
-    grain: `one row per ${humanizeIdentifier(factTable).toLowerCase()} record`,
-    defaultMeasure: measures[0]?.name ?? '',
+    factTable: parsed.factTable,
+    grain: `one row per ${humanizeIdentifier(parsed.factTable).toLowerCase()} record`,
+    defaultMeasure: parsed.measures[0]?.name ?? '',
     filePath: suggestSchemaFilePath(cubeName),
-    measures,
+    measures: parsed.measures,
     dimensions,
   }
 
-  if (measures.length === 0) {
+  if (parsed.measures.length === 0) {
     warnings.push('No aggregate measures found in SELECT; add at least one measure in Step 2.')
   }
 
-  return { draft, warnings }
+  return { draft, warnings: Array.from(new Set(warnings)) }
 }

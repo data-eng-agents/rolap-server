@@ -22,6 +22,9 @@ pub enum JoinKind {
 pub enum RelNode {
     /// Base table scan: `SELECT * FROM <table>` (fact or dimension).
     Scan { table: String },
+    /// ClickHouse `FINAL` deduplicating scan (`SELECT * FROM <table> FINAL`
+    /// on ClickHouse; plain `<table>` on other dialects).
+    ScanFinal { table: String },
     /// Join of two subplans on equality keys (qualified columns).
     Join {
         left: Box<RelNode>,
@@ -33,6 +36,11 @@ pub enum RelNode {
     },
     /// Row filter (member-equality, slicer, or security predicate).
     Filter {
+        source: Box<RelNode>,
+        predicate: Expr,
+    },
+    /// Post-aggregate filter (`HAVING`) lowered from measure `Filter()` sets.
+    Having {
         source: Box<RelNode>,
         predicate: Expr,
     },
@@ -165,6 +173,24 @@ pub enum Expr {
         unit: OffsetUnit,
         expr: Box<Expr>,
     },
+    /// Analytic SQL window expression (`YTD`/`QTD`/`MTD`, `ParallelPeriod`, `PctOfTotal`).
+    WindowAgg {
+        func: WindowFunc,
+        arg: Box<Expr>,
+        partition_by: Vec<String>,
+        order_by: Vec<(String, SortDir)>,
+    },
+}
+
+/// Analytic SQL window function kind for [`Expr::WindowAgg`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowFunc {
+    /// Cumulative `SUM(arg) OVER (PARTITION BY ... ORDER BY ... ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`.
+    RunningSum,
+    /// `LAG(arg, offset) OVER (PARTITION BY ... ORDER BY ...)`.
+    Lag { offset: u32 },
+    /// `(arg * 1.0) / NULLIF(SUM(arg) OVER (PARTITION BY ...), 0)`.
+    ShareOfTotal,
 }
 
 /// Binary operators supported by the relational IR.
@@ -329,6 +355,9 @@ pub struct RelPlan {
     /// `semi_additive`, `folder`, `hidden`) attached to referenced measures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measure_shorthands: Vec<MeasureShorthandMeta>,
+    /// Physical table chosen when aggregate/MV routing rewrites `fact_table`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_table: Option<String>,
 }
 
 impl RelPlan {
@@ -381,6 +410,7 @@ fn render_node(node: &RelNode, depth: usize) -> String {
     let pad = "  ".repeat(depth);
     match node {
         RelNode::Scan { table } => format!("{pad}Scan {table}\n"),
+        RelNode::ScanFinal { table } => format!("{pad}Scan {table} FINAL\n"),
         RelNode::Join {
             left,
             right,
@@ -405,6 +435,11 @@ fn render_node(node: &RelNode, depth: usize) -> String {
         }
         RelNode::Filter { source, predicate } => format!(
             "{pad}Filter {}\n{}",
+            render_expr(predicate),
+            render_node(source, depth + 1)
+        ),
+        RelNode::Having { source, predicate } => format!(
+            "{pad}Having {}\n{}",
             render_expr(predicate),
             render_node(source, depth + 1)
         ),
@@ -515,5 +550,20 @@ fn render_expr(e: &Expr) -> String {
         Expr::DateAdd { amount, unit, expr } => {
             format!("DateAdd({amount} {unit:?}, {})", render_expr(expr))
         }
+        Expr::WindowAgg {
+            func,
+            arg,
+            partition_by,
+            order_by,
+        } => format!(
+            "WindowAgg({func:?}, {}, part=[{}], order=[{}])",
+            render_expr(arg),
+            partition_by.join(", "),
+            order_by
+                .iter()
+                .map(|(c, d)| format!("{c} {d:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }

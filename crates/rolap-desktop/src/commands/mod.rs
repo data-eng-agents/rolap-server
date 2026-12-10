@@ -100,6 +100,49 @@ async fn control_get(state: &AppState, path: &str) -> Result<serde_json::Value, 
         .map_err(|e| cmd_fault("control.parse", crate::fault::Fault::malformed_response(e)))
 }
 
+/// GET a plain-text / CSV / JSONL control-plane endpoint, attaching Basic Auth.
+pub(crate) async fn control_get_text(
+    state: &AppState,
+    path: &str,
+) -> Result<(String, String), String> {
+    let (base, creds, profile) = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+        (
+            config.server_url().to_string(),
+            config.resolved_server_credentials(),
+            config.server.active_profile().cloned(),
+        )
+    };
+    ensure_pin(profile).await?;
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let mut req = xmla::client()?.get(&url);
+    if let Some(auth) = xmla::basic_auth_header(Some(&creds)) {
+        req = req.header("Authorization", auth);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| cmd_fault("control.request", crate::fault::Fault::unreachable(&url, e)))?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("text/plain; charset=utf-8")
+        .to_string();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| cmd_fault("control.read", crate::fault::Fault::malformed_response(e)))?;
+    if !status.is_success() {
+        return Err(control_error(status.as_u16(), &body));
+    }
+    Ok((content_type, body))
+}
+
 /// DELETE a control-plane endpoint with Basic Auth.
 ///
 /// The query log's cleanup is a destructive verb, so it gets its own helper
@@ -1690,6 +1733,48 @@ pub async fn xmla_discover(
 #[tauri::command]
 pub async fn list_datasources(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     control_get(&state, "/datasources").await
+}
+
+/// Explain an MDX statement across AST, OLAP IR (+ RLS), Aggregate Routing,
+/// and dialect SQL without executing it against the warehouse.
+#[tauri::command]
+pub async fn explain_mdx(
+    state: State<'_, AppState>,
+    mdx: String,
+    catalog: Option<String>,
+    dialect: Option<String>,
+) -> Result<serde_json::Value, String> {
+    control_post(
+        &state,
+        "/mdx/explain",
+        serde_json::json!({
+            "mdx": mdx,
+            "catalog": catalog,
+            "dialect": dialect,
+        }),
+    )
+    .await
+}
+
+/// Push an edited YAML cube schema live to `/catalogs` on the running server
+/// without waiting for a manual restart or disk-reload cycle.
+#[tauri::command]
+pub async fn sync_live_catalog(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    yaml: String,
+    schema_path: Option<String>,
+) -> Result<serde_json::Value, String> {
+    control_post(
+        &state,
+        "/catalogs",
+        serde_json::json!({
+            "name": name,
+            "yaml": yaml,
+            "schema_path": schema_path,
+        }),
+    )
+    .await
 }
 
 fn is_safe_ident_part(s: &str) -> bool {

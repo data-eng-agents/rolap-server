@@ -135,8 +135,11 @@ pub async fn serve(
             tracing::info!(path = %settings.db_path, "opened embedded query & event audit store (Turso)");
             let shared = Arc::new(sink);
             let report_sink: Arc<dyn rolap_audit::SharedReportSink> = shared.clone();
-            let manager =
-                Arc::new(CentralAuditManager::new(shared.clone(), shared).with_sql_tagging(sql_tagging));
+            let manager = Arc::new(
+                CentralAuditManager::new(shared.clone(), shared.clone())
+                    .with_task_sink(shared)
+                    .with_sql_tagging(sql_tagging),
+            );
             (manager, Some(report_sink))
         }
         Err(err) => {
@@ -193,6 +196,60 @@ pub async fn serve(
     // DuckDB federation). Failing fast here is preferable to serving 500s on
     // every request.
     let dispatcher = EventDispatcher::new(audit.clone());
+
+    match audit.recover_stale_tasks(None).await {
+        Ok(recovered) if !recovered.is_empty() => {
+            tracing::warn!(
+                target: "tasks",
+                count = recovered.len(),
+                "recovered stale in-flight durable tasks after previous shutdown/crash"
+            );
+            for task in recovered {
+                let mut ev = SystemEvent::new(EventType::TaskRecovered, EventStatus::Warn)
+                    .actor("system")
+                    .target(task.target.clone().unwrap_or_else(|| task.task_type.clone()))
+                    .detail(format!(
+                        "task_id={} task_type={} status=stale_recovered",
+                        task.task_id, task.task_type
+                    ));
+                if let Some(req_id) = task.request_id {
+                    ev = ev.request_id(req_id);
+                }
+                dispatcher.dispatch_and_persist(ev).await;
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(target: "tasks", %err, "failed startup stale task recovery check");
+        }
+    }
+
+    let _retention_handle = settings.audit_retention_days.filter(|&d| d > 0).map(|days| {
+        let audit_bg = audit.clone();
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+            // Skip immediate first tick since startup retention already ran above.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let Err(err) = audit_bg.enforce_retention(days).await {
+                    tracing::warn!(
+                        target: "audit",
+                        %err,
+                        retention_days = days,
+                        "periodic audit retention sweep failed"
+                    );
+                }
+            }
+        });
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        AbortOnDrop(handle.abort_handle())
+    });
 
     let state = pipeline::app_state_from_settings(settings)?
         .with_query_log(audit.query_sink().clone())

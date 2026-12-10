@@ -685,6 +685,55 @@ export function buildPbidsDocument(options: {
   )
 }
 
+/**
+ * Generates an Excel / Power BI Power Query M script (`.pq`) targeting
+ * `POST /semantic/query` cleanly without embedding plaintext credentials.
+ */
+export function buildPowerQueryMDocument(options: {
+  serverUrl: string
+  catalog?: string
+  cube: string
+  rows?: PivotFieldRef[]
+  columns?: PivotFieldRef[]
+  values?: string[]
+  filters?: PivotFilterSpec[]
+  limit?: number
+}): string {
+  const base = options.serverUrl.trim().replace(/\/+$/, '') || 'http://127.0.0.1:8081'
+  const url = `${base}/semantic/query`
+  const catalog = options.catalog?.trim() || 'FoodMart'
+  const cube = options.cube.trim() || 'Sales'
+  const dims = [...(options.rows ?? []), ...(options.columns ?? [])]
+  const measures = (options.values && options.values.length > 0 ? options.values : ['Unit Sales'])
+  const payload = {
+    catalog,
+    cube,
+    measures,
+    dimensions: dims.map((d) => ({
+      dimension: d.dimension,
+      ...(d.hierarchy ? { hierarchy: d.hierarchy } : {}),
+      level: d.level,
+    })),
+    filters: (options.filters ?? []).map((f) => ({ member: f.member })),
+    format: 'json',
+    ...(options.limit ? { limit: options.limit } : {}),
+  }
+  const escapedJson = JSON.stringify(payload).replace(/"/g, '""')
+  return `let
+    Url = "${url}",
+    Body = Text.ToBinary("${escapedJson}"),
+    Source = Json.Document(Web.Contents(Url, [
+        Headers = [#"Content-Type" = "application/json"],
+        Content = Body
+    ])),
+    Columns = Source[columns],
+    ColumnNames = List.Transform(Columns, each [name]),
+    Rows = Source[rows],
+    TableResult = Table.FromRows(Rows, ColumnNames)
+in
+    TableResult`
+}
+
 function escapeXml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')

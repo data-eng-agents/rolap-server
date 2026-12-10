@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
-import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check, Wand2 } from '@lucide/vue'
+import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check, Wand2, Download, FileSpreadsheet, Code2 } from '@lucide/vue'
 import Select from '@/components/ui/select.vue'
 import Button from '@/components/ui/button.vue'
 import DiscoverPanel from '@/components/xmla/DiscoverPanel.vue'
@@ -9,6 +9,7 @@ import { useSchemaStore } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import { invoke } from '@/lib/tauri'
 import { emitWorkspaceEvent } from '@/lib/events'
+import { buildOdcDocument, buildPbidsDocument, buildPowerQueryMDocument } from '@/lib/pivotMatrix'
 
 type Tab = 'discover' | 'schema' | 'graph' | 'connections'
 
@@ -127,6 +128,53 @@ async function copySnippet(key: string, text: string, target: string) {
       { source: 'xmla' },
     )
   }
+}
+
+function triggerFileDownload(data: string, mime: string, filename: string) {
+  const blob = new Blob([data], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function downloadXmlaOdc() {
+  const cube = activeCubeSample.value?.cube || 'Sales'
+  const odc = buildOdcDocument({
+    serverUrl: serverUrl.value,
+    catalog: 'FoodMart',
+    cube,
+    title: `FoodMart - ${cube}`,
+  })
+  triggerFileDownload(odc, 'text/x-ms-odc', `${cube.toLowerCase()}.odc`)
+  emitWorkspaceEvent('pivot:exported', { cube, format: 'odc' }, { source: 'xmla' })
+}
+
+function downloadXmlaPbids() {
+  const cube = activeCubeSample.value?.cube || 'Sales'
+  const pbids = buildPbidsDocument({
+    host: serverHost.value,
+    port: 5433,
+    catalog: 'FoodMart',
+    mode: 'DirectQuery',
+  })
+  triggerFileDownload(pbids, 'application/json;charset=utf-8', 'foodmart-pgwire.pbids')
+  emitWorkspaceEvent('pivot:exported', { cube, format: 'pbids' }, { source: 'xmla' })
+}
+
+function downloadXmlaPq() {
+  const cube = activeCubeSample.value?.cube || 'Sales'
+  const measure = activeCubeSample.value?.measure || 'Unit Sales'
+  const pq = buildPowerQueryMDocument({
+    serverUrl: serverUrl.value,
+    catalog: 'FoodMart',
+    cube,
+    values: [measure],
+  })
+  triggerFileDownload(pq, 'text/plain;charset=utf-8', `${cube.toLowerCase()}-query.pq`)
+  emitWorkspaceEvent('pivot:exported', { cube, format: 'pq' }, { source: 'xmla' })
 }
 
 watch(
@@ -308,6 +356,53 @@ onMounted(async () => {
         </div>
 
         <pre class="rounded-md border bg-muted/50 p-3 text-xs font-mono overflow-x-auto text-foreground">{{ pgWireEnvCmd }}</pre>
+      </div>
+
+      <div class="lg:col-span-2 rounded-lg border bg-card p-5 space-y-3" data-testid="bi-onboarding-downloads">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-semibold">BI Client Onboarding Downloads (.odc · .pbids · .pq)</h2>
+            <p class="text-xs text-muted-foreground">
+              Zero-secret connection files bound to <code class="font-mono">{{ serverUrl }}</code> and cube
+              <code class="font-mono">{{ activeCubeSample?.cube || 'Sales' }}</code>.
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 gap-1.5 px-2.5 text-xs"
+              data-testid="xmla-download-odc"
+              @click="downloadXmlaOdc"
+            >
+              <FileSpreadsheet class="h-3.5 w-3.5 text-success" />
+              <Download class="h-3 w-3" />
+              Excel .odc
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 gap-1.5 px-2.5 text-xs"
+              data-testid="xmla-download-pbids"
+              @click="downloadXmlaPbids"
+            >
+              <Database class="h-3.5 w-3.5 text-primary" />
+              <Download class="h-3 w-3" />
+              Power BI .pbids
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 gap-1.5 px-2.5 text-xs"
+              data-testid="xmla-download-pq"
+              @click="downloadXmlaPq"
+            >
+              <Code2 class="h-3.5 w-3.5 text-primary" />
+              <Download class="h-3 w-3" />
+              Power Query .pq
+            </Button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

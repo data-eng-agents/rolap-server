@@ -9,8 +9,55 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::State;
 
-use super::{cmd_err, control_delete, control_get, control_post, with_query};
+use super::query_log::{filter_pairs, QueryHistoryFilter};
+use super::{cmd_err, control_delete, control_get, control_get_text, control_post, with_query};
 use crate::AppState;
+
+/// Filter payload for `GET /tasks`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskListFilter {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "task_type")]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default, alias = "page_size")]
+    pub page_size: Option<usize>,
+}
+
+/// Payload for `GET /logs/queries/export` & `GET /logs/events/export`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportFormatOptions {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+fn task_filter_pairs(filter: &TaskListFilter) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    if let Some(status) = filter.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push(("status".to_string(), status.to_string()));
+    }
+    if let Some(tt) = filter
+        .task_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        pairs.push(("task_type".to_string(), tt.to_string()));
+    }
+    if let Some(page) = filter.page {
+        pairs.push(("page".to_string(), page.to_string()));
+    }
+    if let Some(ps) = filter.page_size {
+        pairs.push(("page_size".to_string(), ps.to_string()));
+    }
+    pairs
+}
 
 /// Filter payload for `GET /logs/events`.
 #[derive(Debug, Default, Deserialize)]
@@ -223,6 +270,140 @@ pub async fn list_pivot_reports(state: State<'_, AppState>) -> Result<Value, Str
     control_get(&state, "/pivot/reports").await
 }
 
+/// List durable background operational tasks (`GET /tasks`).
+#[tauri::command]
+pub async fn list_tasks(
+    state: State<'_, AppState>,
+    filter: Option<TaskListFilter>,
+) -> Result<Value, String> {
+    let pairs = task_filter_pairs(&filter.unwrap_or_default());
+    let path = with_query("/tasks", &pairs);
+    control_get(&state, &path).await
+}
+
+/// Cancel an active durable task (`POST /tasks/{task_id}/cancel`).
+#[tauri::command]
+pub async fn cancel_task(
+    state: State<'_, AppState>,
+    task_id: String,
+    reason: Option<String>,
+) -> Result<Value, String> {
+    let uuid = normalize_uuid(&task_id).map_err(|e| cmd_err("cancel_task", e))?;
+    let path = format!("/tasks/{uuid}/cancel");
+    let payload = json!({
+        "reason": reason.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    });
+    control_post(&state, &path, payload).await
+}
+
+fn normalize_export_format(raw: Option<&str>) -> Result<&'static str, String> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("csv") => Ok("csv"),
+        Some("jsonl") | Some("ndjson") => Ok("jsonl"),
+        Some(other) => Err(format!(
+            "unsupported export format '{other}'; expected 'csv' or 'jsonl'"
+        )),
+    }
+}
+
+/// Export filtered `query_log` rows as CSV or JSONL via `GET /logs/queries/export`.
+#[tauri::command]
+pub async fn export_query_logs(
+    state: State<'_, AppState>,
+    filter: QueryHistoryFilter,
+    options: Option<ExportFormatOptions>,
+) -> Result<Value, String> {
+    let opts = options.unwrap_or_default();
+    let format = normalize_export_format(opts.format.as_deref())
+        .map_err(|e| cmd_err("export_query_logs", e))?;
+    let mut pairs = filter_pairs(&filter);
+    pairs.push(("format".to_string(), format.to_string()));
+    if let Some(limit) = opts.limit {
+        pairs.push(("limit".to_string(), limit.to_string()));
+    }
+    let path = with_query("/logs/queries/export", &pairs);
+    let (content_type, content) = control_get_text(&state, &path).await?;
+    Ok(json!({
+        "filename": format!("rolap-query-log.{format}"),
+        "contentType": content_type,
+        "content": content,
+    }))
+}
+
+/// Export filtered `system_events` rows as CSV or JSONL via `GET /logs/events/export`.
+#[tauri::command]
+pub async fn export_system_events(
+    state: State<'_, AppState>,
+    filter: EventHistoryFilter,
+    options: Option<ExportFormatOptions>,
+) -> Result<Value, String> {
+    let opts = options.unwrap_or_default();
+    let format = normalize_export_format(opts.format.as_deref())
+        .map_err(|e| cmd_err("export_system_events", e))?;
+    let mut pairs = event_filter_pairs(&filter).map_err(|e| cmd_err("export_system_events", e))?;
+    pairs.push(("format".to_string(), format.to_string()));
+    if let Some(limit) = opts.limit {
+        pairs.push(("limit".to_string(), limit.to_string()));
+    }
+    let path = with_query("/logs/events/export", &pairs);
+    let (content_type, content) = control_get_text(&state, &path).await?;
+    Ok(json!({
+        "filename": format!("rolap-system-events.{format}"),
+        "contentType": content_type,
+        "content": content,
+    }))
+}
+
+/// Inspect Iceberg / DuckDB lakehouse tables (`GET /lakehouse/iceberg/tables`).
+#[tauri::command]
+pub async fn list_iceberg_tables(
+    state: State<'_, AppState>,
+    datasource: Option<String>,
+) -> Result<Value, String> {
+    let mut pairs = Vec::new();
+    if let Some(ds) = datasource.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push(("datasource".to_string(), ds.to_string()));
+    }
+    let path = with_query("/lakehouse/iceberg/tables", &pairs);
+    control_get(&state, &path).await
+}
+
+/// Inspect Iceberg snapshots for a table (`GET /lakehouse/iceberg/snapshots`).
+#[tauri::command]
+pub async fn list_iceberg_snapshots(
+    state: State<'_, AppState>,
+    datasource: Option<String>,
+    table: String,
+) -> Result<Value, String> {
+    let trimmed = table.trim();
+    if trimmed.is_empty() {
+        return Err(cmd_err(
+            "list_iceberg_snapshots",
+            "table reference must not be empty",
+        ));
+    }
+    let mut pairs = vec![("table".to_string(), trimmed.to_string())];
+    if let Some(ds) = datasource.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push(("datasource".to_string(), ds.to_string()));
+    }
+    let path = with_query("/lakehouse/iceberg/snapshots", &pairs);
+    control_get(&state, &path).await
+}
+
+/// Preview (dry_run=true) or execute (dry_run=false, confirm=true) guarded Iceberg maintenance.
+#[tauri::command]
+pub async fn run_iceberg_maintenance(
+    state: State<'_, AppState>,
+    payload: Value,
+) -> Result<Value, String> {
+    control_post(&state, "/lakehouse/iceberg/maintenance", payload).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +470,27 @@ mod tests {
             all: true,
         })
         .is_err());
+    }
+
+    #[test]
+    fn task_filter_pairs_and_export_format_validation() {
+        let pairs = task_filter_pairs(&TaskListFilter {
+            status: Some(" running ".into()),
+            task_type: Some("iceberg_compact_data_files".into()),
+            page: Some(0),
+            page_size: Some(20),
+        });
+        assert_eq!(
+            pairs,
+            vec![
+                ("status".to_string(), "running".to_string()),
+                ("task_type".to_string(), "iceberg_compact_data_files".to_string()),
+                ("page".to_string(), "0".to_string()),
+                ("page_size".to_string(), "20".to_string()),
+            ]
+        );
+        assert_eq!(normalize_export_format(None).unwrap(), "csv");
+        assert_eq!(normalize_export_format(Some(" JSONL ")).unwrap(), "jsonl");
+        assert!(normalize_export_format(Some("xlsx")).is_err());
     }
 }

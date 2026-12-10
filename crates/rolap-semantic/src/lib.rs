@@ -8,6 +8,8 @@
 //! that file is illustrative of the target surface, and these types must
 //! deserialize exactly its shape (see `PLAN.md` Step 1.2).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub mod rbac;
@@ -133,12 +135,37 @@ pub struct Hierarchy {
     pub levels: Vec<Level>,
 }
 
-/// How a dimension table joins to the fact table.
+/// How a dimension table joins to the fact table (or to `parent_dimension`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Join {
     pub fact_column: String,
     pub dim_column: String,
     pub relationship: Relationship,
+}
+
+/// Bridge-table specification for many-to-many (M2M) dimension relationships.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeJoin {
+    pub bridge_table: String,
+    pub fact_column: String,
+    pub bridge_fact_column: String,
+    pub bridge_dim_column: String,
+    pub dim_column: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_column: Option<String>,
+}
+
+/// Declarative aggregate table / materialized view routing target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateTable {
+    pub name: String,
+    pub table: String,
+    #[serde(default)]
+    pub grain_dimensions: Vec<String>,
+    #[serde(default)]
+    pub measures: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub measure_columns: BTreeMap<String, String>,
 }
 
 /// The caption of a dimension's `(All)` member: `All Products`, `All Times`.
@@ -166,6 +193,13 @@ pub struct Dimension {
     pub datasource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join: Option<Join>,
+    /// Optional parent dimension name for multi-hop snowflake hierarchies
+    /// (child joins onto `parent_dimension.effective_table()` rather than `fact_table`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_dimension: Option<String>,
+    /// Optional bridge-table definition for many-to-many (M2M) dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeJoin>,
     #[serde(default)]
     pub hierarchies: Vec<Hierarchy>,
     /// Marks this dimension as the cube's calendar dimension for
@@ -193,7 +227,11 @@ impl Dimension {
     /// True when the dimension lives directly on the cube's fact table and
     /// requires no separate SQL join.
     pub fn is_degenerate(&self, fact_table: &str) -> bool {
-        self.join.is_none() || self.effective_table(fact_table) == fact_table.trim()
+        if self.bridge.is_some() {
+            return false;
+        }
+        (self.join.is_none() && self.parent_dimension.is_none())
+            || self.effective_table(fact_table) == fact_table.trim()
     }
 
     /// The levels of one hierarchy, or of the dimension's only hierarchy
@@ -341,6 +379,13 @@ pub struct Cube {
     pub dimensions: Vec<Dimension>,
     #[serde(default)]
     pub roles: Vec<Role>,
+    /// Emit ClickHouse `FINAL` modifier on `fact_table` scans (e.g.
+    /// `ReplacingMergeTree` / `CollapsingMergeTree` deduplication).
+    #[serde(default)]
+    pub final_required: bool,
+    /// Pre-aggregated tables / materialized views eligible for automatic query routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aggregate_tables: Vec<AggregateTable>,
 }
 
 /// Top-level schema file shape: `cube:` mapping (one cube per file in
@@ -682,8 +727,8 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
             ));
         }
         let dim_table = d.effective_table(&cube.fact_table);
-        match &d.join {
-            Some(j) => {
+        match (&d.join, &d.bridge) {
+            (Some(j), _) => {
                 if j.fact_column.trim().is_empty() || j.dim_column.trim().is_empty() {
                     errors.push(ValidationError::new(
                         "required-join-columns",
@@ -692,7 +737,38 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
                     ));
                 }
             }
-            None => {
+            (None, Some(b)) => {
+                if b.bridge_table.trim().is_empty()
+                    || b.fact_column.trim().is_empty()
+                    || b.bridge_fact_column.trim().is_empty()
+                    || b.bridge_dim_column.trim().is_empty()
+                    || b.dim_column.trim().is_empty()
+                {
+                    errors.push(ValidationError::new(
+                        "invalid-bridge-join",
+                        dw.clone(),
+                        "bridge join must declare bridge_table, fact_column, bridge_fact_column, bridge_dim_column, and dim_column",
+                    ));
+                }
+                if let Some(w) = b.weight_column.as_deref() {
+                    let wt = w.trim();
+                    if wt.is_empty() || !is_safe_column_ident(wt) {
+                        errors.push(ValidationError::new(
+                            "invalid-bridge-join",
+                            dw.clone(),
+                            format!("invalid bridge weight_column '{w}': expected safe SQL identifier"),
+                        ));
+                    }
+                }
+                if dim_table == cube.fact_table.trim() {
+                    errors.push(ValidationError::new(
+                        "invalid-bridge-join",
+                        dw.clone(),
+                        "bridge dimension must declare its own dimension table",
+                    ));
+                }
+            }
+            (None, None) => {
                 if !dim_table.is_empty() && dim_table != cube.fact_table.trim() {
                     errors.push(ValidationError::new(
                         "required-join-columns",
@@ -702,6 +778,56 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
                             dim_table, cube.fact_table
                         ),
                     ));
+                }
+            }
+        }
+        if let Some(b) = &d.bridge {
+            if d.join.is_some()
+                && (b.bridge_table.trim().is_empty()
+                    || b.fact_column.trim().is_empty()
+                    || b.bridge_fact_column.trim().is_empty()
+                    || b.bridge_dim_column.trim().is_empty()
+                    || b.dim_column.trim().is_empty())
+            {
+                errors.push(ValidationError::new(
+                    "invalid-bridge-join",
+                    dw.clone(),
+                    "bridge join must declare bridge_table, fact_column, bridge_fact_column, bridge_dim_column, and dim_column",
+                ));
+            }
+        }
+        if let Some(parent_name) = d.parent_dimension.as_deref() {
+            let ptrimmed = parent_name.trim();
+            if ptrimmed.is_empty() || cube.dimension(ptrimmed).is_none() {
+                errors.push(ValidationError::new(
+                    "unknown-parent-dimension",
+                    dw.clone(),
+                    format!(
+                        "parent_dimension '{parent_name}' names no dimension on cube '{}'",
+                        cube.name
+                    ),
+                ));
+            } else {
+                // Detect cycles in parent_dimension chain.
+                let mut visited = std::collections::HashSet::new();
+                visited.insert(d.name.as_str());
+                let mut cursor = Some(ptrimmed);
+                while let Some(cur_name) = cursor {
+                    if !visited.insert(cur_name) {
+                        errors.push(ValidationError::new(
+                            "cyclic-parent-dimension",
+                            dw.clone(),
+                            format!(
+                                "dimension '{}' has cyclic parent_dimension chain through '{cur_name}'",
+                                d.name
+                            ),
+                        ));
+                        break;
+                    }
+                    cursor = cube
+                        .dimension(cur_name)
+                        .and_then(|pd| pd.parent_dimension.as_deref())
+                        .map(str::trim);
                 }
             }
         }
@@ -761,6 +887,59 @@ pub fn validate_cube(cube: &Cube) -> Vec<ValidationError> {
                     &r.name,
                     &rs.dimension,
                     &rs.predicate,
+                ));
+            }
+        }
+    }
+
+    for agg in &cube.aggregate_tables {
+        let aw = at(&format!("aggregate_table '{}'", agg.name));
+        if agg.name.trim().is_empty() || agg.table.trim().is_empty() {
+            errors.push(ValidationError::new(
+                "invalid-aggregate-table",
+                aw.clone(),
+                "aggregate_table must declare non-empty name and table",
+            ));
+        }
+        for g in &agg.grain_dimensions {
+            let trimmed = g.trim();
+            let (dim_name, opt_lvl) = match trimmed.split_once('.') {
+                Some((d, l)) => (d.trim(), Some(l.trim())),
+                None => (trimmed, None),
+            };
+            match cube.dimension(dim_name) {
+                None => errors.push(ValidationError::new(
+                    "invalid-aggregate-table",
+                    aw.clone(),
+                    format!("grain_dimensions entry '{g}' names no dimension on cube '{}'", cube.name),
+                )),
+                Some(dim) => {
+                    if let Some(lvl) = opt_lvl {
+                        let has_level = dim
+                            .hierarchies
+                            .iter()
+                            .flat_map(|h| h.levels.iter())
+                            .any(|l| l.name == lvl);
+                        if !has_level {
+                            errors.push(ValidationError::new(
+                                "invalid-aggregate-table",
+                                aw.clone(),
+                                format!(
+                                    "grain_dimensions entry '{g}' names no level '{lvl}' on dimension '{}'",
+                                    dim.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for m_name in &agg.measures {
+            if cube.measure(m_name.trim()).is_none() {
+                errors.push(ValidationError::new(
+                    "invalid-aggregate-table",
+                    aw.clone(),
+                    format!("aggregate_table measure '{m_name}' names no measure on cube '{}'", cube.name),
                 ));
             }
         }
@@ -885,6 +1064,8 @@ mod tests {
                         },
                     ],
                 }],
+                parent_dimension: None,
+                bridge: None,
                 is_calendar: false,
                 py_day_column: None,
             }],
@@ -896,6 +1077,8 @@ mod tests {
                     predicate: "true".to_string(),
                 }),
             }],
+            final_required: false,
+            aggregate_tables: Vec::new(),
         }
     }
 
@@ -1146,5 +1329,90 @@ cube:
                 .any(|e| e.rule == "semi-additive-order-by-requires-semi-additive"),
             "{errs2:?}"
         );
+    }
+
+    #[test]
+    fn snowflake_bridge_final_and_aggregate_tables_validate() {
+        let yaml = r#"
+cube:
+  name: EnterpriseSales
+  datasource: clickhouse_prod
+  fact_table: dw.fact_orders
+  grain: order line
+  final_required: true
+  measures:
+    - name: Net Revenue
+      column: net_revenue
+      aggregation: sum
+  dimensions:
+    - name: Category
+      table: dw.dim_category
+      join:
+        fact_column: category_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Category
+          levels:
+            - name: Category Name
+              column: category_name
+    - name: SubCategory
+      table: dw.dim_subcategory
+      parent_dimension: Category
+      join:
+        fact_column: category_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: SubCategory
+          levels:
+            - name: SubCategory Name
+              column: subcategory_name
+    - name: Segment
+      table: dw.dim_segment
+      bridge:
+        bridge_table: dw.bridge_order_segment
+        fact_column: order_id
+        bridge_fact_column: order_id
+        bridge_dim_column: segment_id
+        dim_column: id
+        weight_column: alloc_weight
+      hierarchies:
+        - name: Segment
+          levels:
+            - name: Segment Name
+              column: segment_name
+  aggregate_tables:
+    - name: mv_monthly_category
+      table: dw.mv_category_sales
+      grain_dimensions:
+        - Category.Category Name
+      measures:
+        - Net Revenue
+"#;
+        let model = SemanticModel::load_str(yaml, "enterprise.yaml").expect("valid enterprise cube");
+        let cube = model.cube("EnterpriseSales").unwrap();
+        assert!(cube.final_required);
+        assert_eq!(cube.aggregate_tables.len(), 1);
+        assert_eq!(
+            cube.dimension("SubCategory")
+                .unwrap()
+                .parent_dimension
+                .as_deref(),
+            Some("Category")
+        );
+        assert!(!cube
+            .dimension("Segment")
+            .unwrap()
+            .is_degenerate(&cube.fact_table));
+
+        // Cycle detection for parent_dimension + unknown MV measure
+        let mut bad = cube.clone();
+        bad.dimensions[0].parent_dimension = Some("SubCategory".to_string());
+        bad.aggregate_tables[0].measures.push("Missing".to_string());
+        let errs = validate_cube(&bad);
+        let rules: Vec<&str> = errs.iter().map(|e| e.rule).collect();
+        assert!(rules.contains(&"cyclic-parent-dimension"), "{rules:?}");
+        assert!(rules.contains(&"invalid-aggregate-table"), "{rules:?}");
     }
 }

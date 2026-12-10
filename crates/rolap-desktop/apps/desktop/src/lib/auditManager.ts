@@ -151,6 +151,13 @@ export const EVENT_TYPE_OPTIONS: ReadonlyArray<{
   { value: 'sql_view_imported', label: 'SQL view imported' },
   { value: 'mcp_tool_called', label: 'MCP tool called' },
   { value: 'pg_wire_query_executed', label: 'PG-Wire query executed' },
+  { value: 'lakehouse_maintenance', label: 'Lakehouse maintenance' },
+  { value: 'connection_probed', label: 'Connection probed' },
+  { value: 'task_queued', label: 'Task queued' },
+  { value: 'task_completed', label: 'Task completed' },
+  { value: 'task_failed', label: 'Task failed' },
+  { value: 'task_cancelled', label: 'Task cancelled' },
+  { value: 'task_recovered', label: 'Task recovered' },
   { value: 'audit_purged', label: 'Audit purged' },
 ]
 

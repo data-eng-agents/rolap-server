@@ -16,6 +16,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
+use super::tasks::{
+    DurableTask, DurableTaskSink, InMemoryTaskSink, TaskFilter, TaskPage, TaskStatus,
+};
 use super::{tag_sql_with_request_id, Error, NoopSink, QueryFilter, QueryLogEntry, QueryLogSink, QueryPage};
 
 /// Taxonomy of operational events persisted to `system_events`.
@@ -38,6 +41,11 @@ pub enum EventType {
     PgWireQueryExecuted,
     LakehouseMaintenance,
     ConnectionProbed,
+    TaskQueued,
+    TaskCompleted,
+    TaskFailed,
+    TaskCancelled,
+    TaskRecovered,
     Custom(String),
 }
 
@@ -61,6 +69,11 @@ impl EventType {
             EventType::PgWireQueryExecuted => "pg_wire_query_executed",
             EventType::LakehouseMaintenance => "lakehouse_maintenance",
             EventType::ConnectionProbed => "connection_probed",
+            EventType::TaskQueued => "task_queued",
+            EventType::TaskCompleted => "task_completed",
+            EventType::TaskFailed => "task_failed",
+            EventType::TaskCancelled => "task_cancelled",
+            EventType::TaskRecovered => "task_recovered",
             EventType::Custom(s) => s.as_str(),
         }
     }
@@ -84,6 +97,11 @@ impl EventType {
             "pg_wire_query_executed" => EventType::PgWireQueryExecuted,
             "lakehouse_maintenance" => EventType::LakehouseMaintenance,
             "connection_probed" => EventType::ConnectionProbed,
+            "task_queued" => EventType::TaskQueued,
+            "task_completed" => EventType::TaskCompleted,
+            "task_failed" => EventType::TaskFailed,
+            "task_cancelled" => EventType::TaskCancelled,
+            "task_recovered" => EventType::TaskRecovered,
             other => EventType::Custom(other.to_string()),
         }
     }
@@ -267,6 +285,7 @@ impl EventLogSink for NoopEventSink {
 pub struct CentralAuditManager {
     query_sink: Arc<dyn QueryLogSink>,
     event_sink: Arc<dyn EventLogSink>,
+    task_sink: Arc<dyn DurableTaskSink>,
     sql_tagging_enabled: bool,
 }
 
@@ -278,12 +297,18 @@ impl CentralAuditManager {
         Self {
             query_sink,
             event_sink,
+            task_sink: Arc::new(InMemoryTaskSink::new()),
             sql_tagging_enabled: false,
         }
     }
 
     pub fn noop() -> Self {
         Self::new(Arc::new(NoopSink), Arc::new(NoopEventSink))
+    }
+
+    pub fn with_task_sink(mut self, task_sink: Arc<dyn DurableTaskSink>) -> Self {
+        self.task_sink = task_sink;
+        self
     }
 
     pub fn with_sql_tagging(mut self, enabled: bool) -> Self {
@@ -297,6 +322,10 @@ impl CentralAuditManager {
 
     pub fn event_sink(&self) -> &Arc<dyn EventLogSink> {
         &self.event_sink
+    }
+
+    pub fn task_sink(&self) -> &Arc<dyn DurableTaskSink> {
+        &self.task_sink
     }
 
     pub fn sql_tagging_enabled(&self) -> bool {
@@ -385,6 +414,50 @@ impl CentralAuditManager {
             deleted_queries,
             deleted_events,
         })
+    }
+
+    pub async fn submit_task(&self, task: &DurableTask) -> Result<DurableTask, Error> {
+        self.task_sink.submit_task(task).await
+    }
+
+    pub async fn update_task(
+        &self,
+        task_id: Uuid,
+        status: TaskStatus,
+        progress_pct: u8,
+        checkpoint_json: Option<&str>,
+        error_message: Option<&str>,
+        lease_expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, Error> {
+        self.task_sink
+            .update_task(
+                task_id,
+                status,
+                progress_pct,
+                checkpoint_json,
+                error_message,
+                lease_expires_at,
+            )
+            .await
+    }
+
+    pub async fn get_task(&self, task_id: Uuid) -> Result<Option<DurableTask>, Error> {
+        self.task_sink.get_task(task_id).await
+    }
+
+    pub async fn list_tasks(&self, filter: &TaskFilter) -> Result<TaskPage, Error> {
+        self.task_sink.list_tasks(filter).await
+    }
+
+    pub async fn cancel_task(&self, task_id: Uuid, reason: Option<&str>) -> Result<bool, Error> {
+        self.task_sink.cancel_task(task_id, reason).await
+    }
+
+    pub async fn recover_stale_tasks(
+        &self,
+        now: Option<DateTime<Utc>>,
+    ) -> Result<Vec<DurableTask>, Error> {
+        self.task_sink.recover_stale_tasks(now).await
     }
 }
 

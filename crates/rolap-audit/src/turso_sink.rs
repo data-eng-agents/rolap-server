@@ -45,9 +45,9 @@ use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database};
 
 use super::{
-    AuditSummary, Error, EventFilter, EventLogSink, EventPage, EventStatus, EventType,
-    QueryFilter, QueryLogEntry, QueryLogSink, QueryPage, QueryStatus, SharedReportSink,
-    StoredPivotReport, SystemEvent,
+    AuditSummary, DurableTask, DurableTaskSink, Error, EventFilter, EventLogSink, EventPage,
+    EventStatus, EventType, QueryFilter, QueryLogEntry, QueryLogSink, QueryPage, QueryStatus,
+    SharedReportSink, StoredPivotReport, SystemEvent, TaskFilter, TaskPage, TaskStatus,
 };
 
 const SCHEMA: &str = r#"
@@ -92,6 +92,25 @@ const SCHEMA: &str = r#"
     );
     CREATE INDEX IF NOT EXISTS shared_reports_created_idx
         ON shared_reports (created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS durable_tasks (
+        task_id          TEXT PRIMARY KEY,
+        task_type        TEXT NOT NULL,
+        status           TEXT NOT NULL,
+        idempotency_key  TEXT,
+        request_id       TEXT,
+        actor            TEXT,
+        target           TEXT,
+        progress_pct     INTEGER NOT NULL DEFAULT 0,
+        checkpoint_json  TEXT,
+        error_message    TEXT,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL,
+        lease_expires_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS durable_tasks_status_idx
+        ON durable_tasks (status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS durable_tasks_idempotency_idx
+        ON durable_tasks (idempotency_key, status);
 "#;
 
 /// How long a busy database is waited on before giving up.
@@ -932,6 +951,309 @@ impl SharedReportSink for TursoSink {
     }
 }
 
+fn row_to_task(row: &turso::Row) -> DurableTask {
+    use turso::Value;
+
+    let text = |i: usize| -> Option<String> {
+        match row.get_value(i) {
+            Ok(Value::Text(s)) => Some(s),
+            Ok(Value::Integer(n)) => Some(n.to_string()),
+            Ok(Value::Real(f)) => Some(f.to_string()),
+            _ => None,
+        }
+    };
+    let ts = |i: usize| -> Option<DateTime<Utc>> {
+        text(i)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .map(|d| d.with_timezone(&Utc))
+    };
+    let progress = match row.get_value(7) {
+        Ok(Value::Integer(n)) => n.clamp(0, 100) as u8,
+        Ok(Value::Real(f)) => (f as i64).clamp(0, 100) as u8,
+        _ => 0,
+    };
+
+    DurableTask {
+        task_id: text(0)
+            .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+            .unwrap_or_else(uuid::Uuid::nil),
+        task_type: text(1).unwrap_or_default(),
+        status: text(2)
+            .and_then(|s| TaskStatus::parse(&s))
+            .unwrap_or(TaskStatus::Failed),
+        idempotency_key: text(3),
+        request_id: text(4).and_then(|s| uuid::Uuid::parse_str(&s).ok()),
+        actor: text(5),
+        target: text(6),
+        progress_pct: progress,
+        checkpoint_json: text(8),
+        error_message: text(9),
+        created_at: ts(10).unwrap_or_else(Utc::now),
+        updated_at: ts(11).unwrap_or_else(Utc::now),
+        lease_expires_at: ts(12),
+    }
+}
+
+#[async_trait]
+impl DurableTaskSink for TursoSink {
+    async fn submit_task(&self, task: &DurableTask) -> Result<DurableTask, Error> {
+        let conn = self.writer.lock().await;
+        if let Some(key) = task.idempotency_key.as_deref().filter(|k| !k.is_empty()) {
+            let mut existing = conn
+                .query(
+                    "SELECT task_id FROM durable_tasks \
+                     WHERE idempotency_key = ?1 AND status IN ('queued', 'running') LIMIT 1",
+                    (key.to_string(),),
+                )
+                .await
+                .map_err(|e| Error::Sink(format!("submit_task idempotency check: {e}")))?;
+            if let Some(row) = existing
+                .next()
+                .await
+                .map_err(|e| Error::Sink(format!("submit_task idempotency row: {e}")))?
+            {
+                let existing_id = match row.get_value(0) {
+                    Ok(turso::Value::Text(s)) => s,
+                    _ => "unknown".to_string(),
+                };
+                return Err(Error::Conflict(format!(
+                    "an active task ({existing_id}) already holds idempotency key '{key}'"
+                )));
+            }
+        }
+
+        conn.execute(
+            "INSERT INTO durable_tasks \
+                (task_id, task_type, status, idempotency_key, request_id, actor, target, \
+                 progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at) \
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            (
+                task.task_id.to_string(),
+                task.task_type.clone(),
+                task.status.as_str().to_string(),
+                task.idempotency_key.clone(),
+                task.request_id.map(|u| u.to_string()),
+                task.actor.clone(),
+                task.target.clone(),
+                i64::from(task.progress_pct.min(100)),
+                task.checkpoint_json.clone(),
+                task.error_message.clone(),
+                task.created_at.to_rfc3339(),
+                task.updated_at.to_rfc3339(),
+                task.lease_expires_at.map(|d| d.to_rfc3339()),
+            ),
+        )
+        .await
+        .map_err(|e| Error::Sink(format!("submit_task: {e}")))?;
+        Ok(task.clone())
+    }
+
+    async fn update_task(
+        &self,
+        task_id: uuid::Uuid,
+        status: TaskStatus,
+        progress_pct: u8,
+        checkpoint_json: Option<&str>,
+        error_message: Option<&str>,
+        lease_expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, Error> {
+        let conn = self.writer.lock().await;
+        let updated = conn
+            .execute(
+                "UPDATE durable_tasks \
+                 SET status = ?2, \
+                     progress_pct = ?3, \
+                     checkpoint_json = COALESCE(?4, checkpoint_json), \
+                     error_message = COALESCE(?5, error_message), \
+                     lease_expires_at = ?6, \
+                     updated_at = ?7 \
+                 WHERE task_id = ?1 AND (status IN ('queued', 'running') OR status = ?2)",
+                (
+                    task_id.to_string(),
+                    status.as_str().to_string(),
+                    i64::from(progress_pct.min(100)),
+                    checkpoint_json.map(ToString::to_string),
+                    error_message.map(ToString::to_string),
+                    lease_expires_at.map(|d| d.to_rfc3339()),
+                    Utc::now().to_rfc3339(),
+                ),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("update_task: {e}")))?;
+        Ok(updated > 0)
+    }
+
+    async fn get_task(&self, task_id: uuid::Uuid) -> Result<Option<DurableTask>, Error> {
+        let conn = self.checkout().await?;
+        let res = async {
+            let mut rows = conn
+                .query(
+                    "SELECT task_id, task_type, status, idempotency_key, request_id, actor, target, \
+                            progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at \
+                     FROM durable_tasks WHERE task_id = ?1 LIMIT 1",
+                    (task_id.to_string(),),
+                )
+                .await
+                .map_err(|e| Error::Sink(format!("get_task: {e}")))?;
+            match rows
+                .next()
+                .await
+                .map_err(|e| Error::Sink(format!("get_task row: {e}")))?
+            {
+                Some(row) => Ok(Some(row_to_task(&row))),
+                None => Ok(None),
+            }
+        }
+        .await;
+        self.checkin(conn).await;
+        res
+    }
+
+    async fn list_tasks(&self, filter: &TaskFilter) -> Result<TaskPage, Error> {
+        let conn = self.checkout().await?;
+        let res = async {
+            let status_str = filter
+                .status
+                .map(|s| s.as_str().to_string())
+                .unwrap_or_default();
+            let type_str = filter
+                .task_type
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let page_size = filter.page_size.max(1);
+            let offset = filter.page.saturating_mul(page_size);
+
+            let mut total_rows = conn
+                .query(
+                    "SELECT COUNT(*) FROM durable_tasks \
+                     WHERE (?1 = '' OR status = ?1) AND (?2 = '' OR task_type = ?2)",
+                    (status_str.clone(), type_str.clone()),
+                )
+                .await
+                .map_err(|e| Error::Sink(format!("count list_tasks: {e}")))?;
+            let total = match total_rows
+                .next()
+                .await
+                .map_err(|e| Error::Sink(format!("count task row: {e}")))?
+            {
+                Some(row) => row_usize(&row, 0),
+                None => 0,
+            };
+
+            let mut rows = conn
+                .query(
+                    "SELECT task_id, task_type, status, idempotency_key, request_id, actor, target, \
+                            progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at \
+                     FROM durable_tasks \
+                     WHERE (?1 = '' OR status = ?1) AND (?2 = '' OR task_type = ?2) \
+                     ORDER BY created_at DESC, task_id DESC LIMIT ?3 OFFSET ?4",
+                    (
+                        status_str,
+                        type_str,
+                        page_size as i64,
+                        offset as i64,
+                    ),
+                )
+                .await
+                .map_err(|e| Error::Sink(format!("list_tasks: {e}")))?;
+            let mut entries = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .await
+                .map_err(|e| Error::Sink(format!("task row: {e}")))?
+            {
+                entries.push(row_to_task(&row));
+            }
+            Ok(TaskPage {
+                entries,
+                total,
+                page: filter.page,
+                page_size,
+            })
+        }
+        .await;
+        self.checkin(conn).await;
+        res
+    }
+
+    async fn cancel_task(&self, task_id: uuid::Uuid, reason: Option<&str>) -> Result<bool, Error> {
+        let msg = reason
+            .unwrap_or("cancelled via control plane")
+            .to_string();
+        let conn = self.writer.lock().await;
+        let updated = conn
+            .execute(
+                "UPDATE durable_tasks \
+                 SET status = 'cancelled', \
+                     error_message = ?2, \
+                     lease_expires_at = NULL, \
+                     updated_at = ?3 \
+                 WHERE task_id = ?1 AND status IN ('queued', 'running')",
+                (task_id.to_string(), msg, Utc::now().to_rfc3339()),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("cancel_task: {e}")))?;
+        Ok(updated > 0)
+    }
+
+    async fn recover_stale_tasks(
+        &self,
+        now: Option<DateTime<Utc>>,
+    ) -> Result<Vec<DurableTask>, Error> {
+        let conn = self.writer.lock().await;
+        let cutoff = now.map(|d| d.to_rfc3339()).unwrap_or_default();
+        let mut stale_rows = conn
+            .query(
+                "SELECT task_id, task_type, status, idempotency_key, request_id, actor, target, \
+                        progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at \
+                 FROM durable_tasks \
+                 WHERE status IN ('queued', 'running') \
+                   AND (?1 = '' OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?1))",
+                (cutoff.clone(),),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("select stale tasks: {e}")))?;
+        let mut recovered = Vec::new();
+        while let Some(row) = stale_rows
+            .next()
+            .await
+            .map_err(|e| Error::Sink(format!("stale task row: {e}")))?
+        {
+            recovered.push(row_to_task(&row));
+        }
+        drop(stale_rows);
+
+        if recovered.is_empty() {
+            return Ok(recovered);
+        }
+
+        let ts = Utc::now();
+        let msg = "recovered after server restart or lease expiration".to_string();
+        conn.execute(
+            "UPDATE durable_tasks \
+             SET status = 'stale_recovered', \
+                 error_message = ?2, \
+                 lease_expires_at = NULL, \
+                 updated_at = ?3 \
+             WHERE status IN ('queued', 'running') \
+               AND (?1 = '' OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?1))",
+            (cutoff, msg.clone(), ts.to_rfc3339()),
+        )
+        .await
+        .map_err(|e| Error::Sink(format!("recover_stale_tasks update: {e}")))?;
+
+        for t in &mut recovered {
+            t.status = TaskStatus::StaleRecovered;
+            t.error_message = Some(msg.clone());
+            t.lease_expires_at = None;
+            t.updated_at = ts;
+        }
+        Ok(recovered)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1417,6 +1739,70 @@ mod tests {
             let listed = reopened.list_reports().await.expect("list_reports");
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].id, report_id);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn durable_tasks_persist_enforce_idempotency_and_recover_stale_on_reopen() {
+        let dir = scratch("durable-tasks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = format!("{dir}/audit.db");
+
+        let mut running = DurableTask::new("iceberg_compact_data_files")
+            .idempotency_key("iceberg:lake:sales.orders:compact_data_files")
+            .actor("admin")
+            .target("lake:sales.orders");
+        running.status = TaskStatus::Running;
+        let running_id = running.task_id;
+
+        {
+            let sink = TursoSink::open(&db_file).await.expect("open");
+            sink.submit_task(&running).await.expect("submit_task");
+
+            let dup = DurableTask::new("iceberg_compact_data_files")
+                .idempotency_key("iceberg:lake:sales.orders:compact_data_files");
+            let conflict = sink.submit_task(&dup).await.expect_err("conflict");
+            assert!(matches!(conflict, Error::Conflict(_)));
+
+            let loaded = sink
+                .get_task(running_id)
+                .await
+                .expect("get_task")
+                .expect("present");
+            assert_eq!(loaded.status, TaskStatus::Running);
+        }
+
+        // Simulate crash + process restart: reopen DB and recover in-flight tasks.
+        {
+            let reopened = TursoSink::open(&db_file).await.expect("reopen");
+            let recovered = reopened
+                .recover_stale_tasks(None)
+                .await
+                .expect("recover_stale_tasks");
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].task_id, running_id);
+            assert_eq!(recovered[0].status, TaskStatus::StaleRecovered);
+
+            let page = reopened
+                .list_tasks(&TaskFilter {
+                    status: Some(TaskStatus::StaleRecovered),
+                    page_size: 20,
+                    ..Default::default()
+                })
+                .await
+                .expect("list_tasks");
+            assert_eq!(page.total, 1);
+
+            // Idempotency key can now be reused for a clean retry.
+            let retry = DurableTask::new("iceberg_compact_data_files")
+                .idempotency_key("iceberg:lake:sales.orders:compact_data_files");
+            reopened.submit_task(&retry).await.expect("retry succeeds");
+            assert!(reopened
+                .cancel_task(retry.task_id, Some("operator cancelled"))
+                .await
+                .expect("cancel succeeds"));
         }
 
         let _ = std::fs::remove_dir_all(&dir);

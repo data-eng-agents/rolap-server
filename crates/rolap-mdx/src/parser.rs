@@ -223,35 +223,65 @@ fn cmp_op_p() -> impl Parser<'static, ParserInput, &'static str, ParserExtra> + 
         .or(kw(TokenKind::Gt).to(">"))
 }
 
-/// Arithmetic operator for `WITH MEMBER` expressions (`+`, `-`, `*`, `/`).
-fn arith_op_p() -> impl Parser<'static, ParserInput, &'static str, ParserExtra> + Clone {
-    kw(TokenKind::Plus)
-        .to("+")
-        .or(kw(TokenKind::Minus).to("-"))
-        .or(kw(TokenKind::Star).to("*"))
-        .or(kw(TokenKind::Slash).to("/"))
-}
-
-/// WITH MEMBER right-hand side: `member (op member)*`, reconstructed
-/// canonically. Full expression grammar is later work; the corpus only
-/// needs binary arithmetic over member refs.
+/// WITH MEMBER right-hand side: arithmetic, literals, parentheses, and
+/// analytical function calls (`YTD`, `QTD`, `MTD`, `ParallelPeriod`, `PctOfTotal`),
+/// reconstructed canonically.
 fn with_expr_p() -> impl Parser<'static, ParserInput, String, ParserExtra> + Clone {
-    member_ref()
-        .then(
-            (arith_op_p().then(member_ref()))
-                .repeated()
-                .collect::<Vec<_>>(),
-        )
-        .map(|(first, rest)| {
-            let mut out = first.unique_name;
-            for (op, m) in rest {
-                out.push(' ');
-                out.push_str(op);
-                out.push(' ');
-                out.push_str(&m.unique_name);
-            }
-            out
-        })
+    recursive(|expr| {
+        let num = any::<ParserInput, ParserExtra>().filter_map(|t: Token| match t.kind {
+            TokenKind::Integer(i) => Some(i.to_string()),
+            TokenKind::Float(f) => Some(f.to_string()),
+            _ => None,
+        });
+        let call = ident_any()
+            .then_ignore(kw(TokenKind::LParen))
+            .then(
+                expr.clone()
+                    .separated_by(kw(TokenKind::Comma))
+                    .collect::<Vec<_>>(),
+            )
+            .then_ignore(kw(TokenKind::RParen))
+            .map(|(name, args)| format!("{name}({})", args.join(", ")));
+        let atom = call
+            .or(member_ref().map(|m| m.unique_name))
+            .or(num)
+            .or(string_lit().map(|s| format!("'{s}'")))
+            .or(kw(TokenKind::LParen)
+                .ignore_then(expr)
+                .then_ignore(kw(TokenKind::RParen))
+                .map(|inner| format!("({inner})")));
+        let factor = kw(TokenKind::Minus)
+            .or_not()
+            .then(atom)
+            .map(|(neg, s)| if neg.is_some() { format!("-{s}") } else { s });
+        let mul_op = kw(TokenKind::Star).to("*").or(kw(TokenKind::Slash).to("/"));
+        let term = factor
+            .clone()
+            .then(mul_op.then(factor).repeated().collect::<Vec<_>>())
+            .map(|(first, rest)| {
+                let mut out = first;
+                for (op, rhs) in rest {
+                    out.push(' ');
+                    out.push_str(op);
+                    out.push(' ');
+                    out.push_str(&rhs);
+                }
+                out
+            });
+        let add_op = kw(TokenKind::Plus).to("+").or(kw(TokenKind::Minus).to("-"));
+        term.clone()
+            .then(add_op.then(term).repeated().collect::<Vec<_>>())
+            .map(|(first, rest)| {
+                let mut out = first;
+                for (op, rhs) in rest {
+                    out.push(' ');
+                    out.push_str(op);
+                    out.push(' ');
+                    out.push_str(&rhs);
+                }
+                out
+            })
+    })
 }
 
 /// `Filter` predicate subset: `member op literal`.
@@ -751,5 +781,28 @@ mod tests {
             no_max,
             crate::MdxStatement::Drillthrough(crate::DrillthroughStatement { max_rows: None, .. })
         ));
+    }
+
+    #[test]
+    fn with_member_accepts_time_intelligence_and_scalar_expressions() {
+        let ast = parse_mdx(
+            "WITH MEMBER [Measures].[YTD Sales] AS YTD([Measures].[Unit Sales]), MEMBER [Measures].[Prev Qtr] AS ParallelPeriod([Time].[Quarter], 1, [Measures].[Unit Sales]) SELECT {[Measures].[YTD Sales], [Measures].[Prev Qtr]} ON COLUMNS, {[Time].[Month].Members} ON ROWS FROM [Sales]",
+        )
+        .expect("parse WITH time intelligence");
+        let items = ast.with_clause.expect("with clause").items;
+        assert_eq!(items.len(), 2);
+        match &items[0] {
+            crate::ast::WithItem::Member { expression, .. } => {
+                assert_eq!(expression, "YTD([Measures].[Unit Sales])");
+            }
+        }
+        match &items[1] {
+            crate::ast::WithItem::Member { expression, .. } => {
+                assert_eq!(
+                    expression,
+                    "ParallelPeriod([Time].[Quarter], 1, [Measures].[Unit Sales])"
+                );
+            }
+        }
     }
 }

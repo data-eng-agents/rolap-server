@@ -33,6 +33,12 @@ pub enum Expr {
         unique_name: String,
         segments: Vec<String>,
     },
+    /// Function call, e.g. `YTD([Measures].[Sales])`, `ParallelPeriod([Time].[Quarter], 1, [Measures].[Sales])`.
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    Str(String),
     Num(f64),
     Bin {
         left: Box<Expr>,
@@ -61,7 +67,10 @@ pub enum ExprError {
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Member(Vec<String>),
+    Ident(String),
+    Str(String),
     Num(f64),
+    Comma,
     Plus,
     Minus,
     Star,
@@ -97,6 +106,10 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, ExprError> {
                 toks.push(Tok::Slash);
                 i += 1;
             }
+            ',' => {
+                toks.push(Tok::Comma);
+                i += 1;
+            }
             '(' => {
                 toks.push(Tok::LParen);
                 i += 1;
@@ -109,6 +122,29 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, ExprError> {
                 let (segments, next) = parse_member(input, i)?;
                 toks.push(Tok::Member(segments));
                 i = next;
+            }
+            '\'' | '"' => {
+                let quote = bytes[i];
+                let start = i;
+                i += 1;
+                let mut val = String::new();
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            val.push(quote as char);
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    val.push(bytes[i] as char);
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(ExprError::UnterminatedBracket(start));
+                }
+                i += 1;
+                toks.push(Tok::Str(val));
             }
             '0'..='9' | '.' => {
                 let start = i;
@@ -125,6 +161,15 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, ExprError> {
                         ))
                     }
                 }
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start = i;
+                while i < bytes.len()
+                    && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == '_')
+                {
+                    i += 1;
+                }
+                toks.push(Tok::Ident(input[start..i].to_string()));
             }
             other => return Err(ExprError::UnexpectedChar(other, i)),
         }
@@ -220,6 +265,18 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<Expr, ExprError> {
         match self.peek().cloned() {
+            Some(Tok::Minus) => {
+                self.pos += 1;
+                let inner = self.parse_primary()?;
+                match inner {
+                    Expr::Num(n) => Ok(Expr::Num(-n)),
+                    other => Ok(Expr::Bin {
+                        left: Box::new(Expr::Num(0.0)),
+                        op: BinOp::Sub,
+                        right: Box::new(other),
+                    }),
+                }
+            }
             Some(Tok::Member(segments)) => {
                 self.pos += 1;
                 let unique_name = segments
@@ -232,11 +289,44 @@ impl Parser {
                     segments,
                 })
             }
+            Some(Tok::Ident(name)) => {
+                self.pos += 1;
+                if !matches!(self.peek(), Some(Tok::LParen)) {
+                    return Err(ExprError::ExpectedOperand(self.pos));
+                }
+                let open_pos = self.pos;
+                self.pos += 1; // consume '('
+                let mut args = Vec::new();
+                if !matches!(self.peek(), Some(Tok::RParen)) {
+                    loop {
+                        args.push(self.parse_expr()?);
+                        match self.peek() {
+                            Some(Tok::Comma) => {
+                                self.pos += 1;
+                            }
+                            Some(Tok::RParen) => break,
+                            _ => return Err(ExprError::UnbalancedParen(open_pos)),
+                        }
+                    }
+                }
+                match self.peek() {
+                    Some(Tok::RParen) => {
+                        self.pos += 1;
+                        Ok(Expr::Call { name, args })
+                    }
+                    _ => Err(ExprError::UnbalancedParen(open_pos)),
+                }
+            }
+            Some(Tok::Str(s)) => {
+                self.pos += 1;
+                Ok(Expr::Str(s))
+            }
             Some(Tok::Num(n)) => {
                 self.pos += 1;
                 Ok(Expr::Num(n))
             }
             Some(Tok::LParen) => {
+                let open_pos = self.pos;
                 self.pos += 1;
                 let inner = self.parse_expr()?;
                 match self.peek() {
@@ -244,7 +334,7 @@ impl Parser {
                         self.pos += 1;
                         Ok(inner)
                     }
-                    _ => Err(ExprError::UnbalancedParen(self.pos)),
+                    _ => Err(ExprError::UnbalancedParen(open_pos)),
                 }
             }
             _ => Err(ExprError::ExpectedOperand(self.pos)),
@@ -337,5 +427,24 @@ mod tests {
         assert!(parse("[Measures].[A] [Measures].[B]").is_err());
         assert!(parse("[Measures]").is_ok()); // single segment is fine
         assert!(parse("1 +").is_err());
+    }
+
+    #[test]
+    fn parses_time_intelligence_function_calls() {
+        let ytd = parse("YTD([Measures].[Sales Amount])").unwrap();
+        assert!(matches!(ytd, Expr::Call { ref name, ref args } if name == "YTD" && args.len() == 1));
+
+        let lag = parse("ParallelPeriod([Time].[Quarter], -1, [Measures].[Sales Amount])").unwrap();
+        match lag {
+            Expr::Call { name, args } => {
+                assert_eq!(name, "ParallelPeriod");
+                assert_eq!(args.len(), 3);
+                assert_eq!(args[1], Expr::Num(-1.0));
+            }
+            other => panic!("expected Call, got {other:?}"),
+        }
+
+        let share = parse("PctOfTotal([Measures].[Sales Amount]) * 100").unwrap();
+        assert!(matches!(share, Expr::Bin { op: BinOp::Mul, .. }));
     }
 }

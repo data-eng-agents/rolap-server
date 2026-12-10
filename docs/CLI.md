@@ -81,3 +81,42 @@ rolap backup create|restore       # control-plane backup/restore
 - `clap` (derive API) for argument parsing.
 - Structured, scriptable output as a first-class option (`--output json`) on
   every command, not just a human-readable table.
+
+## GitOps CI (`rolap cube validate`)
+
+`rolap cube validate` is designed as a headless CI gatekeeper for pull requests
+touching semantic schemas or MDX query corpora:
+
+```bash
+# Offline L1–L3b semantic + RBAC check + MDX compile regression against ClickHouse dialect
+rolap cube validate \
+  --schema schemas/ \
+  --mdx-dir test-workspace/tests/mdx/ \
+  --dialect clickhouse \
+  --output json
+
+# Include live L4 physical table/column checks against a staging rolap-server
+rolap cube validate \
+  --schema schemas/sales_cube.yaml \
+  --server http://127.0.0.1:8081 \
+  --token "$ROLAP_TOKEN" \
+  --fail-on-warning
+```
+
+### Exit codes
+
+- `0`: All schema checks (L1–L3b, plus L4 when `--server` is set) and all
+  `--mdx-dir` compilation checks passed.
+- `1`: One or more semantic/RBAC/physical validation errors, MDX regression
+  failures, or warnings (when `--fail-on-warning` is set).
+- `2`: Invalid CLI arguments, unknown dialect, or unreadable schema / `--mdx-dir` path.
+
+### Implemented control commands
+
+- `rolap cube list [--schema <file|dir>] [--output text|json]`
+- `rolap cube show <name> [--schema <file|dir>] [--output text|json]`
+- `rolap cube validate [--schema ...] [--mdx-dir ...] [--dialect clickhouse|doris|starrocks|duckdb] [--server ...] [--token ...] [--fail-on-warning] [--output text|json]`
+- `rolap explain <mdx> [--schema ...] [--dialect clickhouse|doris|starrocks|duckdb] [--output text|json]`
+- `rolap doctor [--schema ...] [--server ...] [--token ...] [--output text|json]`
+- `rolap query <mdx> [--schema ...]`
+

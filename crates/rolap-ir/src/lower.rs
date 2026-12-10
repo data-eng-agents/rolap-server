@@ -48,7 +48,7 @@ use rolap_semantic::{
 use super::olap::{Axis, CalculatedMember, MemberRef, MemberSet, MemberSetKind, OlapIr};
 use super::rel::{
     AggExpr, Aggregation, AxisColumnMeta, BinOp, Expr, JoinKind, MeasureShorthandMeta, OffsetUnit,
-    RelNode, RelPlan, RelTimePart, SlicerMember, SortDir,
+    RelNode, RelPlan, RelTimePart, SlicerMember, SortDir, WindowFunc,
 };
 
 /// Lowering failures. Every variant names what could not be lowered and why
@@ -107,6 +107,8 @@ pub fn lower(
             .collect(),
         sort_specs: Vec::new(),
         limit: None,
+        having_specs: Vec::new(),
+        axis_group_cols: Vec::new(),
     };
 
     // Axes in ordinal order (resolver preserves query order, but ordinal
@@ -161,7 +163,16 @@ pub fn lower(
         }
     }
 
-    let resolved = resolve_measures(&measure_refs, &ctx)?;
+    for branches in &axes_branches {
+        for c in union_group_cols(branches) {
+            if !ctx.axis_group_cols.contains(&c) {
+                ctx.axis_group_cols.push(c);
+            }
+        }
+    }
+
+    let mut resolved = resolve_measures(&measure_refs, &ctx)?;
+    let mut having_predicates = resolve_having_predicates(&ctx.having_specs, &ctx, &mut resolved)?;
     let measure_columns: Vec<String> = resolved.outputs.iter().map(|o| o.alias.clone()).collect();
     let measure_formats: Vec<Option<String>> =
         resolved.outputs.iter().map(|o| o.format.clone()).collect();
@@ -176,7 +187,7 @@ pub fn lower(
         sort_keys.push((alias, *dir));
     }
 
-    let axis_columns: Vec<Vec<String>> =
+    let mut axis_columns: Vec<Vec<String>> =
         axes_branches.iter().map(|b| union_group_cols(b)).collect();
 
     // Per axis, the branches in **MDX order** with each branch's own group
@@ -184,7 +195,7 @@ pub fn lower(
     // its year row must be the axis's *last* tuple; `merge_union` already
     // deduped each axis's branches by signature, so first-seen order here is
     // the order the rows come back in.
-    let axis_branch_columns: Vec<Vec<Vec<String>>> = axes_branches
+    let mut axis_branch_columns: Vec<Vec<Vec<String>>> = axes_branches
         .iter()
         .map(|branches| {
             let mut seen: Vec<Vec<String>> = Vec::new();
@@ -241,10 +252,45 @@ pub fn lower(
         combined = cross_branches(combined, branches);
     }
 
-    let security = q.security.map(|p| lower_predicate(p, &ctx)).transpose()?;
+    let mut security = q.security.map(|p| lower_predicate(p, &ctx)).transpose()?;
+    let mut slicer_filters = slicer_filters;
+    let has_window_outputs = resolved
+        .outputs
+        .iter()
+        .filter_map(|o| o.expr.as_ref())
+        .any(expr_has_window_agg);
 
     let needed = needed_dims(cube, &combined, &slicer_filters, security.as_ref());
-    let base = build_base(cube, &needed);
+    let agg_tbl = select_aggregate_table(
+        cube,
+        &combined,
+        &slicer_filters,
+        security.as_ref(),
+        &resolved.aggregates,
+        &having_predicates,
+        q.drillthrough_max_rows.is_some(),
+        has_window_outputs,
+        &needed,
+    );
+    let effective_table = agg_tbl.map(|a| a.table.clone());
+    let base = if let Some(agg) = agg_tbl {
+        rewrite_plan_for_aggregate_table(
+            cube,
+            agg,
+            &mut combined,
+            &mut slicer_filters,
+            &mut security,
+            &mut having_predicates,
+            &mut resolved.aggregates,
+            &mut axis_columns,
+            &mut axis_branch_columns,
+        );
+        RelNode::Scan {
+            table: agg.table.clone(),
+        }
+    } else {
+        build_base(cube, &needed)
+    };
     let mut all_measure_aliases: Vec<String> = measure_refs.iter().map(|r| last_segment(r)).collect();
     for agg in &resolved.aggregates {
         if !all_measure_aliases.contains(&agg.alias) {
@@ -372,15 +418,26 @@ pub fn lower(
             fact_table: cube.fact_table.clone(),
             is_drillthrough: true,
             measure_shorthands,
+            effective_table: None,
         });
     }
 
     let mut combined = combined;
+    let active_bridges: Vec<&Dimension> = if effective_table.is_some() {
+        Vec::new()
+    } else {
+        needed
+            .iter()
+            .copied()
+            .filter(|d| d.bridge.as_ref().and_then(|b| b.weight_column.as_ref()).is_some())
+            .collect()
+    };
 
     let parts = PlanParts {
         cube,
         slicer: slicer_filters,
         security,
+        havings: having_predicates,
         base,
         aggregates: resolved.aggregates,
         outputs: resolved
@@ -395,10 +452,13 @@ pub fn lower(
                 )
             })
             .collect(),
+        weighted_bridges: active_bridges,
     };
 
     let mut top = if needs_cte_shorthand_lowering(&parts) {
         build_shorthand_plan(&combined, &parts)?
+    } else if has_window_outputs && combined.len() == 1 {
+        build_window_cte_plan(&combined[0], &parts)?
     } else {
         apply_shared_exclusions(cube, &parts.aggregates, &mut combined);
         if combined.len() == 1 {
@@ -453,6 +513,7 @@ pub fn lower(
         fact_table: cube.fact_table.clone(),
         is_drillthrough: false,
         measure_shorthands,
+        effective_table,
     })
 }
 
@@ -655,12 +716,21 @@ fn needs_cte_shorthand_lowering(parts: &PlanParts<'_>) -> bool {
     false
 }
 
+#[derive(Debug, Clone)]
+struct HavingSpec {
+    lhs: String,
+    op: BinOp,
+    rhs_raw: String,
+}
+
 struct LowerCtx<'a> {
     cube: &'a Cube,
     session: &'a BTreeMap<String, String>,
     with_members: BTreeMap<String, &'a CalculatedMember>,
     sort_specs: Vec<(String, SortDir)>,
     limit: Option<u32>,
+    having_specs: Vec<HavingSpec>,
+    axis_group_cols: Vec<String>,
 }
 
 // ── Branches ─────────────────────────────────────────────────────────
@@ -1009,9 +1079,36 @@ fn expand_set(set: &MemberSet, ctx: &mut LowerCtx) -> Result<Vec<Branch>, LowerE
             let inner = single_child(set)?;
             expand_set(inner, ctx)
         }
-        MemberSetKind::Filter => Err(LowerError::UnsupportedShape(
-            "Filter() set function is out of v1 lowering scope".to_string(),
-        )),
+        MemberSetKind::Filter => {
+            let inner = single_child(set)?;
+            let mut branches = expand_set(inner, ctx)?;
+            let raw = set.filter_expr.as_deref().ok_or_else(|| {
+                LowerError::UnsupportedShape("Filter() set missing condition expression".to_string())
+            })?;
+            let clauses = split_filter_and_clauses(raw)?;
+            for clause in clauses {
+                let (lhs, op, rhs) = parse_filter_clause(&clause)?;
+                if lhs.to_ascii_lowercase().starts_with("[measures].") {
+                    ctx.having_specs.push(HavingSpec {
+                        lhs,
+                        op,
+                        rhs_raw: rhs,
+                    });
+                } else {
+                    let dim_col = resolve_filter_dim_expr(ctx.cube, &lhs)?;
+                    let val_expr = parse_filter_rhs_literal(&rhs);
+                    let pred = Expr::Binary {
+                        left: Box::new(dim_col),
+                        op,
+                        right: Box::new(val_expr),
+                    };
+                    for b in &mut branches {
+                        b.filters.push(pred.clone());
+                    }
+                }
+            }
+            Ok(branches)
+        }
     }
 }
 
@@ -1461,6 +1558,7 @@ struct MeasureOut {
 struct ResolvedMeasures {
     aggregates: Vec<AggExpr>,
     outputs: Vec<MeasureOut>,
+    seen: BTreeSet<String>,
 }
 
 fn resolve_measures(refs: &[String], ctx: &LowerCtx) -> Result<ResolvedMeasures, LowerError> {
@@ -1479,6 +1577,7 @@ fn resolve_measures(refs: &[String], ctx: &LowerCtx) -> Result<ResolvedMeasures,
     Ok(ResolvedMeasures {
         aggregates,
         outputs,
+        seen,
     })
 }
 
@@ -1585,8 +1684,93 @@ fn inherited_format(ast: &rolap_mdx::expr::Expr, ctx: &LowerCtx) -> Option<Strin
         rolap_mdx::expr::Expr::Bin { left, right, .. } => {
             inherited_format(left, ctx).or_else(|| inherited_format(right, ctx))
         }
-        rolap_mdx::expr::Expr::Num(_) => None,
+        rolap_mdx::expr::Expr::Call { args, .. } => {
+            args.iter().find_map(|a| inherited_format(a, ctx))
+        }
+        rolap_mdx::expr::Expr::Num(_) | rolap_mdx::expr::Expr::Str(_) => None,
     }
+}
+
+fn expr_has_window_agg(expr: &Expr) -> bool {
+    match expr {
+        Expr::WindowAgg { .. } => true,
+        Expr::Binary { left, right, .. } => expr_has_window_agg(left) || expr_has_window_agg(right),
+        Expr::Paren(inner)
+        | Expr::TimePart { expr: inner, .. }
+        | Expr::IsNotNull(inner)
+        | Expr::DateAdd { expr: inner, .. } => expr_has_window_agg(inner),
+        Expr::List(items) => items.iter().any(expr_has_window_agg),
+        Expr::Column(_) | Expr::Str(_) | Expr::Num(_) | Expr::Null | Expr::Bool(_) => false,
+    }
+}
+
+fn partition_order_for_time_intelligence(
+    ctx: &LowerCtx,
+    reset_at_or_above_level: Option<&str>,
+) -> Result<(Vec<String>, Vec<(String, SortDir)>), LowerError> {
+    let cal = cube_calendar_dim(ctx.cube).ok_or_else(|| {
+        LowerError::UnsupportedShape(format!(
+            "cube '{}' must declare a calendar dimension for time-intelligence window functions",
+            ctx.cube.name
+        ))
+    })?;
+    let mut cal_cols: Vec<String> = Vec::new();
+    let mut non_cal_cols: Vec<String> = Vec::new();
+    for c in &ctx.axis_group_cols {
+        if dimension_for_col(ctx.cube, c).is_some_and(|d| d.name == cal.name) {
+            cal_cols.push(c.clone());
+        } else {
+            non_cal_cols.push(c.clone());
+        }
+    }
+    if cal_cols.is_empty() {
+        return Err(LowerError::UnsupportedShape(
+            "YTD/QTD/MTD/ParallelPeriod requires at least one calendar level on a query axis"
+                .to_string(),
+        ));
+    }
+
+    let mut partition_by = non_cal_cols;
+    let mut order_by: Vec<(String, SortDir)> = Vec::new();
+
+    if let Some(boundary) = reset_at_or_above_level {
+        let levels = cal
+            .hierarchies
+            .first()
+            .map(|h| h.levels.as_slice())
+            .unwrap_or(&[]);
+        let boundary_idx = levels
+            .iter()
+            .position(|l| l.name.eq_ignore_ascii_case(boundary));
+        for c in &cal_cols {
+            let meta = column_meta(ctx.cube, c);
+            let col_idx = levels
+                .iter()
+                .position(|l| l.name.eq_ignore_ascii_case(&meta.level_name));
+            if let (Some(bi), Some(ci)) = (boundary_idx, col_idx) {
+                if ci <= bi {
+                    partition_by.push(c.clone());
+                } else {
+                    order_by.push((c.clone(), SortDir::Asc));
+                }
+            } else {
+                order_by.push((c.clone(), SortDir::Asc));
+            }
+        }
+        if order_by.is_empty() {
+            // Query only has the boundary level (e.g. YTD at Year level): order by it instead.
+            for c in &cal_cols {
+                partition_by.retain(|p| p != c);
+                order_by.push((c.clone(), SortDir::Asc));
+            }
+        }
+    } else {
+        for c in cal_cols {
+            order_by.push((c, SortDir::Asc));
+        }
+    }
+
+    Ok((partition_by, order_by))
 }
 
 fn build_calc_expr(
@@ -1598,7 +1782,13 @@ fn build_calc_expr(
 ) -> Result<Expr, LowerError> {
     match ast {
         rolap_mdx::expr::Expr::Num(n) => Ok(Expr::Num(*n)),
+        rolap_mdx::expr::Expr::Str(s) => Ok(Expr::Str(s.clone())),
         rolap_mdx::expr::Expr::Member { unique_name, .. } => {
+            if !unique_name.to_ascii_lowercase().starts_with("[measures].") {
+                return Err(LowerError::BadExpression(format!(
+                    "expected measure reference inside calculated member, got '{unique_name}'"
+                )));
+            }
             let out = resolve_measure_ref(unique_name, ctx, stack, aggregates, seen)?;
             match out.expr {
                 // Plain measure → the aggregate alias (Project sits above
@@ -1619,6 +1809,76 @@ fn build_calc_expr(
             },
             right: Box::new(build_calc_expr(right, ctx, stack, aggregates, seen)?),
         }),
+        rolap_mdx::expr::Expr::Call { name, args } => {
+            let upper = name.trim().to_ascii_uppercase();
+            match upper.as_str() {
+                "YTD" | "QTD" | "MTD" => {
+                    if args.len() != 1 {
+                        return Err(LowerError::BadExpression(format!(
+                            "{upper}() expects 1 measure argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    let boundary = match upper.as_str() {
+                        "YTD" => "Year",
+                        "QTD" => "Quarter",
+                        _ => "Month",
+                    };
+                    let inner = build_calc_expr(&args[0], ctx, stack, aggregates, seen)?;
+                    let (partition_by, order_by) =
+                        partition_order_for_time_intelligence(ctx, Some(boundary))?;
+                    Ok(Expr::WindowAgg {
+                        func: WindowFunc::RunningSum,
+                        arg: Box::new(inner),
+                        partition_by,
+                        order_by,
+                    })
+                }
+                "PCTOFTOTAL" | "SHAREOFTOTAL" => {
+                    if args.len() != 1 {
+                        return Err(LowerError::BadExpression(format!(
+                            "{name}() expects 1 measure argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    let inner = build_calc_expr(&args[0], ctx, stack, aggregates, seen)?;
+                    Ok(Expr::WindowAgg {
+                        func: WindowFunc::ShareOfTotal,
+                        arg: Box::new(inner),
+                        partition_by: Vec::new(),
+                        order_by: Vec::new(),
+                    })
+                }
+                "PARALLELPERIOD" => {
+                    // ParallelPeriod([Level], offset, [Measures].[M])
+                    // or ParallelPeriod([Measures].[M], offset)
+                    // or ParallelPeriod([Measures].[M])
+                    let (offset, measure_ast) = match args.as_slice() {
+                        [m] => (1u32, m),
+                        [m, rolap_mdx::expr::Expr::Num(n)] => ((*n).max(1.0) as u32, m),
+                        [_level, rolap_mdx::expr::Expr::Num(n), m] => ((*n).max(1.0) as u32, m),
+                        _ => {
+                            return Err(LowerError::BadExpression(format!(
+                                "ParallelPeriod() expects (measure[, offset]) or (level, offset, measure), got {} args",
+                                args.len()
+                            )));
+                        }
+                    };
+                    let inner = build_calc_expr(measure_ast, ctx, stack, aggregates, seen)?;
+                    let (partition_by, order_by) =
+                        partition_order_for_time_intelligence(ctx, None)?;
+                    Ok(Expr::WindowAgg {
+                        func: WindowFunc::Lag { offset },
+                        arg: Box::new(inner),
+                        partition_by,
+                        order_by,
+                    })
+                }
+                _ => Err(LowerError::UnsupportedShape(format!(
+                    "unsupported MDX expression function '{name}()'"
+                ))),
+            }
+        }
     }
 }
 
@@ -1667,7 +1927,8 @@ fn expr_columns(e: &Expr) -> Vec<&str> {
         Expr::Column(c) => vec![c.as_str()],
         Expr::TimePart { expr, .. }
         | Expr::IsNotNull(expr)
-        | Expr::DateAdd { expr, .. } => expr_columns(expr),
+        | Expr::DateAdd { expr, .. }
+        | Expr::WindowAgg { arg: expr, .. } => expr_columns(expr),
         Expr::Binary { left, right, .. } => {
             let mut out = expr_columns(left);
             out.extend(expr_columns(right));
@@ -1716,8 +1977,41 @@ fn single_axis_dimension<'a>(cube: &'a Cube, branch: &Branch) -> Option<&'a Dime
     }
 }
 
+/// Order non-degenerate dimensions topologically (parents before children)
+/// including transitive `parent_dimension` ancestors of referenced dimensions.
+fn topo_needed_dims<'a>(cube: &'a Cube, direct: &[&'a Dimension]) -> Vec<&'a Dimension> {
+    fn visit<'a>(
+        cube: &'a Cube,
+        dim: &'a Dimension,
+        visited: &mut BTreeSet<&'a str>,
+        visiting: &mut BTreeSet<&'a str>,
+        out: &mut Vec<&'a Dimension>,
+    ) {
+        if visited.contains(dim.name.as_str()) || !visiting.insert(dim.name.as_str()) {
+            return;
+        }
+        if let Some(parent_name) = &dim.parent_dimension {
+            if let Some(parent) = cube.dimension(parent_name) {
+                visit(cube, parent, visited, visiting, out);
+            }
+        }
+        visiting.remove(dim.name.as_str());
+        if !dim.is_degenerate(&cube.fact_table) && visited.insert(dim.name.as_str()) {
+            out.push(dim);
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    let mut out = Vec::new();
+    for d in direct {
+        visit(cube, d, &mut visited, &mut visiting, &mut out);
+    }
+    out
+}
+
 /// Non-degenerate dimensions referenced by any branch, slicer, or security
-/// predicate — in cube declaration order (deterministic join chain).
+/// predicate — in topological join order (parents before children).
 fn needed_dims<'a>(
     cube: &'a Cube,
     combined: &[Branch],
@@ -1733,40 +2027,74 @@ fn needed_dims<'a>(
     if let Some(s) = security {
         cols.extend(expr_columns(s));
     }
-    cube.dimensions
-        .iter()
-        .filter(|d| {
-            if d.is_degenerate(&cube.fact_table) {
-                return false;
-            }
-            let prefix = format!("{}.", d.effective_table(&cube.fact_table));
-            cols.iter()
-                .map(|c| RelTimePart::split_key(c).0)
-                .any(|c| c.starts_with(&prefix))
-        })
-        .collect()
+    needed_dims_for_cols(cube, &cols)
+}
+
+fn fact_scan(cube: &Cube) -> RelNode {
+    if cube.final_required {
+        RelNode::ScanFinal {
+            table: cube.fact_table.clone(),
+        }
+    } else {
+        RelNode::Scan {
+            table: cube.fact_table.clone(),
+        }
+    }
 }
 
 fn build_base(cube: &Cube, needed: &[&Dimension]) -> RelNode {
-    let mut node = RelNode::Scan {
-        table: cube.fact_table.clone(),
-    };
+    let mut node = fact_scan(cube);
     for d in needed {
-        let Some(join) = &d.join else {
-            continue;
-        };
         if d.is_degenerate(&cube.fact_table) {
             continue;
         }
         let dim_table = d.effective_table(&cube.fact_table);
+        let left_table = d
+            .parent_dimension
+            .as_deref()
+            .and_then(|p| cube.dimension(p))
+            .map(|p| p.effective_table(&cube.fact_table))
+            .unwrap_or(&cube.fact_table);
+
+        if let Some(bridge) = &d.bridge {
+            node = RelNode::Join {
+                left: Box::new(node),
+                right: Box::new(RelNode::Scan {
+                    table: bridge.bridge_table.clone(),
+                }),
+                keys: vec![(
+                    format!("{left_table}.{}", bridge.fact_column),
+                    format!("{}.{}", bridge.bridge_table, bridge.bridge_fact_column),
+                )],
+                kind: JoinKind::Inner,
+            };
+            if dim_table != bridge.bridge_table {
+                node = RelNode::Join {
+                    left: Box::new(node),
+                    right: Box::new(RelNode::Scan {
+                        table: dim_table.to_string(),
+                    }),
+                    keys: vec![(
+                        format!("{}.{}", bridge.bridge_table, bridge.bridge_dim_column),
+                        format!("{dim_table}.{}", bridge.dim_column),
+                    )],
+                    kind: JoinKind::Inner,
+                };
+            }
+            continue;
+        }
+
+        let Some(join) = &d.join else {
+            continue;
+        };
         node = RelNode::Join {
             left: Box::new(node),
             right: Box::new(RelNode::Scan {
                 table: dim_table.to_string(),
             }),
             keys: vec![(
-                format!("{}.{}", cube.fact_table, join.fact_column),
-                format!("{}.{}", dim_table, join.dim_column),
+                format!("{left_table}.{}", join.fact_column),
+                format!("{dim_table}.{}", join.dim_column),
             )],
             kind: JoinKind::Inner,
         };
@@ -1780,10 +2108,12 @@ struct PlanParts<'a> {
     cube: &'a Cube,
     slicer: Vec<Expr>,
     security: Option<Expr>,
+    havings: Vec<Expr>,
     base: RelNode,
     aggregates: Vec<AggExpr>,
     /// Measure outputs in axis order: alias + expression.
     outputs: Vec<(String, Expr)>,
+    weighted_bridges: Vec<&'a Dimension>,
 }
 
 enum Projection {
@@ -1802,11 +2132,18 @@ fn build_branch(branch: &Branch, parts: &PlanParts, projection: &Projection) -> 
 }
 
 fn spine_eligible<'a>(branch: &Branch, parts: &'a PlanParts) -> Option<&'a Dimension> {
-    if parts.security.is_some() {
+    if parts.security.is_some()
+        || parts.cube.final_required
+        || !parts.havings.is_empty()
+        || !parts.weighted_bridges.is_empty()
+    {
         return None;
     }
     let dim = single_axis_dimension(parts.cube, branch)?;
-    if dim.is_degenerate(&parts.cube.fact_table) {
+    if dim.is_degenerate(&parts.cube.fact_table)
+        || dim.parent_dimension.is_some()
+        || dim.bridge.is_some()
+    {
         return None;
     }
     let prefix = format!("{}.", dim.effective_table(&parts.cube.fact_table));
@@ -1842,11 +2179,103 @@ fn build_branch_fact_driven(
             predicate: sec.clone(),
         };
     }
+
+    if !parts.weighted_bridges.is_empty() {
+        let cte_name = "weighted_fact".to_string();
+        let mut proj_cols: Vec<(String, Expr)> = branch
+            .group_cols
+            .iter()
+            .map(|c| (c.clone(), col_or_timepart_expr(c)))
+            .collect();
+        let weight_cols: Vec<String> = parts
+            .weighted_bridges
+            .iter()
+            .filter_map(|d| {
+                d.bridge.as_ref().and_then(|b| {
+                    b.weight_column
+                        .as_ref()
+                        .map(|w| format!("{}.{}", b.bridge_table, w))
+                })
+            })
+            .collect();
+        let mut cte_aggs = Vec::with_capacity(parts.aggregates.len());
+        let mut seen_weighted = BTreeSet::new();
+        for agg in &parts.aggregates {
+            if matches!(agg.aggregation, Aggregation::Sum | Aggregation::Avg) {
+                if let Some(mcol) = &agg.column {
+                    let w_alias = format!("__w_{}", agg.alias);
+                    if seen_weighted.insert(w_alias.clone()) {
+                        let mut expr = Expr::Column(mcol.clone());
+                        for wc in &weight_cols {
+                            expr = Expr::Binary {
+                                left: Box::new(expr),
+                                op: BinOp::Mul,
+                                right: Box::new(Expr::Column(wc.clone())),
+                            };
+                        }
+                        proj_cols.push((w_alias.clone(), expr));
+                    }
+                    cte_aggs.push(AggExpr {
+                        alias: agg.alias.clone(),
+                        aggregation: agg.aggregation,
+                        column: Some(format!("{cte_name}.{w_alias}")),
+                    });
+                    continue;
+                }
+            }
+            if let Some(mcol) = &agg.column {
+                let passthrough = format!("__m_{}", agg.alias);
+                if seen_weighted.insert(passthrough.clone()) {
+                    proj_cols.push((passthrough.clone(), Expr::Column(mcol.clone())));
+                }
+                cte_aggs.push(AggExpr {
+                    alias: agg.alias.clone(),
+                    aggregation: agg.aggregation,
+                    column: Some(format!("{cte_name}.{passthrough}")),
+                });
+            } else {
+                cte_aggs.push(agg.clone());
+            }
+        }
+        let cte_node = RelNode::Project {
+            source: Box::new(node),
+            columns: proj_cols,
+        };
+        let mut body = RelNode::Aggregate {
+            source: Box::new(RelNode::Scan {
+                table: cte_name.clone(),
+            }),
+            group_by: branch
+                .group_cols
+                .iter()
+                .map(|c| format!("{cte_name}.{c}"))
+                .collect(),
+            measures: cte_aggs,
+        };
+        if let Some(h) = and_all_opt(&parts.havings) {
+            body = RelNode::Having {
+                source: Box::new(body),
+                predicate: h,
+            };
+        }
+        let body = project_above_aggregate(body, branch, parts, projection);
+        return RelNode::With {
+            ctes: vec![(cte_name, cte_node)],
+            body: Box::new(body),
+        };
+    }
+
     node = RelNode::Aggregate {
         source: Box::new(node),
         group_by: branch.group_cols.clone(),
         measures: parts.aggregates.clone(),
     };
+    if let Some(h) = and_all_opt(&parts.havings) {
+        node = RelNode::Having {
+            source: Box::new(node),
+            predicate: h,
+        };
+    }
     project_above_aggregate(node, branch, parts, projection)
 }
 
@@ -1864,9 +2293,7 @@ fn build_branch_with_spine(
         left: Box::new(RelNode::Scan {
             table: dim_table.to_string(),
         }),
-        right: Box::new(RelNode::Scan {
-            table: parts.cube.fact_table.clone(),
-        }),
+        right: Box::new(fact_scan(parts.cube)),
         keys: vec![(
             format!("{dim_table}.{}", join.dim_column),
             format!("{}.{}", parts.cube.fact_table, join.fact_column),
@@ -1888,6 +2315,12 @@ fn build_branch_with_spine(
         group_by: branch.group_cols.clone(),
         measures: parts.aggregates.clone(),
     };
+    if let Some(h) = and_all_opt(&parts.havings) {
+        node = RelNode::Having {
+            source: Box::new(node),
+            predicate: h,
+        };
+    }
 
     project_above_aggregate(node, branch, parts, projection)
 }
@@ -1913,17 +2346,26 @@ fn project_above_aggregate(
     if !project {
         return node;
     }
+    let cte_prefix = if !parts.weighted_bridges.is_empty() {
+        Some("weighted_fact")
+    } else {
+        None
+    };
+    let ref_col = |c: &str| match cte_prefix {
+        Some(p) => Expr::Column(format!("{p}.{c}")),
+        None => Expr::Column(c.to_string()),
+    };
     let mut columns: Vec<(String, Expr)> = match projection {
         Projection::Single => branch
             .group_cols
             .iter()
-            .map(|c| (c.clone(), Expr::Column(c.clone())))
+            .map(|c| (c.clone(), ref_col(c)))
             .collect(),
         Projection::Padded { common } => common
             .iter()
             .map(|c| {
                 if branch.group_cols.contains(c) {
-                    (c.clone(), Expr::Column(c.clone()))
+                    (c.clone(), ref_col(c))
                 } else {
                     (c.clone(), Expr::Null)
                 }
@@ -1934,6 +2376,433 @@ fn project_above_aggregate(
     RelNode::Project {
         source: Box::new(node),
         columns,
+    }
+}
+
+/// Time-intelligence / window CTE plan (`YTD`, `QTD`, `MTD`, `ParallelPeriod`, `PctOfTotal`):
+/// ADR-0001 security filters run inside `ti_base` BEFORE aggregation and before `OVER (...)`.
+fn build_window_cte_plan(branch: &Branch, parts: &PlanParts<'_>) -> Result<RelNode, LowerError> {
+    let base_parts = PlanParts {
+        cube: parts.cube,
+        slicer: parts.slicer.clone(),
+        security: parts.security.clone(),
+        havings: parts.havings.clone(),
+        base: parts.base.clone(),
+        aggregates: parts.aggregates.clone(),
+        outputs: parts
+            .aggregates
+            .iter()
+            .map(|a| (a.alias.clone(), Expr::Column(a.alias.clone())))
+            .collect(),
+        weighted_bridges: parts.weighted_bridges.clone(),
+    };
+    let mut ctes: Vec<(String, RelNode)> = Vec::new();
+    let agg_body = build_branch_fact_driven(branch, &base_parts, &Projection::Single);
+    let inner_body = match agg_body {
+        RelNode::With {
+            ctes: inner_ctes,
+            body,
+        } => {
+            ctes.extend(inner_ctes);
+            *body
+        }
+        other => other,
+    };
+    let cte_name = "ti_base".to_string();
+    ctes.push((cte_name.clone(), inner_body));
+
+    let mut owner_map = BTreeMap::new();
+    for c in &branch.group_cols {
+        owner_map.insert(c.clone(), cte_name.clone());
+    }
+    for agg in &parts.aggregates {
+        owner_map.insert(agg.alias.clone(), cte_name.clone());
+    }
+
+    let mut proj_cols: Vec<(String, Expr)> = branch
+        .group_cols
+        .iter()
+        .map(|c| (c.clone(), Expr::Column(format!("{cte_name}.{c}"))))
+        .collect();
+    for (alias, expr) in &parts.outputs {
+        proj_cols.push((alias.clone(), rewrite_project_expr(expr, &owner_map)));
+    }
+
+    Ok(RelNode::With {
+        ctes,
+        body: Box::new(RelNode::Project {
+            source: Box::new(RelNode::Scan { table: cte_name }),
+            columns: proj_cols,
+        }),
+    })
+}
+
+fn split_filter_and_clauses(raw: &str) -> Result<Vec<String>, LowerError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if bracket_depth == 0 => {
+                let tail = &raw[i..];
+                if tail.len() >= 5
+                    && tail[..5].eq_ignore_ascii_case(" AND ")
+                {
+                    let seg = raw[start..i].trim();
+                    if !seg.is_empty() {
+                        out.push(seg.to_string());
+                    }
+                    i += 5;
+                    start = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let last = raw[start..].trim();
+    if !last.is_empty() {
+        out.push(last.to_string());
+    }
+    if out.is_empty() {
+        return Err(LowerError::UnsupportedShape(format!(
+            "empty Filter() condition '{raw}'"
+        )));
+    }
+    Ok(out)
+}
+
+fn parse_filter_clause(clause: &str) -> Result<(String, BinOp, String), LowerError> {
+    let bytes = clause.as_bytes();
+    let mut i = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if bracket_depth == 0 => {
+                let rest = &clause[i..];
+                let op_info = if rest.starts_with("<>") || rest.starts_with("!=") {
+                    Some((2, BinOp::NotEq))
+                } else if rest.starts_with("<=") {
+                    Some((2, BinOp::LtEq))
+                } else if rest.starts_with(">=") {
+                    Some((2, BinOp::GtEq))
+                } else if rest.starts_with('=') {
+                    Some((1, BinOp::Eq))
+                } else if rest.starts_with('<') {
+                    Some((1, BinOp::Lt))
+                } else if rest.starts_with('>') {
+                    Some((1, BinOp::Gt))
+                } else {
+                    None
+                };
+                if let Some((len, op)) = op_info {
+                    let lhs = clause[..i].trim();
+                    let rhs = clause[i + len..].trim();
+                    if lhs.is_empty() || rhs.is_empty() {
+                        return Err(LowerError::UnsupportedShape(format!(
+                            "malformed Filter() predicate '{clause}'"
+                        )));
+                    }
+                    return Ok((lhs.to_string(), op, rhs.to_string()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(LowerError::UnsupportedShape(format!(
+        "unsupported Filter() comparison '{clause}'"
+    )))
+}
+
+fn resolve_filter_dim_expr(cube: &Cube, lhs: &str) -> Result<Expr, LowerError> {
+    let segs = split_segments(lhs);
+    if segs.len() >= 2 {
+        let dim_name = &segs[0];
+        let level_name = &segs[segs.len() - 1];
+        if let Some(dim) = cube.dimension(dim_name) {
+            for h in &dim.hierarchies {
+                if let Some(lvl) = h.levels.iter().find(|l| l.name == *level_name) {
+                    return Ok(level_expr(dim, &cube.fact_table, lvl));
+                }
+            }
+            if let Some(lvl) = h_find_col(dim, level_name) {
+                return Ok(level_expr(dim, &cube.fact_table, lvl));
+            }
+        }
+    }
+    resolve_attr(cube, lhs.trim()).map(Expr::Column)
+}
+
+fn h_find_col<'a>(dim: &'a Dimension, col_or_name: &str) -> Option<&'a Level> {
+    dim.hierarchies
+        .iter()
+        .flat_map(|h| h.levels.iter())
+        .find(|l| l.column == col_or_name || l.name == col_or_name)
+}
+
+fn parse_filter_rhs_literal(raw: &str) -> Expr {
+    let t = raw.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        return Expr::Str(t[1..t.len() - 1].to_string());
+    }
+    if t.eq_ignore_ascii_case("true") {
+        return Expr::Bool(true);
+    }
+    if t.eq_ignore_ascii_case("false") {
+        return Expr::Bool(false);
+    }
+    str_or_num(t)
+}
+
+fn resolve_having_predicates(
+    specs: &[HavingSpec],
+    ctx: &LowerCtx,
+    resolved: &mut ResolvedMeasures,
+) -> Result<Vec<Expr>, LowerError> {
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let m_out = resolve_measure_ref(
+            &spec.lhs,
+            ctx,
+            &mut Vec::new(),
+            &mut resolved.aggregates,
+            &mut resolved.seen,
+        )?;
+        let lhs_expr = m_out.expr.unwrap_or_else(|| Expr::Column(m_out.alias));
+        let rhs_expr = if spec.rhs_raw.to_ascii_lowercase().starts_with("[measures].") {
+            let r_out = resolve_measure_ref(
+                &spec.rhs_raw,
+                ctx,
+                &mut Vec::new(),
+                &mut resolved.aggregates,
+                &mut resolved.seen,
+            )?;
+            r_out.expr.unwrap_or_else(|| Expr::Column(r_out.alias))
+        } else {
+            parse_filter_rhs_literal(&spec.rhs_raw)
+        };
+        out.push(Expr::Binary {
+            left: Box::new(lhs_expr),
+            op: spec.op,
+            right: Box::new(rhs_expr),
+        });
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_aggregate_table<'a>(
+    cube: &'a Cube,
+    combined: &[Branch],
+    slicer: &[Expr],
+    security: Option<&Expr>,
+    aggregates: &[AggExpr],
+    havings: &[Expr],
+    is_drillthrough: bool,
+    has_window: bool,
+    needed: &[&Dimension],
+) -> Option<&'a rolap_semantic::AggregateTable> {
+    if cube.aggregate_tables.is_empty()
+        || is_drillthrough
+        || has_window
+        || cube.final_required
+        || combined.len() != 1
+        || needed
+            .iter()
+            .any(|d| d.bridge.is_some() || d.parent_dimension.is_some())
+    {
+        return None;
+    }
+
+    let mut ref_cols: Vec<&str> = combined[0].group_cols.iter().map(String::as_str).collect();
+    ref_cols.extend(combined[0].filters.iter().flat_map(expr_columns));
+    ref_cols.extend(slicer.iter().flat_map(expr_columns));
+    if let Some(sec) = security {
+        ref_cols.extend(expr_columns(sec));
+    }
+    ref_cols.extend(havings.iter().flat_map(expr_columns));
+
+    let mut needed_dim_levels: Vec<(String, String)> = Vec::new();
+    for col in ref_cols {
+        if aggregates.iter().any(|a| a.alias == col) {
+            continue;
+        }
+        let meta = column_meta(cube, col);
+        if meta.hierarchy == col {
+            return None;
+        }
+        let pair = (meta.hierarchy, meta.level_name);
+        if !needed_dim_levels.contains(&pair) {
+            needed_dim_levels.push(pair);
+        }
+    }
+
+    for agg in aggregates {
+        if let Some(m) = cube.measure(&agg.alias) {
+            if m.semi_additive.is_some()
+                || m.offset.is_some()
+                || m.offset_key.is_some()
+                || !m.exclude_dimensions.is_empty()
+            {
+                return None;
+            }
+        }
+    }
+
+    cube.aggregate_tables.iter().find(|agg_tbl| {
+        let dims_covered = needed_dim_levels.iter().all(|(dim_name, lvl_name)| {
+            let qualified = format!("{dim_name}.{lvl_name}");
+            agg_tbl.grain_dimensions.iter().any(|g| {
+                g.eq_ignore_ascii_case(dim_name) || g.eq_ignore_ascii_case(&qualified)
+            })
+        });
+        let measures_covered = aggregates.iter().all(|a| {
+            let explicitly_listed = agg_tbl.measures.iter().any(|m| m == &a.alias)
+                || agg_tbl.measure_columns.contains_key(&a.alias);
+            if !explicitly_listed {
+                return false;
+            }
+            // Non-additive distinct count / avg require explicit mapped summary columns.
+            match a.aggregation {
+                Aggregation::Sum | Aggregation::Count | Aggregation::Min | Aggregation::Max => true,
+                Aggregation::CountDistinct | Aggregation::Avg => {
+                    agg_tbl.measure_columns.contains_key(&a.alias)
+                }
+            }
+        });
+        dims_covered && measures_covered
+    })
+}
+
+fn rewrite_col_for_agg_table(col: &str, agg_table: &str) -> String {
+    let (base, part) = RelTimePart::split_key(col);
+    let leaf = base.rsplit('.').next().unwrap_or(base);
+    match part {
+        Some(p) => format!("{agg_table}.{leaf}{}", p.suffix()),
+        None => format!("{agg_table}.{leaf}"),
+    }
+}
+
+fn rewrite_expr_for_agg_table(expr: &mut Expr, agg_table: &str) {
+    match expr {
+        Expr::Column(c) => {
+            if c.contains('.') {
+                *c = rewrite_col_for_agg_table(c, agg_table);
+            }
+        }
+        Expr::TimePart { expr: inner, .. }
+        | Expr::Paren(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::DateAdd { expr: inner, .. } => rewrite_expr_for_agg_table(inner, agg_table),
+        Expr::Binary { left, right, .. } => {
+            rewrite_expr_for_agg_table(left, agg_table);
+            rewrite_expr_for_agg_table(right, agg_table);
+        }
+        Expr::List(items) => {
+            for item in items {
+                rewrite_expr_for_agg_table(item, agg_table);
+            }
+        }
+        Expr::WindowAgg {
+            arg,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            rewrite_expr_for_agg_table(arg, agg_table);
+            for p in partition_by {
+                if p.contains('.') {
+                    *p = rewrite_col_for_agg_table(p, agg_table);
+                }
+            }
+            for (o, _) in order_by {
+                if o.contains('.') {
+                    *o = rewrite_col_for_agg_table(o, agg_table);
+                }
+            }
+        }
+        Expr::Str(_) | Expr::Num(_) | Expr::Null | Expr::Bool(_) => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_plan_for_aggregate_table(
+    _cube: &Cube,
+    agg_tbl: &rolap_semantic::AggregateTable,
+    combined: &mut [Branch],
+    slicer: &mut [Expr],
+    security: &mut Option<Expr>,
+    havings: &mut [Expr],
+    aggregates: &mut [AggExpr],
+    axis_columns: &mut [Vec<String>],
+    axis_branch_columns: &mut [Vec<Vec<String>>],
+) {
+    let tbl = &agg_tbl.table;
+    for b in combined.iter_mut() {
+        for c in &mut b.group_cols {
+            *c = rewrite_col_for_agg_table(c, tbl);
+        }
+        for f in &mut b.filters {
+            rewrite_expr_for_agg_table(f, tbl);
+        }
+    }
+    for f in slicer.iter_mut() {
+        rewrite_expr_for_agg_table(f, tbl);
+    }
+    if let Some(sec) = security.as_mut() {
+        rewrite_expr_for_agg_table(sec, tbl);
+    }
+    for h in havings.iter_mut() {
+        rewrite_expr_for_agg_table(h, tbl);
+    }
+    for agg in aggregates.iter_mut() {
+        if let Some(custom_col) = agg_tbl.measure_columns.get(&agg.alias) {
+            agg.column = Some(format!("{tbl}.{custom_col}"));
+        } else if let Some(c) = agg.column.take() {
+            agg.column = Some(rewrite_col_for_agg_table(&c, tbl));
+        }
+    }
+    for cols in axis_columns.iter_mut() {
+        for c in cols.iter_mut() {
+            *c = rewrite_col_for_agg_table(c, tbl);
+        }
+    }
+    for axis_branches in axis_branch_columns.iter_mut() {
+        for branch_cols in axis_branches.iter_mut() {
+            for c in branch_cols.iter_mut() {
+                *c = rewrite_col_for_agg_table(c, tbl);
+            }
+        }
     }
 }
 
@@ -2086,7 +2955,8 @@ fn col_or_timepart_expr(col: &str) -> Expr {
 }
 
 fn needed_dims_for_cols<'a>(cube: &'a Cube, cols: &[&str]) -> Vec<&'a Dimension> {
-    cube.dimensions
+    let direct: Vec<&'a Dimension> = cube
+        .dimensions
         .iter()
         .filter(|d| {
             if d.is_degenerate(&cube.fact_table) {
@@ -2097,7 +2967,8 @@ fn needed_dims_for_cols<'a>(cube: &'a Cube, cols: &[&str]) -> Vec<&'a Dimension>
                 .map(|c| RelTimePart::split_key(c).0)
                 .any(|c| c.starts_with(&prefix))
         })
-        .collect()
+        .collect();
+    topo_needed_dims(cube, &direct)
 }
 
 fn split_cal_filters(
@@ -2159,6 +3030,34 @@ fn rewrite_project_expr(expr: &Expr, owner_map: &BTreeMap<String, String>) -> Ex
             amount: *amount,
             unit: *unit,
             expr: Box::new(rewrite_project_expr(expr, owner_map)),
+        },
+        Expr::WindowAgg {
+            func,
+            arg,
+            partition_by,
+            order_by,
+        } => Expr::WindowAgg {
+            func: *func,
+            arg: Box::new(rewrite_project_expr(arg, owner_map)),
+            partition_by: partition_by
+                .iter()
+                .map(|p| match owner_map.get(p) {
+                    Some(cte) => format!("{cte}.{p}"),
+                    None => p.clone(),
+                })
+                .collect(),
+            order_by: order_by
+                .iter()
+                .map(|(o, d)| {
+                    (
+                        match owner_map.get(o) {
+                            Some(cte) => format!("{cte}.{o}"),
+                            None => o.clone(),
+                        },
+                        *d,
+                    )
+                })
+                .collect(),
         },
         other => other.clone(),
     }
@@ -2899,6 +3798,8 @@ mod tests {
                 dim_column: key.to_string(),
                 relationship: rolap_semantic::Relationship::ManyToOne,
             }),
+            parent_dimension: None,
+            bridge: None,
             hierarchies: vec![],
             is_calendar: false,
             py_day_column: None,
@@ -2920,6 +3821,8 @@ mod tests {
                 dim("Product", "foodmart.product", "product_id"),
             ],
             roles: vec![],
+            final_required: false,
+            aggregate_tables: vec![],
         }
     }
 
@@ -2939,6 +3842,7 @@ mod tests {
             cube,
             slicer,
             security,
+            havings: Vec::new(),
             base: RelNode::Scan {
                 table: cube.fact_table.clone(),
             },
@@ -2951,6 +3855,7 @@ mod tests {
                 "Unit Sales".to_string(),
                 Expr::Column("Unit Sales".to_string()),
             )],
+            weighted_bridges: Vec::new(),
         }
     }
 
@@ -3306,5 +4211,255 @@ cube:
         let ir = crate::Resolver::new(&model).resolve(&ast, None).unwrap();
         let err = lower(&ir, &model, &BTreeMap::new()).unwrap_err();
         assert!(matches!(err, LowerError::UnsupportedShape(_)), "{err:?}");
+    }
+
+    #[test]
+    fn multi_hop_snowflake_chain_topologically_orders_joins() {
+        let yaml = r#"
+cube:
+  name: EnterpriseSales
+  datasource: clickhouse_prod
+  fact_table: dw.fact_sales
+  grain: one line item
+  measures:
+    - name: Revenue
+      column: amount
+      aggregation: sum
+  dimensions:
+    - name: Country
+      table: dw.dim_country
+      parent_dimension: City
+      join:
+        fact_column: country_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Country
+          levels:
+            - name: Country Name
+              column: country_name
+    - name: Store
+      table: dw.dim_store
+      join:
+        fact_column: store_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Store
+          levels:
+            - name: Store Name
+              column: store_name
+    - name: City
+      table: dw.dim_city
+      parent_dimension: Store
+      join:
+        fact_column: city_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: City
+          levels:
+            - name: City Name
+              column: city_name
+"#;
+        let model = SemanticModel::load_str(yaml, "snow.yaml").unwrap();
+        let ast = rolap_mdx::parse_mdx(
+            "SELECT {[Measures].[Revenue]} ON COLUMNS, {[Country].[Country Name].Members} ON ROWS FROM [EnterpriseSales]",
+        )
+        .unwrap();
+        let ir = crate::Resolver::new(&model).resolve(&ast, None).unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        let rendered = plan.render();
+        let pos_store = rendered.find("dw.dim_store.id").expect("store join");
+        let pos_city = rendered.find("dw.dim_city.id").expect("city join");
+        let pos_country = rendered.find("dw.dim_country.id").expect("country join");
+        assert!(pos_country < pos_city && pos_city < pos_store, "join chain order: {rendered}");
+    }
+
+    #[test]
+    fn weighted_m2m_bridge_scales_additive_measures_with_rls() {
+        let yaml = r#"
+cube:
+  name: AccountRevenue
+  datasource: clickhouse_prod
+  fact_table: fin.fact_tx
+  grain: one transaction
+  final_required: true
+  measures:
+    - name: Allocated Amount
+      column: amount
+      aggregation: sum
+    - name: Tx Count
+      aggregation: count
+  dimensions:
+    - name: Account
+      table: fin.dim_account
+      bridge:
+        bridge_table: fin.bridge_tx_account
+        fact_column: tx_id
+        bridge_fact_column: tx_id
+        bridge_dim_column: account_id
+        dim_column: id
+        weight_column: split_weight
+      hierarchies:
+        - name: Account
+          levels:
+            - name: Account Name
+              column: account_name
+  roles:
+    - name: Restricted
+      row_security:
+        dimension: Account
+        predicate: "account_name = 'Core'"
+"#;
+        let model = SemanticModel::load_str(yaml, "m2m.yaml").unwrap();
+        let ast = rolap_mdx::parse_mdx(
+            "SELECT {[Measures].[Allocated Amount], [Measures].[Tx Count]} ON COLUMNS, {[Account].[Account Name].Members} ON ROWS FROM [AccountRevenue]",
+        )
+        .unwrap();
+        let ir = crate::Resolver::new(&model)
+            .resolve(&ast, Some("Restricted"))
+            .unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        let rendered = plan.render();
+        assert!(rendered.contains("Scan fin.fact_tx FINAL"), "{rendered}");
+        assert!(rendered.contains("fin.bridge_tx_account"), "{rendered}");
+        assert!(rendered.contains("split_weight"), "{rendered}");
+        assert!(rendered.contains("weighted_fact"), "{rendered}");
+        assert!(rendered.contains("'Core'"), "ADR-0001 RLS must remain: {rendered}");
+    }
+
+    #[test]
+    fn filter_set_pushes_measures_to_having_and_dims_to_where() {
+        let text = include_str!("../tests/fixtures/foodmart.yaml");
+        let model = SemanticModel::load_str(text, "foodmart.yaml").unwrap();
+        let ast = rolap_mdx::parse_mdx(
+            "SELECT {[Measures].[Unit Sales]} ON COLUMNS, Filter({[Product].[Product Family].Members}, [Measures].[Store Sales] > 500 AND [Product].[Product Family] <> 'Non-Consumable') ON ROWS FROM [Sales]",
+        )
+        .unwrap();
+        let ir = crate::Resolver::new(&model).resolve(&ast, None).unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        let rendered = plan.render();
+        assert!(rendered.contains("Having"), "{rendered}");
+        assert!(rendered.contains("Store Sales"), "{rendered}");
+        assert!(rendered.contains("Non-Consumable"), "{rendered}");
+    }
+
+    #[test]
+    fn time_intelligence_windows_preserve_security_filter_inside_cte() {
+        let yaml = r#"
+cube:
+  name: TiCube
+  datasource: clickhouse_prod
+  fact_table: analytics.sales
+  grain: one row per order
+  measures:
+    - name: Revenue
+      column: amount
+      aggregation: sum
+    - name: YTD Revenue
+      calculated: true
+      expression: "YTD([Measures].[Revenue])"
+    - name: Prior Revenue
+      calculated: true
+      expression: "ParallelPeriod([Calendar].[Month], 1, [Measures].[Revenue])"
+    - name: Share
+      calculated: true
+      expression: "PctOfTotal([Measures].[Revenue])"
+  dimensions:
+    - name: Calendar
+      is_calendar: true
+      hierarchies:
+        - name: Calendar
+          levels:
+            - name: Year
+              column: order_date
+              time_part: year
+            - name: Month
+              column: order_date
+              time_part: month
+    - name: Region
+      hierarchies:
+        - name: Region
+          levels:
+            - name: Country
+              column: country
+  roles:
+    - name: EuOnly
+      row_security:
+        dimension: Region
+        predicate: "country = 'DE'"
+"#;
+        let model = SemanticModel::load_str(yaml, "ti.yaml").unwrap();
+        let ast = rolap_mdx::parse_mdx(
+            "SELECT {[Measures].[Revenue], [Measures].[YTD Revenue], [Measures].[Prior Revenue], [Measures].[Share]} ON COLUMNS, CrossJoin({[Calendar].[Year].Members}, {[Calendar].[Month].Members}) ON ROWS FROM [TiCube]",
+        )
+        .unwrap();
+        let ir = crate::Resolver::new(&model)
+            .resolve(&ast, Some("EuOnly"))
+            .unwrap();
+        let plan = lower(&ir, &model, &BTreeMap::new()).unwrap();
+        let rendered = plan.render();
+        assert!(rendered.contains("CTE ti_base"), "{rendered}");
+        assert!(rendered.contains("Filter (analytics.sales.country Eq 'DE')"), "{rendered}");
+        assert!(rendered.contains("RunningSum"), "{rendered}");
+        assert!(rendered.contains("Lag { offset: 1 }"), "{rendered}");
+        assert!(rendered.contains("ShareOfTotal"), "{rendered}");
+    }
+
+    #[test]
+    fn aggregate_table_routing_rewrites_coarse_queries() {
+        let yaml = r#"
+cube:
+  name: SalesWithMv
+  datasource: clickhouse_prod
+  fact_table: dw.fact_lineitem
+  grain: one lineitem
+  measures:
+    - name: Revenue
+      column: revenue
+      aggregation: sum
+  dimensions:
+    - name: Time
+      table: dw.dim_time
+      join:
+        fact_column: time_id
+        dim_column: id
+        relationship: many_to_one
+      hierarchies:
+        - name: Time
+          levels:
+            - name: Year
+              column: yr
+            - name: Month
+              column: mo
+  aggregate_tables:
+    - name: agg_yearly
+      table: dw.mv_sales_yearly
+      grain_dimensions:
+        - Time.Year
+      measures:
+        - Revenue
+      measure_columns:
+        Revenue: revenue_sum
+"#;
+        let model = SemanticModel::load_str(yaml, "mv.yaml").unwrap();
+        let coarse_ast = rolap_mdx::parse_mdx(
+            "SELECT {[Measures].[Revenue]} ON COLUMNS, {[Time].[Year].Members} ON ROWS FROM [SalesWithMv]",
+        )
+        .unwrap();
+        let coarse_ir = crate::Resolver::new(&model).resolve(&coarse_ast, None).unwrap();
+        let coarse_plan = lower(&coarse_ir, &model, &BTreeMap::new()).unwrap();
+        assert_eq!(coarse_plan.effective_table.as_deref(), Some("dw.mv_sales_yearly"));
+        assert!(coarse_plan.render().contains("Scan dw.mv_sales_yearly"));
+
+        let fine_ast = rolap_mdx::parse_mdx(
+            "SELECT {[Measures].[Revenue]} ON COLUMNS, {[Time].[Month].Members} ON ROWS FROM [SalesWithMv]",
+        )
+        .unwrap();
+        let fine_ir = crate::Resolver::new(&model).resolve(&fine_ast, None).unwrap();
+        let fine_plan = lower(&fine_ir, &model, &BTreeMap::new()).unwrap();
+        assert!(fine_plan.effective_table.is_none());
+        assert!(fine_plan.render().contains("Scan dw.fact_lineitem"));
     }
 }

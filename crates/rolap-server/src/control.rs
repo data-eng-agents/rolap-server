@@ -23,8 +23,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use rolap_audit::{
-    CentralAuditManager, EventDispatcher, EventFilter, EventStatus, EventType, QueryFilter,
-    QueryStatus, SharedReportSink, StoredPivotReport, SystemEvent,
+    CentralAuditManager, DurableTask, EventDispatcher, EventFilter, EventStatus, EventType,
+    QueryFilter, QueryStatus, SharedReportSink, StoredPivotReport, SystemEvent, TaskFilter,
+    TaskStatus,
 };
 use rolap_cache::CacheManager;
 use rolap_semantic::rbac::UserPrincipal;
@@ -164,20 +165,29 @@ pub fn router(state: ControlState) -> Router {
         .route("/logs/events", get(list_events).delete(purge_events))
         .route("/logs/events/recent", get(recent_events))
         .route("/logs/events/stream", get(stream_events))
+        .route("/logs/events/export", get(export_events))
+        .route("/logs/queries/export", get(export_queries))
         .route("/logs/summary", get(audit_summary))
         .route("/queries/active", get(list_active_queries))
         .route("/queries/{request_id}/cancel", post(cancel_active_query))
+        .route("/tasks", get(list_tasks))
+        .route("/tasks/{task_id}", get(get_task))
+        .route("/tasks/{task_id}/cancel", post(cancel_task))
         .route("/cache/stats", get(cache_stats))
         .route("/cache/invalidate", post(cache_invalidate))
-        .route("/catalogs", get(list_catalogs))
-        .route("/datasources", get(list_datasources))
+        .route("/catalogs", get(list_catalogs).post(register_catalog))
+        .route("/datasources", get(list_datasources).post(register_datasource))
         .route("/catalog/tables", get(list_catalog_tables))
         .route("/catalog/columns", get(list_catalog_columns))
         .route("/catalog/preview", get(preview_catalog_table))
         .route("/semantic/query", post(semantic_query))
         .route("/semantic/drillthrough", post(semantic_drillthrough))
+        .route("/mdx/explain", post(explain_mdx))
         .route("/pivot/reports", get(list_pivot_reports).post(create_pivot_report))
         .route("/pivot/reports/{id}", get(get_pivot_report))
+        .route("/lakehouse/iceberg/tables", get(list_iceberg_tables))
+        .route("/lakehouse/iceberg/snapshots", get(list_iceberg_snapshots))
+        .route("/lakehouse/iceberg/maintenance", post(iceberg_maintenance))
         .route("/mcp", post(mcp_rpc))
         .with_state(state)
 }
@@ -427,15 +437,21 @@ pub const CAPABILITIES: &[&str] = &[
     "logs.events",
     "logs.events.recent",
     "logs.events.stream",
+    "logs.export",
     "logs.summary",
     "queries.manage",
+    "tasks.manage",
     "cache.manage",
     "catalogs.list",
+    "catalogs.manage",
     "datasources.list",
+    "datasources.manage",
     "catalog.introspect",
     "semantic.query",
     "semantic.drillthrough",
+    "mdx.explain",
     "pivot.reports",
+    "lakehouse.iceberg",
     "mcp.tools",
     "pgwire.sql",
 ];
@@ -935,12 +951,202 @@ async fn list_catalogs(State(state): State<ControlState>, headers: HeaderMap) ->
     Json(catalogs_payload(&state.app)).into_response()
 }
 
+/// `POST /catalogs` — register or update an XMLA catalog live from YAML content.
+async fn register_catalog(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let Some(yaml) = body.get("yaml").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        return bad_request("request body must include non-empty 'yaml' string");
+    };
+    let origin = body
+        .get("schema_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("live_sync.yaml");
+    let model = match rolap_semantic::SemanticModel::load_str(yaml, origin) {
+        Ok(m) => m,
+        Err(e) => return bad_request(format!("schema validation failed: {e}")),
+    };
+    let mut name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            model
+                .cubes()
+                .first()
+                .and_then(|c| c.catalog.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| state.app.primary_catalog_name())
+        });
+    if name.is_empty() {
+        name = "Default".to_string();
+    }
+    let schema_path = body
+        .get("schema_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let cubes: Vec<String> = model.cubes().iter().map(|c| c.name.clone()).collect();
+    state.app.register_catalog(name.clone(), model, schema_path);
+    state.cache.invalidate_catalog(&name);
+    state
+        .dispatcher
+        .dispatch_and_persist(
+            SystemEvent::new(EventType::CatalogRegistered, EventStatus::Ok)
+                .actor("control_plane")
+                .target(name.clone())
+                .detail(format!("cubes={}", cubes.join(","))),
+        )
+        .await;
+    Json(json!({
+        "registered": true,
+        "name": name,
+        "cubes": cubes,
+        "catalogs": catalogs_payload(&state.app),
+    }))
+    .into_response()
+}
+
 /// `GET /datasources` — list registered datasources without credential secrets.
 async fn list_datasources(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
     Json(datasources_payload(&state.app)).into_response()
+}
+
+/// `POST /datasources` — register or update a physical datasource live (without returning secrets).
+async fn register_datasource(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let Some(name) = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return bad_request("request body must include non-empty 'name'");
+    };
+    let Some(kind_val) = body.get("kind") else {
+        return bad_request("request body must include 'kind'");
+    };
+    let kind: rolap_semantic::DatasourceKind = match serde_json::from_value(kind_val.clone()) {
+        Ok(k) => k,
+        Err(e) => return bad_request(format!("invalid datasource kind: {e}")),
+    };
+    let Some(endpoint) = body
+        .get("endpoint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return bad_request("request body must include non-empty 'endpoint'");
+    };
+    let database = body
+        .get("database")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let username = body
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let password_ref = body
+        .get("password_ref")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let options: BTreeMap<String, String> = body
+        .get("options")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let connect = body.get("connect").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let resolved_password = body
+        .get("password")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            password_ref
+                .as_deref()
+                .and_then(|r| std::env::var(r.strip_prefix("env:").unwrap_or(r).trim()).ok())
+                .unwrap_or_default()
+        });
+
+    let cfg = rolap_semantic::DatasourceConfig {
+        name: name.clone(),
+        kind,
+        endpoint: endpoint.clone(),
+        database: database.clone(),
+        username: username.clone(),
+        password_ref,
+        options: options.clone(),
+    };
+
+    let connector = if connect {
+        match pipeline::build_connector_for(
+            kind,
+            &endpoint,
+            &username,
+            &resolved_password,
+            &database,
+            &options,
+        ) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                let safe_err = rolap_logging::redact_secret(&e.to_string());
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("cannot connect datasource '{name}': {safe_err}") })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    state.app.register_datasource(cfg, connector);
+    let redacted_ep = rolap_logging::redact_connection_string(&endpoint);
+    state
+        .dispatcher
+        .dispatch_and_persist(
+            SystemEvent::new(EventType::DatasourceUpdated, EventStatus::Ok)
+                .actor("control_plane")
+                .target(name.clone())
+                .detail(format!("kind={} endpoint={redacted_ep} connected={connect}", kind.as_str())),
+        )
+        .await;
+
+    Json(json!({
+        "registered": true,
+        "name": name,
+        "connected": connect,
+        "datasources": datasources_payload(&state.app),
+    }))
+    .into_response()
 }
 
 fn is_safe_catalog_part(s: &str) -> bool {
@@ -1951,6 +2157,155 @@ async fn execute_semantic_query(
     }
 }
 
+/// `POST /mdx/explain` — compiles an MDX statement through parse, OLAP IR + RLS
+/// injection, Relational IR lowering (showing MV / aggregate-table routing),
+/// and dialect SQL generation without executing against the warehouse.
+async fn explain_mdx(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let principal = match gate_principal(&state, &headers, principal_ext) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    execute_explain_mdx(&state, &principal, &body).await
+}
+
+async fn execute_explain_mdx(
+    state: &ControlState,
+    principal: &UserPrincipal,
+    body: &Value,
+) -> Response {
+    let Some(mdx) = body
+        .get("mdx")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return bad_request("request body must include non-empty 'mdx' string");
+    };
+    let catalog_opt = body
+        .get("catalog")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_role = body
+        .get("role")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dialect_override = body
+        .get("dialect")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let catalog_name = catalog_opt
+        .map(ToString::to_string)
+        .unwrap_or_else(|| state.app.catalogs().primary_name());
+    let Some(model) = state.app.model_for_catalog(catalog_opt) else {
+        return bad_request(format!("unknown catalog '{catalog_name}'"));
+    };
+
+    let ast = match rolap_mdx::parse_mdx(mdx) {
+        Ok(a) => a,
+        Err(errs) => return bad_request(format!("MDX parse error: {errs:?}")),
+    };
+    let (ir, effective_role) =
+        match rolap_ir::Resolver::new(&model).resolve_for_principal(&ast, principal, requested_role) {
+            Ok(pair) => pair,
+            Err(e) => return bad_request(format!("MDX resolve error: {e}")),
+        };
+    let session = principal.session_map();
+    let plan = match rolap_ir::lower(&ir, &model, &session) {
+        Ok(p) => p,
+        Err(e) => return bad_request(format!("MDX lowering error: {e}")),
+    };
+    if let Err(e) = rolap_governor::check_cardinality(&plan.root, state.app.limits()) {
+        return bad_request(format!("query refused by governor: {e}"));
+    }
+
+    let (connector, exec_path) = state.app.resolve_execution_target(&model, Some(&plan.cube_name));
+    let backend = dialect_override.unwrap_or_else(|| match &exec_path {
+        Some(rolap_ir::ExecutionPath::DuckDbFederation { .. }) => "duckdb",
+        _ => connector.name(),
+    });
+    let caps = match backend {
+        "clickhouse" | "doris" | "starrocks" | "duckdb" | "postgres" => rolap_connector::Capabilities {
+            dialect_id: match backend {
+                "doris" => "doris",
+                "starrocks" => "starrocks",
+                "duckdb" => "duckdb",
+                "postgres" => "postgres",
+                _ => "clickhouse",
+            },
+            ..connector.capabilities()
+        },
+        _ => connector.capabilities(),
+    };
+    let sql = match rolap_sql::compile(&plan.root, backend, &caps) {
+        Ok(s) => s,
+        Err(e) => return bad_request(format!("SQL compilation error: {e}")),
+    };
+
+    let used_aggregate_table = plan.effective_table.is_some();
+    let effective_table = plan
+        .effective_table
+        .clone()
+        .unwrap_or_else(|| plan.fact_table.clone());
+    let has_rls = matches!(ir, rolap_ir::OlapIr::SecurityFilter { .. })
+        || serde_json::to_string(&ir)
+            .map(|s| s.contains("SecurityFilter"))
+            .unwrap_or(false);
+
+    let stages = vec![
+        json!({
+            "id": "mdx_ast",
+            "title": "1. MDX AST",
+            "summary": format!("Parsed {} axis/axes, {} WITH member(s), drillthrough={}", ast.axes.len(), ast.with_members.len(), ast.drillthrough_max_rows.is_some()),
+            "detail": format!("cube={} | axes={} | measures={}", plan.cube_name, ast.axes.len(), plan.measure_columns.join(", ")),
+        }),
+        json!({
+            "id": "olap_ir",
+            "title": "2. OLAP IR & ADR-0001 RLS",
+            "summary": if has_rls { format!("Row-level security predicate injected in OLAP IR (role={})", effective_role.as_deref().unwrap_or("default")) } else { "No active row-security filter for principal".to_string() },
+            "detail": format!("catalog={} | security_injected={}", catalog_name, has_rls),
+        }),
+        json!({
+            "id": "rel_plan",
+            "title": "3. Relational Plan & Aggregate Routing",
+            "summary": if used_aggregate_table { format!("Routed to materialized aggregate table '{}'", effective_table) } else { format!("Scanning base fact table '{}'", plan.fact_table) },
+            "detail": format!("effective_table={} | used_aggregate_table={} | projected_measures={}", effective_table, used_aggregate_table, plan.measure_columns.join(", ")),
+        }),
+        json!({
+            "id": "dialect_sql",
+            "title": "4. Dialect SQL & Capabilities",
+            "summary": format!("Compiled for '{}' dialect (CTE={}, window={}, mv_rewrite={})", caps.dialect_id, caps.supports_cte, caps.supports_window_functions, caps.materialized_view_rewrite),
+            "detail": sql.clone(),
+        }),
+    ];
+
+    Json(json!({
+        "ok": true,
+        "catalog": catalog_name,
+        "cube": plan.cube_name,
+        "backend": backend,
+        "fact_table": plan.fact_table,
+        "effective_table": effective_table,
+        "used_aggregate_table": used_aggregate_table,
+        "has_rls": has_rls,
+        "role": effective_role,
+        "mdx": mdx,
+        "sql": sql,
+        "stages": stages,
+        "olap_ir": ir,
+        "rel_plan": plan,
+    }))
+    .into_response()
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedSemanticTable {
     columns: Vec<Value>,
@@ -2429,6 +2784,1010 @@ async fn mcp_rpc(
     (StatusCode::OK, Json(reply)).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Durable Tasks, Audit CSV/JSONL Exports & Guarded Iceberg Maintenance
+// ---------------------------------------------------------------------------
+
+const TASK_STATUS_NAMES: [&str; 6] = [
+    "queued",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "stale_recovered",
+];
+
+fn parse_task_status(raw: &str) -> Result<TaskStatus, String> {
+    TaskStatus::parse(raw).ok_or_else(|| {
+        format!(
+            "unknown task status '{raw}'; expected one of {}",
+            TASK_STATUS_NAMES.join(", ")
+        )
+    })
+}
+
+/// `GET /tasks?status=&task_type=&page=&page_size=`.
+async fn list_tasks(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let status = match params
+        .get("status")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match parse_task_status(raw) {
+            Ok(st) => Some(st),
+            Err(msg) => return bad_request(msg),
+        },
+        None => None,
+    };
+    let task_type = params
+        .get("task_type")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let page = match parse_bounded(&params, "page", 0, 0, MAX_PAGE) {
+        Ok(p) => p,
+        Err(msg) => return bad_request(msg),
+    };
+    let page_size = match parse_bounded(&params, "page_size", DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE) {
+        Ok(ps) => ps,
+        Err(msg) => return bad_request(msg),
+    };
+    let filter = TaskFilter {
+        status,
+        task_type,
+        page,
+        page_size,
+    };
+    let res = match state.audit.list_tasks(&filter).await {
+        Ok(p) => p,
+        Err(e) => return sink_failure(e),
+    };
+    let has_prev = res.page > 0 && res.total > 0;
+    let has_next = res.page.saturating_add(1).saturating_mul(res.page_size) < res.total;
+    Json(json!({
+        "entries": res.entries,
+        "total": res.total,
+        "page": res.page,
+        "page_size": res.page_size,
+        "has_next": has_next,
+        "has_prev": has_prev,
+    }))
+    .into_response()
+}
+
+/// `GET /tasks/{task_id}`.
+async fn get_task(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let uuid = match uuid::Uuid::parse_str(task_id.trim()) {
+        Ok(u) => u,
+        Err(e) => return bad_request(format!("task_id must be a UUID: {e}")),
+    };
+    match state.audit.get_task(uuid).await {
+        Ok(Some(task)) => Json(task).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("task '{uuid}' not found") })),
+        )
+            .into_response(),
+        Err(e) => sink_failure(e),
+    }
+}
+
+/// `POST /tasks/{task_id}/cancel` — cancel an active (`queued`/`running`) durable task.
+async fn cancel_task(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+    Path(task_id): Path<String>,
+    body: String,
+) -> Response {
+    let principal = match gate_principal(&state, &headers, principal_ext) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let uuid = match uuid::Uuid::parse_str(task_id.trim()) {
+        Ok(u) => u,
+        Err(e) => return bad_request(format!("task_id must be a UUID: {e}")),
+    };
+    let reason = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty());
+
+    let existing = match state.audit.get_task(uuid).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("task '{uuid}' not found") })),
+            )
+                .into_response();
+        }
+        Err(e) => return sink_failure(e),
+    };
+
+    if !existing.status.is_active() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("task '{uuid}' is already in terminal state '{}'", existing.status.as_str()),
+                "task": existing,
+            })),
+        )
+            .into_response();
+    }
+
+    match state.audit.cancel_task(uuid, reason.as_deref()).await {
+        Ok(true) => {
+            state
+                .dispatcher
+                .dispatch_and_persist(
+                    SystemEvent::new(EventType::TaskCancelled, EventStatus::Warn)
+                        .actor(principal.username.clone())
+                        .target(existing.target.clone().unwrap_or_else(|| uuid.to_string()))
+                        .detail(format!(
+                            "task_id={uuid} task_type={} reason={}",
+                            existing.task_type,
+                            reason.as_deref().unwrap_or("cancelled via control plane")
+                        )),
+                )
+                .await;
+            let updated = state.audit.get_task(uuid).await.ok().flatten();
+            Json(json!({
+                "cancelled": true,
+                "task_id": uuid,
+                "task": updated,
+            }))
+            .into_response()
+        }
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("task '{uuid}' is no longer active") })),
+        )
+            .into_response(),
+        Err(e) => sink_failure(e),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Csv,
+    Jsonl,
+}
+
+fn parse_export_format(params: &HashMap<String, String>) -> Result<ExportFormat, String> {
+    let raw = params
+        .get("format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    match raw.as_deref() {
+        None | Some("csv") => Ok(ExportFormat::Csv),
+        Some("jsonl") | Some("ndjson") => Ok(ExportFormat::Jsonl),
+        Some(other) => Err(format!(
+            "unsupported export format '{other}'; expected 'csv' or 'jsonl'"
+        )),
+    }
+}
+
+/// Escape one CSV field and neutralize spreadsheet formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`).
+fn csv_cell_safe(raw: &str) -> String {
+    let trimmed = raw;
+    let neutralized = match trimmed.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{trimmed}"),
+        _ => trimmed.to_string(),
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
+    }
+}
+
+fn write_csv_row(out: &mut String, cells: &[&str]) {
+    for (idx, cell) in cells.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&csv_cell_safe(cell));
+    }
+    out.push('\n');
+}
+
+const DEFAULT_EXPORT_LIMIT: usize = 1000;
+const MAX_EXPORT_LIMIT: usize = 10_000;
+
+/// `GET /logs/queries/export?format=csv|jsonl&limit=...&search=&status=&cube=&user=&from=&to=`.
+async fn export_queries(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let format = match parse_export_format(&params) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
+    };
+    let limit = match parse_bounded(&params, "limit", DEFAULT_EXPORT_LIMIT, 1, MAX_EXPORT_LIMIT) {
+        Ok(l) => l,
+        Err(msg) => return bad_request(msg),
+    };
+    let mut filter = match filter_from(&params) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
+    };
+    filter.page = 0;
+
+    let mut entries = Vec::new();
+    let chunk_size = MAX_PAGE_SIZE;
+    while entries.len() < limit {
+        filter.page_size = (limit - entries.len()).min(chunk_size);
+        let page = match state.app.query_log().query_page(&filter).await {
+            Ok(p) => p,
+            Err(e) => return sink_failure(e),
+        };
+        if page.entries.is_empty() {
+            break;
+        }
+        let fetched = page.entries.len();
+        entries.extend(page.entries);
+        if fetched < filter.page_size || entries.len() >= page.total {
+            break;
+        }
+        filter.page += 1;
+    }
+
+    match format {
+        ExportFormat::Csv => {
+            let mut body = String::new();
+            write_csv_row(
+                &mut body,
+                &[
+                    "request_id",
+                    "user_id",
+                    "tenant_id",
+                    "cube",
+                    "status",
+                    "backend",
+                    "started_at",
+                    "duration_ms",
+                    "row_count",
+                    "error_message",
+                    "mdx_text",
+                    "compiled_sql",
+                ],
+            );
+            for e in &entries {
+                let req_id = e.request_id.to_string();
+                let user_id = e.user_id.to_string();
+                let tenant_id = e.tenant_id.map(|t| t.to_string()).unwrap_or_default();
+                let started = e.started_at.to_rfc3339();
+                let duration = e.duration_ms.map(|d| d.to_string()).unwrap_or_default();
+                let rows = e.row_count.map(|r| r.to_string()).unwrap_or_default();
+                write_csv_row(
+                    &mut body,
+                    &[
+                        &req_id,
+                        &user_id,
+                        &tenant_id,
+                        &e.cube,
+                        e.status.as_str(),
+                        e.backend.as_deref().unwrap_or(""),
+                        &started,
+                        &duration,
+                        &rows,
+                        e.error_message.as_deref().unwrap_or(""),
+                        &e.mdx_text,
+                        e.compiled_sql.as_deref().unwrap_or(""),
+                    ],
+                );
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"rolap-query-log.csv\"",
+                )
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+        ExportFormat::Jsonl => {
+            let mut body = String::new();
+            for e in &entries {
+                if let Ok(line) = serde_json::to_string(e) {
+                    body.push_str(&line);
+                    body.push('\n');
+                }
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"rolap-query-log.jsonl\"",
+                )
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+    }
+}
+
+/// `GET /logs/events/export?format=csv|jsonl&limit=...&search=&event_type=&status=&request_id=&from=&to=`.
+async fn export_events(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let format = match parse_export_format(&params) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
+    };
+    let limit = match parse_bounded(&params, "limit", DEFAULT_EXPORT_LIMIT, 1, MAX_EXPORT_LIMIT) {
+        Ok(l) => l,
+        Err(msg) => return bad_request(msg),
+    };
+    let mut filter = match event_filter_from(&params) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
+    };
+    filter.page = 0;
+
+    let mut entries = Vec::new();
+    let chunk_size = MAX_PAGE_SIZE;
+    while entries.len() < limit {
+        filter.page_size = (limit - entries.len()).min(chunk_size);
+        let page = match state.audit.list_events(&filter).await {
+            Ok(p) => p,
+            Err(e) => return sink_failure(e),
+        };
+        if page.entries.is_empty() {
+            break;
+        }
+        let fetched = page.entries.len();
+        entries.extend(page.entries);
+        if fetched < filter.page_size || entries.len() >= page.total {
+            break;
+        }
+        filter.page += 1;
+    }
+
+    match format {
+        ExportFormat::Csv => {
+            let mut body = String::new();
+            write_csv_row(
+                &mut body,
+                &[
+                    "event_id",
+                    "created_at",
+                    "event_type",
+                    "status",
+                    "actor",
+                    "target",
+                    "request_id",
+                    "detail",
+                ],
+            );
+            for e in &entries {
+                let ev_id = e.event_id.to_string();
+                let created = e.created_at.to_rfc3339();
+                let req_id = e.request_id.map(|r| r.to_string()).unwrap_or_default();
+                write_csv_row(
+                    &mut body,
+                    &[
+                        &ev_id,
+                        &created,
+                        e.event_type.as_str(),
+                        e.status.as_str(),
+                        e.actor.as_deref().unwrap_or(""),
+                        e.target.as_deref().unwrap_or(""),
+                        &req_id,
+                        e.detail.as_deref().unwrap_or(""),
+                    ],
+                );
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"rolap-system-events.csv\"",
+                )
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+        ExportFormat::Jsonl => {
+            let mut body = String::new();
+            for e in &entries {
+                if let Ok(line) = serde_json::to_string(e) {
+                    body.push_str(&line);
+                    body.push('\n');
+                }
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"rolap-system-events.jsonl\"",
+                )
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+    }
+}
+
+fn select_lakehouse_datasource(
+    state: &ControlState,
+    requested: Option<&str>,
+) -> (Option<String>, Vec<rolap_semantic::DatasourceSummary>) {
+    let summaries = state.app.datasource_summaries();
+    let lakehouse_sources: Vec<_> = summaries.iter().filter(|s| s.is_lakehouse).cloned().collect();
+    let chosen = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| lakehouse_sources.first().map(|s| s.name.clone()));
+    (chosen, lakehouse_sources)
+}
+
+fn validate_iceberg_table_ref(raw: &str) -> Result<(Vec<String>, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("table must not be empty".to_string());
+    }
+    let parts: Vec<String> = trimmed.split('.').map(|s| s.trim().to_string()).collect();
+    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| !is_safe_catalog_part(p)) {
+        return Err(format!(
+            "invalid Iceberg table reference '{trimmed}'; expected table, schema.table, or catalog.schema.table"
+        ));
+    }
+    Ok((parts.clone(), parts.join(".")))
+}
+
+fn quote_sql_literal(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "''"))
+}
+
+/// `GET /lakehouse/iceberg/tables?datasource=`.
+async fn list_iceberg_tables(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let requested = params
+        .get("datasource")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (chosen_ds, lakehouse_sources) = select_lakehouse_datasource(&state, requested);
+    let connector = state.app.connector_for_datasource(chosen_ds.as_deref());
+    let engine = connector.name().to_string();
+
+    if engine != "duckdb" && chosen_ds.is_none() {
+        return Json(json!({
+            "datasource": chosen_ds,
+            "engine": engine,
+            "datasources": lakehouse_sources,
+            "tables": [],
+            "note": "No Iceberg / DuckDB lakehouse datasource registered yet.",
+        }))
+        .into_response();
+    }
+
+    let sql = "SELECT CASE WHEN database_name IS NOT NULL AND database_name != 'memory' \
+               THEN database_name || '.' || schema_name ELSE schema_name END AS schema_name, \
+               table_name, estimated_size \
+               FROM duckdb_tables() \
+               WHERE internal = false AND schema_name NOT IN ('information_schema', 'pg_catalog') \
+               ORDER BY schema_name, table_name LIMIT 200";
+
+    match connector.execute(sql).await {
+        Ok(batches) => {
+            let (_, rows) = batches_to_table(&batches, Some(200));
+            let tables: Vec<Value> = rows
+                .into_iter()
+                .filter_map(|row| {
+                    let schema_name = row.first().map(json_cell_to_string).unwrap_or_default();
+                    let table_name = row.get(1).map(json_cell_to_string).unwrap_or_default();
+                    if table_name.is_empty() {
+                        return None;
+                    }
+                    let full_name = if schema_name.is_empty() {
+                        table_name.clone()
+                    } else {
+                        format!("{schema_name}.{table_name}")
+                    };
+                    let estimated_rows = row.get(2).and_then(json_cell_to_u64);
+                    Some(json!({
+                        "schema": schema_name,
+                        "name": table_name,
+                        "full_name": full_name,
+                        "estimated_rows": estimated_rows,
+                    }))
+                })
+                .collect();
+            Json(json!({
+                "datasource": chosen_ds,
+                "engine": engine,
+                "datasources": lakehouse_sources,
+                "tables": tables,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let safe = rolap_logging::redact_secret(&err.to_string());
+            Json(json!({
+                "datasource": chosen_ds,
+                "engine": engine,
+                "datasources": lakehouse_sources,
+                "tables": [],
+                "note": format!("lakehouse catalog introspection unavailable: {safe}"),
+            }))
+            .into_response()
+        }
+    }
+}
+
+/// `GET /lakehouse/iceberg/snapshots?datasource=&table=`.
+async fn list_iceberg_snapshots(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let requested = params
+        .get("datasource")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let table_raw = params.get("table").map(String::as_str).unwrap_or("");
+    let (_, canonical_table) = match validate_iceberg_table_ref(table_raw) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
+    let (chosen_ds, _) = select_lakehouse_datasource(&state, requested);
+    let connector = state.app.connector_for_datasource(chosen_ds.as_deref());
+    let sql = format!(
+        "SELECT sequence_number, snapshot_id, timestamp_ms, manifest_list \
+         FROM iceberg_snapshots({}) \
+         ORDER BY sequence_number DESC LIMIT 100",
+        quote_sql_literal(&canonical_table)
+    );
+    match connector.execute(&sql).await {
+        Ok(batches) => {
+            let (columns, rows) = batches_to_table(&batches, Some(100));
+            let snapshots: Vec<Value> = rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "sequence_number": r.first().and_then(json_cell_to_u64),
+                        "snapshot_id": r.get(1).map(json_cell_to_string).unwrap_or_default(),
+                        "timestamp_ms": r.get(2).and_then(json_cell_to_u64),
+                        "manifest_list": r.get(3).map(json_cell_to_string).unwrap_or_default(),
+                    })
+                })
+                .collect();
+            Json(json!({
+                "datasource": chosen_ds,
+                "table": canonical_table,
+                "columns": columns,
+                "count": snapshots.len(),
+                "snapshots": snapshots,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": format!(
+                    "failed to query Iceberg snapshots for '{canonical_table}': {}",
+                    rolap_logging::redact_secret(&err.to_string())
+                )
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IcebergMaintenanceAction {
+    CompactDataFiles,
+    ExpireSnapshots,
+    RemoveOrphanFiles,
+    RewriteManifests,
+}
+
+impl IcebergMaintenanceAction {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact_data_files" => Ok(Self::CompactDataFiles),
+            "expire_snapshots" => Ok(Self::ExpireSnapshots),
+            "remove_orphan_files" => Ok(Self::RemoveOrphanFiles),
+            "rewrite_manifests" => Ok(Self::RewriteManifests),
+            other => Err(format!(
+                "unknown Iceberg maintenance action '{other}'; expected compact_data_files, expire_snapshots, remove_orphan_files, or rewrite_manifests"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CompactDataFiles => "compact_data_files",
+            Self::ExpireSnapshots => "expire_snapshots",
+            Self::RemoveOrphanFiles => "remove_orphan_files",
+            Self::RewriteManifests => "rewrite_manifests",
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct IcebergMaintenanceRequest {
+    #[serde(default)]
+    datasource: Option<String>,
+    table: String,
+    action: String,
+    #[serde(default = "default_true")]
+    dry_run: bool,
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    older_than_hours: Option<u64>,
+    #[serde(default)]
+    retain_last: Option<u64>,
+    #[serde(default)]
+    target_file_size_mb: Option<u64>,
+    #[serde(default)]
+    force_override: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn iceberg_maintenance_disabled_by_env() -> bool {
+    matches!(
+        std::env::var("ROLAP_ICEBERG_MAINTENANCE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0") | Some("false") | Some("off") | Some("disabled")
+    )
+}
+
+/// `POST /lakehouse/iceberg/maintenance` — guarded Dry-Run + Durable Task execution.
+async fn iceberg_maintenance(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+    body: String,
+) -> Response {
+    let principal = match gate_principal(&state, &headers, principal_ext) {
+        Ok(p) => p,
+        Err(r) => return *r;
+    };
+    let req: IcebergMaintenanceRequest = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(format!("malformed Iceberg maintenance request: {e}")),
+    };
+    let action = match IcebergMaintenanceAction::parse(&req.action) {
+        Ok(a) => a,
+        Err(msg) => return bad_request(msg),
+    };
+    let (_, canonical_table) = match validate_iceberg_table_ref(&req.table) {
+        Ok(t) => t,
+        Err(msg) => return bad_request(msg),
+    };
+
+    let (chosen_ds, _) = select_lakehouse_datasource(&state, req.datasource.as_deref());
+    let ds_label = chosen_ds.as_deref().unwrap_or("default");
+
+    let older_than_hours = req.older_than_hours.unwrap_or(match action {
+        IcebergMaintenanceAction::ExpireSnapshots => 168,
+        IcebergMaintenanceAction::RemoveOrphanFiles => 168,
+        _ => 0,
+    });
+    let retain_last = req.retain_last.unwrap_or(5);
+    let target_file_size_mb = req.target_file_size_mb.unwrap_or(256).clamp(16, 4096);
+
+    let mut warnings = Vec::new();
+    match action {
+        IcebergMaintenanceAction::ExpireSnapshots => {
+            if retain_last < 1 {
+                return bad_request("retain_last must be >= 1 for expire_snapshots");
+            }
+            if older_than_hours < 24 && !(req.force_override && req.confirm) {
+                return bad_request(format!(
+                    "expire_snapshots safety guard requires older_than_hours >= 24 (got {older_than_hours}); pass force_override=true with confirm=true to override"
+                ));
+            }
+            if older_than_hours < 24 {
+                warnings.push(format!(
+                    "Safety override active: expiring snapshots older than {older_than_hours}h (< 24h default floor)."
+                ));
+            }
+        }
+        IcebergMaintenanceAction::RemoveOrphanFiles => {
+            if older_than_hours < 72 {
+                return bad_request(format!(
+                    "remove_orphan_files safety guard hard-requires older_than_hours >= 72h to protect active writers (got {older_than_hours})"
+                ));
+            }
+            warnings.push(
+                "Ensure no external Spark/Flink/Trino writers hold uncommitted Iceberg staging files."
+                    .to_string(),
+            );
+        }
+        IcebergMaintenanceAction::CompactDataFiles | IcebergMaintenanceAction::RewriteManifests => {}
+    }
+
+    let cutoff_ts = (Utc::now() - Duration::hours(older_than_hours as i64))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let table_lit = quote_sql_literal(&canonical_table);
+    let plan_sql = match action {
+        IcebergMaintenanceAction::CompactDataFiles => vec![format!(
+            "CALL iceberg_rewrite_data_files(table => {table_lit}, target_file_size_bytes => {})",
+            target_file_size_mb * 1024 * 1024
+        )],
+        IcebergMaintenanceAction::ExpireSnapshots => vec![format!(
+            "CALL iceberg_expire_snapshots(table => {table_lit}, older_than => TIMESTAMP '{}', retain_last => {})",
+            cutoff_ts, retain_last
+        )],
+        IcebergMaintenanceAction::RemoveOrphanFiles => vec![format!(
+            "CALL iceberg_remove_orphan_files(table => {table_lit}, older_than => TIMESTAMP '{}')",
+            cutoff_ts
+        )],
+        IcebergMaintenanceAction::RewriteManifests => {
+            vec![format!("CALL iceberg_rewrite_manifests(table => {table_lit})")]
+        }
+    };
+
+    if req.dry_run {
+        state
+            .dispatcher
+            .dispatch_and_persist(
+                SystemEvent::new(EventType::LakehouseMaintenance, EventStatus::Ok)
+                    .actor(principal.username)
+                    .target(format!("{ds_label}:{canonical_table}"))
+                    .detail(format!(
+                        "action={} dry_run=true statements={}",
+                        action.as_str(),
+                        plan_sql.len()
+                    )),
+            )
+            .await;
+        return Json(json!({
+            "dry_run": true,
+            "queued": false,
+            "action": action.as_str(),
+            "datasource": chosen_ds,
+            "table": canonical_table,
+            "safeguard_ok": true,
+            "older_than_hours": older_than_hours,
+            "retain_last": retain_last,
+            "target_file_size_mb": target_file_size_mb,
+            "plan_sql": plan_sql,
+            "warnings": warnings,
+        }))
+        .into_response();
+    }
+
+    if iceberg_maintenance_disabled_by_env() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Iceberg maintenance mutations are disabled by ROLAP_ICEBERG_MAINTENANCE"
+            })),
+        )
+            .into_response();
+    }
+
+    if !req.confirm {
+        return bad_request(
+            "mutating Iceberg maintenance (dry_run=false) requires confirm=true after reviewing the dry-run plan",
+        );
+    }
+
+    let idempotency_key = format!("iceberg:{ds_label}:{canonical_table}:{}", action.as_str());
+    let checkpoint = json!({
+        "datasource": chosen_ds,
+        "table": canonical_table,
+        "action": action.as_str(),
+        "plan_sql": plan_sql,
+        "step": "queued",
+    })
+    .to_string();
+
+    let request_id = uuid::Uuid::new_v4();
+    let task = DurableTask::new(format!("iceberg_{}", action.as_str()))
+        .idempotency_key(idempotency_key)
+        .request_id(request_id)
+        .actor(principal.username.clone())
+        .target(format!("{ds_label}:{canonical_table}"))
+        .checkpoint_json(checkpoint);
+
+    let saved = match state.audit.submit_task(&task).await {
+        Ok(t) => t,
+        Err(e) => return sink_failure(e),
+    };
+
+    state
+        .dispatcher
+        .dispatch_and_persist(
+            SystemEvent::new(EventType::TaskQueued, EventStatus::Ok)
+                .actor(principal.username.clone())
+                .target(format!("{ds_label}:{canonical_table}"))
+                .request_id(request_id)
+                .detail(format!(
+                    "task_id={} action={}",
+                    saved.task_id,
+                    action.as_str()
+                )),
+        )
+        .await;
+    state
+        .dispatcher
+        .dispatch_and_persist(
+            SystemEvent::new(EventType::LakehouseMaintenance, EventStatus::Ok)
+                .actor(principal.username)
+                .target(format!("{ds_label}:{canonical_table}"))
+                .request_id(request_id)
+                .detail(format!(
+                    "task_id={} action={} dry_run=false statements={}",
+                    saved.task_id,
+                    action.as_str(),
+                    plan_sql.len()
+                )),
+        )
+        .await;
+
+    let audit_bg = state.audit.clone();
+    let dispatcher_bg = state.dispatcher.clone();
+    let connector = state.app.connector_for_datasource(chosen_ds.as_deref());
+    let task_id = saved.task_id;
+    let target_bg = format!("{ds_label}:{canonical_table}");
+    let action_name = action.as_str().to_string();
+    let plan_bg = plan_sql.clone();
+    let actor_bg = saved.actor.clone().unwrap_or_else(|| "control_plane".to_string());
+
+    tokio::spawn(async move {
+        let _ = audit_bg
+            .update_task(
+                task_id,
+                TaskStatus::Running,
+                10,
+                Some(
+                    &json!({
+                        "action": action_name,
+                        "table": canonical_table,
+                        "step": "executing",
+                    })
+                    .to_string(),
+                ),
+                None,
+                Some(Utc::now() + Duration::minutes(15)),
+            )
+            .await;
+
+        let total_steps = plan_bg.len().max(1);
+        for (idx, stmt) in plan_bg.iter().enumerate() {
+            if matches!(
+                audit_bg.get_task(task_id).await.ok().flatten().map(|t| t.status),
+                Some(TaskStatus::Cancelled)
+            ) {
+                return;
+            }
+            match connector.execute(stmt).await {
+                Ok(_) => {
+                    let pct = (((idx + 1) * 90) / total_steps).min(95) as u8;
+                    let _ = audit_bg
+                        .update_task(
+                            task_id,
+                            TaskStatus::Running,
+                            pct,
+                            Some(
+                                &json!({
+                                    "action": action_name,
+                                    "table": canonical_table,
+                                    "completed_statements": idx + 1,
+                                    "total_statements": total_steps,
+                                })
+                                .to_string(),
+                            ),
+                            None,
+                            Some(Utc::now() + Duration::minutes(15)),
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    let safe_err = rolap_logging::redact_secret(&err.to_string());
+                    let _ = audit_bg
+                        .update_task(
+                            task_id,
+                            TaskStatus::Failed,
+                            0,
+                            None,
+                            Some(&safe_err),
+                            None,
+                        )
+                        .await;
+                    dispatcher_bg
+                        .dispatch_and_persist(
+                            SystemEvent::new(EventType::TaskFailed, EventStatus::Error)
+                                .actor(actor_bg)
+                                .target(target_bg)
+                                .request_id(request_id)
+                                .detail(format!("task_id={task_id} error={safe_err}")),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        let _ = audit_bg
+            .update_task(
+                task_id,
+                TaskStatus::Succeeded,
+                100,
+                Some(
+                    &json!({
+                        "action": action_name,
+                        "table": canonical_table,
+                        "step": "completed",
+                    })
+                    .to_string(),
+                ),
+                None,
+                None,
+            )
+            .await;
+        dispatcher_bg
+            .dispatch_and_persist(
+                SystemEvent::new(EventType::TaskCompleted, EventStatus::Ok)
+                    .actor(actor_bg)
+                    .target(target_bg)
+                    .request_id(request_id)
+                    .detail(format!("task_id={task_id} action={action_name}")),
+            )
+            .await;
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "dry_run": false,
+            "queued": true,
+            "task": saved,
+            "plan_sql": plan_sql,
+            "warnings": warnings,
+        })),
+    )
+        .into_response()
+}
+
 /// What a `DELETE` is allowed to remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PurgeScope {
@@ -2726,9 +4085,10 @@ fn bad_request(message: String) -> Response {
 fn sink_failure(err: rolap_audit::Error) -> Response {
     let status = match err {
         rolap_audit::Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+        rolap_audit::Error::Conflict(_) => StatusCode::CONFLICT,
         rolap_audit::Error::Sink(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    tracing::warn!(target: "control", error = %err, "query log request failed");
+    tracing::warn!(target: "control", error = %err, "control audit/task request failed");
     (status, Json(json!({ "error": err.to_string() }))).into_response()
 }
 
@@ -2975,15 +4335,21 @@ mod tests {
                 "logs.events",
                 "logs.events.recent",
                 "logs.events.stream",
+                "logs.export",
                 "logs.summary",
                 "queries.manage",
+                "tasks.manage",
                 "cache.manage",
                 "catalogs.list",
+                "catalogs.manage",
                 "datasources.list",
+                "datasources.manage",
                 "catalog.introspect",
                 "semantic.query",
                 "semantic.drillthrough",
+                "mdx.explain",
                 "pivot.reports",
+                "lakehouse.iceberg",
                 "mcp.tools",
                 "pgwire.sql",
             ],
@@ -3667,4 +5033,502 @@ mod tests {
         let arr = tools["result"]["tools"].as_array().unwrap();
         assert_eq!(arr.len(), 4);
     }
+
+    #[tokio::test]
+    async fn post_catalogs_and_datasources_sync_live_without_exposing_secrets() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let schema_yaml = std::fs::read_to_string(&schema_path).unwrap();
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("clickhouse"));
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let auth = AuthConfig {
+            users: vec![crate::auth::AuthUser {
+                principal: UserPrincipal::admin("test"),
+                secret: crate::auth::StoredSecret::Plain("test".to_string()),
+            }],
+            jwt_hs256_secret: None,
+        };
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit,
+            dispatcher: dispatcher.clone(),
+            cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
+            auth,
+            license: rolap_license::LicenseEvaluation::default(),
+        };
+        let app_router = router(state);
+
+        let cat_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/catalogs")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "FoodMartLive",
+                            "yaml": schema_yaml,
+                            "schema_path": "live_foodmart.yaml"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cat_resp.status(), StatusCode::OK);
+        let cat_bytes = cat_resp.into_body().collect().await.unwrap().to_bytes();
+        let cat_json: Value = serde_json::from_slice(&cat_bytes).unwrap();
+        assert_eq!(cat_json["registered"], true);
+        assert_eq!(cat_json["name"], "FoodMartLive");
+
+        let ds_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/datasources")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "live_ch",
+                            "kind": "clickhouse",
+                            "endpoint": "https://user:s3cr3tPass@ch.example.com:8443",
+                            "database": "analytics",
+                            "username": "olap",
+                            "password": "topsecret_value",
+                            "connect": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ds_resp.status(), StatusCode::OK);
+        let ds_bytes = ds_resp.into_body().collect().await.unwrap().to_bytes();
+        let ds_text = String::from_utf8(ds_bytes.to_vec()).unwrap();
+        assert!(!ds_text.contains("topsecret_value"));
+        assert!(!ds_text.contains("s3cr3tPass"));
+        let ds_json: Value = serde_json::from_str(&ds_text).unwrap();
+        assert_eq!(ds_json["registered"], true);
+        assert_eq!(ds_json["name"], "live_ch");
+        assert_eq!(ds_json["connected"], false);
+
+        let ds_events = dispatcher.recent(10, Some("datasource_updated"), None);
+        assert_eq!(ds_events.len(), 1);
+        assert!(!ds_events[0].detail.as_deref().unwrap_or("").contains("s3cr3tPass"));
+    }
+
+    #[tokio::test]
+    async fn explain_mdx_returns_pipeline_stages_and_dialect_sql() {
+        use http_body_util::BodyExt;
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("clickhouse"));
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit,
+            dispatcher,
+            cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
+            auth: AuthConfig::default(),
+            license: rolap_license::LicenseEvaluation::default(),
+        };
+
+        let resp = execute_explain_mdx(
+            &state,
+            &UserPrincipal::admin("admin"),
+            &json!({
+                "mdx": "SELECT {[Measures].[Unit Sales]} ON COLUMNS, {[Time].[Year].Members} ON ROWS FROM [Sales]",
+                "dialect": "postgres"
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["cube"], "Sales");
+        assert_eq!(val["backend"], "postgres");
+        assert_eq!(val["stages"].as_array().unwrap().len(), 4);
+        assert!(val["sql"].as_str().unwrap().contains("SELECT"));
+    }
+
+    #[test]
+    fn csv_cell_safe_neutralizes_formula_injection_and_quotes_delimiters() {
+        assert_eq!(csv_cell_safe("normal"), "normal");
+        assert_eq!(csv_cell_safe("=cmd|'/C calc'!A0"), "'=cmd|'/C calc'!A0");
+        assert_eq!(csv_cell_safe("+1+2"), "'+1+2");
+        assert_eq!(csv_cell_safe("-1"), "'-1");
+        assert_eq!(csv_cell_safe("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(csv_cell_safe("hello, \"world\""), "\"hello, \"\"world\"\"\"");
+    }
+
+    #[tokio::test]
+    async fn iceberg_maintenance_safeguards_dry_run_and_durable_task_lifecycle() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("duckdb"));
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let auth = AuthConfig {
+            users: vec![crate::auth::AuthUser {
+                principal: UserPrincipal::admin("test"),
+                secret: crate::auth::StoredSecret::Plain("test".to_string()),
+            }],
+            jwt_hs256_secret: None,
+        };
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit: audit.clone(),
+            dispatcher,
+            cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
+            auth,
+            license: rolap_license::LicenseEvaluation::default(),
+        };
+        let app_router = router(state);
+
+        // 1. Safeguard rejects short expire_snapshots retention without override.
+        let bad_expire = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/lakehouse/iceberg/maintenance")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "table": "lake.sales",
+                            "action": "expire_snapshots",
+                            "older_than_hours": 4,
+                            "dry_run": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_expire.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Safeguard hard-rejects remove_orphan_files below 72h.
+        let bad_orphan = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/lakehouse/iceberg/maintenance")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "table": "lake.sales",
+                            "action": "remove_orphan_files",
+                            "older_than_hours": 48,
+                            "dry_run": false,
+                            "confirm": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_orphan.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Dry-run returns plan SQL without submitting a durable task.
+        let dry_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/lakehouse/iceberg/maintenance")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "table": "lake.sales",
+                            "action": "compact_data_files",
+                            "target_file_size_mb": 128,
+                            "dry_run": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dry_resp.status(), StatusCode::OK);
+        let dry_bytes = dry_resp.into_body().collect().await.unwrap().to_bytes();
+        let dry_json: Value = serde_json::from_slice(&dry_bytes).unwrap();
+        assert_eq!(dry_json["dry_run"], true);
+        assert_eq!(dry_json["queued"], false);
+        assert!(dry_json["plan_sql"][0]
+            .as_str()
+            .unwrap()
+            .contains("iceberg_rewrite_data_files"));
+
+        // 4. Unconfirmed mutating run is rejected.
+        let unconfirmed = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/lakehouse/iceberg/maintenance")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "table": "lake.sales",
+                            "action": "compact_data_files",
+                            "dry_run": false,
+                            "confirm": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unconfirmed.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Confirmed mutating run returns 202 Accepted and registers a durable task.
+        let run_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/lakehouse/iceberg/maintenance")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "table": "lake.sales",
+                            "action": "compact_data_files",
+                            "dry_run": false,
+                            "confirm": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+        let run_bytes = run_resp.into_body().collect().await.unwrap().to_bytes();
+        let run_json: Value = serde_json::from_slice(&run_bytes).unwrap();
+        assert_eq!(run_json["queued"], true);
+        let task_id = run_json["task"]["task_id"].as_str().unwrap().to_string();
+
+        // 6. Export CSV / JSONL endpoints work safely.
+        let csv_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/logs/queries/export?format=csv&limit=50")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let csv_bytes = csv_resp.into_body().collect().await.unwrap().to_bytes();
+        let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
+        assert!(csv_text.starts_with("request_id,user_id,tenant_id,cube,status"));
+
+        let tasks_resp = app_router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/tasks")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tasks_resp.status(), StatusCode::OK);
+        let tasks_bytes = tasks_resp.into_body().collect().await.unwrap().to_bytes();
+        let tasks_json: Value = serde_json::from_slice(&tasks_bytes).unwrap();
+        assert!(tasks_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["task_id"].as_str() == Some(&task_id)));
+    }
+
+    #[tokio::test]
+    async fn tasks_cancel_conflict_and_events_export_jsonl() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("duckdb"));
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let auth = AuthConfig {
+            users: vec![crate::auth::AuthUser {
+                principal: UserPrincipal::admin("test"),
+                secret: crate::auth::StoredSecret::Plain("test".to_string()),
+            }],
+            jwt_hs256_secret: None,
+        };
+        let queued = DurableTask::new("iceberg_expire_snapshots")
+            .idempotency_key("iceberg:lake:lake.orders:expire_snapshots")
+            .target("lake:lake.orders");
+        let task_id = queued.task_id;
+        audit.submit_task(&queued).await.expect("seed active task");
+
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit: audit.clone(),
+            dispatcher,
+            cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
+            auth,
+            license: rolap_license::LicenseEvaluation::default(),
+        };
+        let app_router = router(state);
+
+        // Duplicate mutating maintenance while task holds idempotency key -> 409 CONFLICT
+        let dup_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/lakehouse/iceberg/maintenance")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "datasource": "lake",
+                            "table": "lake.orders",
+                            "action": "expire_snapshots",
+                            "older_than_hours": 48,
+                            "dry_run": false,
+                            "confirm": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+
+        // Cancel active task -> 200 OK
+        let cancel_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/tasks/{task_id}/cancel"))
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "reason": "operator aborted" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        // Second cancel on terminal task -> 409 CONFLICT
+        let second_cancel = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/tasks/{task_id}/cancel"))
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_cancel.status(), StatusCode::CONFLICT);
+
+        // Events JSONL export returns 200 OK with ndjson header
+        let ev_resp = app_router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/logs/events/export?format=jsonl&limit=25")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ev_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-ndjson; charset=utf-8")
+        );
+    }
 }
+

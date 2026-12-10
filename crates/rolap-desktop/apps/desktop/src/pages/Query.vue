@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, RouterLink } from 'vue-router'
-import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft, Table2, Code2, Sparkles, Wand2, AlertTriangle, Braces, Files, Search } from '@lucide/vue'
+import { Play, Square, Plus, X, Copy, Download, Trash2, CheckCircle2, XCircle, Loader2, Save, Pin, ChevronUp, ChevronDown, Hash, Type, Calendar, ToggleLeft, List, Binary, CircleHelp, PanelLeft, Table2, Code2, Sparkles, Wand2, AlertTriangle, Braces, Files, Search, SlidersHorizontal, Layers } from '@lucide/vue'
 import { createColumnHelper, getCoreRowModel, useVueTable } from '@tanstack/vue-table'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useQueryTabsStore, type QueryTab } from '@/stores/queryTabs'
@@ -15,10 +15,13 @@ import { formatCell } from '@/lib/formatCell'
 import { computeColumnWidths } from '@/lib/computeColumnWidths'
 import { MDX_SNIPPETS, type CubeMeta, type MdxDiagnostic, type MdxSnippetTemplate } from '@/lib/mdxLanguage'
 import { decodePivotShareState, type PivotZoneConfig } from '@/lib/pivotMatrix'
+import { analyzeMdxOffline, type ExplainResult } from '@/lib/explainMdx'
+import { opRequiresValue, type Filter } from '@/lib/filter'
 import { buildStarterQueriesForCube } from '@/lib/wizardFlows'
 import Editor from '@/components/QueryEditor.vue'
 import CubeExplorer from '@/components/CubeExplorer.vue'
 import PivotMatrix from '@/components/PivotMatrix.vue'
+import FilterBuilder from '@/components/FilterBuilder.vue'
 import Button from '@/components/ui/button.vue'
 import Input from '@/components/ui/input.vue'
 import Label from '@/components/ui/label.vue'
@@ -50,6 +53,11 @@ const snippetsOpen = ref(false)
 const mdxDiagnostics = ref<MdxDiagnostic[]>([])
 const cursorState = ref({ line: 1, col: 1, hasSelection: false })
 const resultFilter = ref('')
+const showFilterBuilder = ref(false)
+const appliedFilters = ref<Filter[]>([])
+const showExplain = ref(false)
+const explainLoading = ref(false)
+const explainData = ref<ExplainResult | null>(null)
 
 const examples = [
   {
@@ -177,8 +185,76 @@ const gridColumns = computed(() => {
   )
 })
 
+const filterableColumns = computed(() => {
+  const cols = activeTab.value?.result?.columns ?? []
+  return cols.map((c) => {
+    const k = kindOf(c.type ?? '').kind
+    const kind: 'text' | 'numeric' | 'temporal' | 'boolean' =
+      k === 'numeric' || k === 'temporal' || k === 'boolean' || k === 'text' ? k : 'text'
+    return { name: c.name, kind }
+  })
+})
+
+function matchesCellFilter(raw: unknown, f: Filter): boolean {
+  const isNull = raw === null || raw === undefined
+  if (f.op === 'isNull') return isNull
+  if (f.op === 'isNotNull') return !isNull
+  if (isNull) return false
+  const s = String(raw)
+  const target = f.value.trim()
+  const numVal = Number(raw)
+  const targetNum = Number(target)
+  const numericReady = f.kind === 'numeric' && Number.isFinite(numVal) && Number.isFinite(targetNum)
+
+  switch (f.op) {
+    case 'eq':
+      return numericReady ? numVal === targetNum : s.toLowerCase() === target.toLowerCase()
+    case 'ne':
+      return numericReady ? numVal !== targetNum : s.toLowerCase() !== target.toLowerCase()
+    case 'gt':
+      return numericReady ? numVal > targetNum : s > target
+    case 'lt':
+      return numericReady ? numVal < targetNum : s < target
+    case 'gte':
+      return numericReady ? numVal >= targetNum : s >= target
+    case 'lte':
+      return numericReady ? numVal <= targetNum : s <= target
+    case 'between': {
+      const [lo, hi] = target.split(',').map((p) => p.trim())
+      if (!lo || !hi) return true
+      if (f.kind === 'numeric' && Number.isFinite(numVal)) {
+        return numVal >= Number(lo) && numVal <= Number(hi)
+      }
+      return s >= lo && s <= hi
+    }
+    case 'contains':
+      return s.toLowerCase().includes(target.toLowerCase())
+    case 'startsWith':
+      return s.toLowerCase().startsWith(target.toLowerCase())
+    case 'endsWith':
+      return s.toLowerCase().endsWith(target.toLowerCase())
+    case 'in': {
+      const items = target.split(',').map((p) => p.trim().toLowerCase()).filter(Boolean)
+      return items.includes(s.toLowerCase())
+    }
+    default:
+      return !opRequiresValue(f.op)
+  }
+}
+
 const filteredResultRows = computed(() => {
-  const rows = activeTab.value?.result?.rows || []
+  const cols = activeTab.value?.result?.columns || []
+  let rows = activeTab.value?.result?.rows || []
+  if (appliedFilters.value.length > 0) {
+    const colIndexMap = new Map(cols.map((c, idx) => [c.name, idx]))
+    rows = rows.filter((row) =>
+      appliedFilters.value.every((flt) => {
+        const colIdx = colIndexMap.get(flt.column)
+        if (colIdx === undefined) return true
+        return matchesCellFilter(row[colIdx], flt)
+      }),
+    )
+  }
   const q = resultFilter.value.trim().toLowerCase()
   if (!q) return rows
   return rows.filter((row) =>
@@ -475,10 +551,60 @@ const cancelQuery = () => {
 
 const showSql = ref(false)
 
+async function toggleExplainMdx() {
+  if (showExplain.value) {
+    showExplain.value = false
+    return
+  }
+  const mdx = activeTab.value?.mdx?.trim()
+  if (!mdx) return
+  showSql.value = false
+  showExplain.value = true
+  explainLoading.value = true
+  try {
+    const res = await invoke<{
+      cube?: string
+      backend?: string
+      fact_table?: string
+      effective_table?: string
+      used_aggregate_table?: boolean
+      has_rls?: boolean
+      role?: string | null
+      sql?: string
+      stages?: Array<{ id: string; title: string; summary: string; detail: string }>
+    }>('explain_mdx', { mdx })
+    explainData.value = {
+      ok: true,
+      source: 'server',
+      cube: res.cube || 'Cube',
+      backend: res.backend || 'clickhouse',
+      fact_table: res.fact_table || '',
+      effective_table: res.effective_table || res.fact_table || '',
+      used_aggregate_table: Boolean(res.used_aggregate_table),
+      has_rls: Boolean(res.has_rls),
+      role: res.role ?? null,
+      sql: res.sql,
+      stages: res.stages ?? [],
+    }
+  } catch {
+    explainData.value = analyzeMdxOffline(
+      mdx,
+      semanticCubes.value,
+      activeTab.value?.result?.sql ?? null,
+    )
+  } finally {
+    explainLoading.value = false
+  }
+}
+
 watch(
   () => activeTab.value?.id,
   () => {
     showSql.value = false
+    showExplain.value = false
+    explainData.value = null
+    showFilterBuilder.value = false
+    appliedFilters.value = []
     resultFilter.value = ''
   },
 )
@@ -1054,7 +1180,33 @@ onUnmounted(() => {
             </div>
             <button
               v-if="activeTab?.result"
-              @click="showSql = !showSql"
+              type="button"
+              @click="showFilterBuilder = !showFilterBuilder"
+              :aria-pressed="showFilterBuilder"
+              data-testid="toggle-filter-builder"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs transition-colors hover:bg-accent"
+              :class="showFilterBuilder || appliedFilters.length > 0 ? 'bg-accent font-medium text-primary' : 'text-muted-foreground'"
+              title="Toggle structured column Filter Builder"
+            >
+              <SlidersHorizontal class="h-3 w-3" />
+              Filter{{ appliedFilters.length > 0 ? ` (${appliedFilters.length})` : '' }}
+            </button>
+            <button
+              v-if="activeTab?.mdx?.trim()"
+              type="button"
+              @click="toggleExplainMdx"
+              :aria-pressed="showExplain"
+              data-testid="toggle-explain"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs transition-colors hover:bg-accent"
+              :class="showExplain ? 'bg-accent font-medium text-primary' : 'text-muted-foreground'"
+              title="Inspect MDX AST -> OLAP IR (+RLS) -> Aggregate Routing -> Dialect SQL"
+            >
+              <Layers class="h-3 w-3" />
+              Explain
+            </button>
+            <button
+              v-if="activeTab?.result"
+              @click="showExplain = false; showSql = !showSql"
               :aria-pressed="showSql"
               data-testid="toggle-sql"
               class="rounded px-1.5 py-0.5 text-xs transition-colors hover:bg-accent"
@@ -1123,6 +1275,37 @@ onUnmounted(() => {
               <Play class="h-3 w-3" /> Run again
             </button>
           </div>
+          <div v-else-if="showExplain" class="p-3 space-y-3" data-testid="mdx-explain-panel">
+            <div v-if="explainLoading" class="flex items-center gap-2 text-xs text-muted-foreground">
+              <Loader2 class="h-3.5 w-3.5 animate-spin" />
+              Compiling MDX through AST, OLAP IR, and dialect lowering...
+            </div>
+            <template v-else-if="explainData">
+              <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold text-foreground">{{ explainData.cube }}</span>
+                  <span class="text-muted-foreground">· {{ explainData.backend }}</span>
+                  <span class="font-mono text-muted-foreground">· table: {{ explainData.effective_table }}</span>
+                  <span v-if="explainData.used_aggregate_table" class="font-medium text-success">· MV Rollup Hit</span>
+                  <span v-if="explainData.has_rls" class="font-medium text-primary">· ADR-0001 RLS Active</span>
+                </div>
+                <span class="text-[11px] text-muted-foreground">
+                  {{ explainData.source === 'server' ? 'Server Compiler' : 'Offline Preview' }}
+                </span>
+              </div>
+              <div class="grid gap-2 md:grid-cols-2">
+                <div
+                  v-for="stage in explainData.stages"
+                  :key="stage.id"
+                  class="rounded-md border border-border bg-card p-2.5 space-y-1 text-xs"
+                >
+                  <div class="font-semibold text-foreground">{{ stage.title }}</div>
+                  <div class="text-muted-foreground">{{ stage.summary }}</div>
+                  <pre class="overflow-x-auto whitespace-pre-wrap break-words rounded border border-border/60 bg-muted/40 p-2 font-mono text-[11px] text-foreground">{{ stage.detail }}</pre>
+                </div>
+              </div>
+            </template>
+          </div>
           <div v-else-if="!activeTab?.result" class="flex h-full items-center justify-center text-sm text-muted-foreground">
             Execute a query to see results
           </div>
@@ -1171,7 +1354,15 @@ onUnmounted(() => {
               <code>x-rolap-generated-sql</code> response header; update rolap-server to see it here.
             </p>
           </div>
-          <div v-else ref="tableRef" class="h-full min-w-0 overflow-auto" role="table" aria-label="Query results">
+          <div v-else class="flex h-full flex-col min-w-0">
+            <div v-if="showFilterBuilder" class="border-b p-2 bg-surface-2/40" data-testid="query-filter-builder">
+              <FilterBuilder
+                :columns="filterableColumns"
+                :applied="appliedFilters"
+                @change="appliedFilters = $event"
+              />
+            </div>
+            <div ref="tableRef" class="flex-1 min-w-0 overflow-auto" role="table" aria-label="Query results">
             <!--
               ARIA roles, not `<table>`: the grid is div-based so rows can be
               virtualized with absolute positioning, which a real table cannot
@@ -1238,6 +1429,7 @@ onUnmounted(() => {
                 </div>
               </div>
             </div>
+          </div>
           </div>
           <div v-if="truncatedRowCount > 0" class="px-3 py-2 text-xs text-muted-foreground">
             Showing first {{ RESULT_RENDER_LIMIT }} of {{ activeTab?.result?.rows.length }} rows — download CSV for the full result.

@@ -11,6 +11,7 @@ import {
   buildPbidsDocument,
   buildPivotCsv,
   buildPivotMdx,
+  buildPowerQueryMDocument,
   buildXlsxBytes,
   decodePivotShareState,
   encodePivotShareState,
@@ -426,6 +427,25 @@ describe('pivotMatrix', () => {
     assert.equal(parsed.connections[0]?.details.address.database, 'RetailDW')
     assert.equal(parsed.connections[0]?.mode, 'DirectQuery')
     assert.ok(!raw.toLowerCase().includes('password'))
+  })
+
+  it('emits a zero-secret Power Query M (.pq) script targeting /semantic/query', () => {
+    const pq = buildPowerQueryMDocument({
+      serverUrl: 'http://127.0.0.1:8081/',
+      catalog: 'RetailDW',
+      cube: 'Sales',
+      rows: [{ dimension: 'Store', level: 'Country' }],
+      columns: [{ dimension: 'Time', hierarchy: 'Calendar', level: 'Year' }],
+      values: ['Unit Sales', 'Store Sales'],
+      filters: [{ member: '[Store].[Country].[USA]' }],
+      limit: 500,
+    })
+    assert.ok(pq.includes('Url = "http://127.0.0.1:8081/semantic/query"'))
+    assert.ok(pq.includes('Web.Contents(Url'))
+    assert.ok(pq.includes('RetailDW'))
+    assert.ok(pq.includes('Unit Sales'))
+    assert.ok(pq.includes('[Store].[Country].[USA]'))
+    assert.ok(!pq.toLowerCase().includes('password'))
   })
 })
 

@@ -16,13 +16,30 @@ export interface CubeHierarchyMeta {
   levels: CubeLevelMeta[]
 }
 
+export interface CubeBridgeJoinMeta {
+  bridge_table: string
+  bridge_fact_column: string
+  bridge_dim_column: string
+  dim_column: string
+  weight_column?: string | null
+}
+
+export interface CubeAggregateTableMeta {
+  table: string
+  grain_dimensions: string[]
+  measures: string[]
+  measure_columns?: Record<string, string>
+}
+
 export interface CubeDimensionMeta {
   name: string
   table?: string | null
   ref?: string | null
+  parent_dimension?: string | null
   is_calendar?: boolean
   py_day_column?: string | null
   join?: { fact_column?: string; dim_column?: string; relationship?: string } | null
+  bridge?: CubeBridgeJoinMeta | null
   hierarchies: CubeHierarchyMeta[]
 }
 
@@ -46,6 +63,8 @@ export interface CubeMeta {
   datasource?: string | null
   fact_table?: string | null
   grain?: string | null
+  final_required?: boolean
+  aggregate_tables?: CubeAggregateTableMeta[]
   source_file?: string | null
   measures: CubeMeasureMeta[]
   dimensions: CubeDimensionMeta[]

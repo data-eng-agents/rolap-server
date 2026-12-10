@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { Search, FileText, Sun, Moon, Monitor, GitBranch, List, PieChart, Sparkles, Database, Wand2, Bug } from '@lucide/vue'
+import { Search, FileText, Sun, Moon, Monitor, GitBranch, List, PieChart, Sparkles, Database, Wand2, Bug, Layers } from '@lucide/vue'
 import { useThemeStore, type ThemeMode } from '@/stores/theme'
 import {
   DialogRoot as Dialog,
@@ -30,6 +30,7 @@ const pages = [
   { name: 'Profile', path: '/profile', icon: PieChart },
   { name: 'Query Console & Pivot', path: '/query', icon: FileText },
   { name: 'XMLA & AI Studio', path: '/xmla', icon: FileText },
+  { name: 'Lakehouse Maintenance & Tasks', path: '/lakehouse', icon: Layers },
   { name: 'Logs & Audit', path: '/logs', icon: Bug },
   { name: 'Settings', path: '/settings', icon: FileText },
 ]

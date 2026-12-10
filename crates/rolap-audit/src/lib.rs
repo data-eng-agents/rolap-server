@@ -22,10 +22,14 @@ use uuid::Uuid;
 
 pub mod dispatcher;
 pub mod manager;
+pub mod tasks;
 pub use dispatcher::{redact_basic_secrets, DispatcherStats, EventDispatcher};
 pub use manager::{
     AuditSummary, CentralAuditManager, EventFilter, EventLogSink, EventPage, EventStatus,
     EventType, NoopEventSink, RetentionReport, SystemEvent,
+};
+pub use tasks::{
+    DurableTask, DurableTaskSink, InMemoryTaskSink, TaskFilter, TaskPage, TaskStatus,
 };
 
 /// One row of the durable query log — see `docs/OBSERVABILITY.md §2.1` for
@@ -193,6 +197,8 @@ pub enum Error {
     /// "no queries were ever recorded".
     #[error("unsupported: {0}")]
     Unsupported(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 /// Stored pivot report definition (query metadata ONLY, zero cached rows —
@@ -711,6 +717,255 @@ mod postgres_sink {
             .await
             .map_err(|e| Error::Sink(e.to_string()))?;
             rows.iter().map(decode_report_row).collect()
+        }
+    }
+
+    fn decode_task_row(row: &sqlx::postgres::PgRow) -> Result<DurableTask, Error> {
+        let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+        let raw_status: String = row.try_get("status").map_err(map_err)?;
+        let progress_i32: i32 = row.try_get("progress_pct").map_err(map_err)?;
+        Ok(DurableTask {
+            task_id: row.try_get("task_id").map_err(map_err)?,
+            task_type: row.try_get("task_type").map_err(map_err)?,
+            status: TaskStatus::parse(&raw_status).unwrap_or(TaskStatus::Failed),
+            idempotency_key: row.try_get("idempotency_key").map_err(map_err)?,
+            request_id: row.try_get("request_id").map_err(map_err)?,
+            actor: row.try_get("actor").map_err(map_err)?,
+            target: row.try_get("target").map_err(map_err)?,
+            progress_pct: progress_i32.clamp(0, 100) as u8,
+            checkpoint_json: row.try_get("checkpoint_json").map_err(map_err)?,
+            error_message: row.try_get("error_message").map_err(map_err)?,
+            created_at: row.try_get("created_at").map_err(map_err)?,
+            updated_at: row.try_get("updated_at").map_err(map_err)?,
+            lease_expires_at: row.try_get("lease_expires_at").map_err(map_err)?,
+        })
+    }
+
+    #[async_trait]
+    impl DurableTaskSink for PostgresSink {
+        async fn submit_task(&self, task: &DurableTask) -> Result<DurableTask, Error> {
+            let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+            if let Some(key) = task.idempotency_key.as_deref().filter(|k| !k.is_empty()) {
+                let existing = sqlx::query(
+                    r#"
+                    SELECT task_id FROM durable_tasks
+                    WHERE idempotency_key = $1 AND status IN ('queued', 'running')
+                    LIMIT 1
+                    "#,
+                )
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_err)?;
+                if let Some(row) = existing {
+                    let existing_id: Uuid = row.try_get("task_id").map_err(map_err)?;
+                    return Err(Error::Conflict(format!(
+                        "an active task ({existing_id}) already holds idempotency key '{key}'"
+                    )));
+                }
+            }
+            sqlx::query(
+                r#"
+                INSERT INTO durable_tasks
+                    (task_id, task_type, status, idempotency_key, request_id, actor, target,
+                     progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                "#,
+            )
+            .bind(task.task_id)
+            .bind(&task.task_type)
+            .bind(task.status.as_str())
+            .bind(&task.idempotency_key)
+            .bind(task.request_id)
+            .bind(&task.actor)
+            .bind(&task.target)
+            .bind(i32::from(task.progress_pct.min(100)))
+            .bind(&task.checkpoint_json)
+            .bind(&task.error_message)
+            .bind(task.created_at)
+            .bind(task.updated_at)
+            .bind(task.lease_expires_at)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+            Ok(task.clone())
+        }
+
+        async fn update_task(
+            &self,
+            task_id: Uuid,
+            status: TaskStatus,
+            progress_pct: u8,
+            checkpoint_json: Option<&str>,
+            error_message: Option<&str>,
+            lease_expires_at: Option<DateTime<Utc>>,
+        ) -> Result<bool, Error> {
+            let res = sqlx::query(
+                r#"
+                UPDATE durable_tasks
+                SET status = $2,
+                    progress_pct = $3,
+                    checkpoint_json = COALESCE($4, checkpoint_json),
+                    error_message = COALESCE($5, error_message),
+                    lease_expires_at = $6,
+                    updated_at = $7
+                WHERE task_id = $1 AND (status IN ('queued', 'running') OR status = $2)
+                "#,
+            )
+            .bind(task_id)
+            .bind(status.as_str())
+            .bind(i32::from(progress_pct.min(100)))
+            .bind(checkpoint_json)
+            .bind(error_message)
+            .bind(lease_expires_at)
+            .bind(Utc::now())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            Ok(res.rows_affected() > 0)
+        }
+
+        async fn get_task(&self, task_id: Uuid) -> Result<Option<DurableTask>, Error> {
+            let row = sqlx::query(
+                r#"
+                SELECT task_id, task_type, status, idempotency_key, request_id, actor, target,
+                       progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at
+                FROM durable_tasks WHERE task_id = $1
+                "#,
+            )
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            row.as_ref().map(decode_task_row).transpose()
+        }
+
+        async fn list_tasks(&self, filter: &TaskFilter) -> Result<TaskPage, Error> {
+            let page_size = filter.page_size.max(1);
+            let offset = filter.page.saturating_mul(page_size) as i64;
+            let status_str = filter.status.map(|s| s.as_str().to_string());
+            let type_str = filter
+                .task_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let count_row = sqlx::query(
+                r#"
+                SELECT COUNT(*)::BIGINT AS total FROM durable_tasks
+                WHERE ($1::TEXT IS NULL OR status = $1)
+                  AND ($2::TEXT IS NULL OR task_type = $2)
+                "#,
+            )
+            .bind(&status_str)
+            .bind(&type_str)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            let total: i64 = count_row
+                .try_get("total")
+                .map_err(|e| Error::Sink(e.to_string()))?;
+
+            let rows = sqlx::query(
+                r#"
+                SELECT task_id, task_type, status, idempotency_key, request_id, actor, target,
+                       progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at
+                FROM durable_tasks
+                WHERE ($1::TEXT IS NULL OR status = $1)
+                  AND ($2::TEXT IS NULL OR task_type = $2)
+                ORDER BY created_at DESC, task_id DESC
+                LIMIT $3 OFFSET $4
+                "#,
+            )
+            .bind(&status_str)
+            .bind(&type_str)
+            .bind(page_size as i64)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            let entries = rows
+                .iter()
+                .map(decode_task_row)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(TaskPage {
+                entries,
+                total: total.max(0) as usize,
+                page: filter.page,
+                page_size,
+            })
+        }
+
+        async fn cancel_task(&self, task_id: Uuid, reason: Option<&str>) -> Result<bool, Error> {
+            let msg = reason.unwrap_or("cancelled via control plane");
+            let res = sqlx::query(
+                r#"
+                UPDATE durable_tasks
+                SET status = 'cancelled',
+                    error_message = $2,
+                    lease_expires_at = NULL,
+                    updated_at = $3
+                WHERE task_id = $1 AND status IN ('queued', 'running')
+                "#,
+            )
+            .bind(task_id)
+            .bind(msg)
+            .bind(Utc::now())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Sink(e.to_string()))?;
+            Ok(res.rows_affected() > 0)
+        }
+
+        async fn recover_stale_tasks(
+            &self,
+            now: Option<DateTime<Utc>>,
+        ) -> Result<Vec<DurableTask>, Error> {
+            let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+            let ts = Utc::now();
+            let rows = match now {
+                None => {
+                    sqlx::query(
+                        r#"
+                        UPDATE durable_tasks
+                        SET status = 'stale_recovered',
+                            error_message = 'recovered after server restart or lease expiration',
+                            lease_expires_at = NULL,
+                            updated_at = $1
+                        WHERE status IN ('queued', 'running')
+                        RETURNING task_id, task_type, status, idempotency_key, request_id, actor, target,
+                                  progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at
+                        "#,
+                    )
+                    .bind(ts)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_err)?
+                }
+                Some(cutoff) => {
+                    sqlx::query(
+                        r#"
+                        UPDATE durable_tasks
+                        SET status = 'stale_recovered',
+                            error_message = 'recovered after server restart or lease expiration',
+                            lease_expires_at = NULL,
+                            updated_at = $1
+                        WHERE status IN ('queued', 'running')
+                          AND lease_expires_at IS NOT NULL
+                          AND lease_expires_at <= $2
+                        RETURNING task_id, task_type, status, idempotency_key, request_id, actor, target,
+                                  progress_pct, checkpoint_json, error_message, created_at, updated_at, lease_expires_at
+                        "#,
+                    )
+                    .bind(ts)
+                    .bind(cutoff)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_err)?
+                }
+            };
+            rows.iter().map(decode_task_row).collect()
         }
     }
 }

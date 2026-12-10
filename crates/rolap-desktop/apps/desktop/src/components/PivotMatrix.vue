@@ -27,6 +27,7 @@ import {
   buildPbidsDocument,
   buildPivotCsv,
   buildPivotMdx,
+  buildPowerQueryMDocument,
   encodePivotShareState,
   formatFilterMemberLabel,
   hasAdditiveRowTotals,
@@ -599,6 +600,33 @@ function exportPbids() {
   toast.success('Downloaded Power BI .pbids DirectQuery bundle')
 }
 
+function exportPq() {
+  const activeCatalog = resolveActiveCatalog()
+  const pq = buildPowerQueryMDocument({
+    serverUrl: serverUrl.value,
+    catalog: activeCatalog,
+    cube: currentConfig.value.cube,
+    rows: currentConfig.value.rows,
+    columns: currentConfig.value.columns,
+    values: currentConfig.value.values,
+    filters: currentConfig.value.filters,
+  })
+  triggerDownload(
+    pq,
+    'text/plain;charset=utf-8',
+    `${currentConfig.value.cube.toLowerCase()}-query.pq`,
+  )
+  emitWorkspaceEvent(
+    'pivot:exported',
+    {
+      cube: currentConfig.value.cube,
+      format: 'pq',
+    },
+    { source: 'pivot' },
+  )
+  toast.success('Downloaded Power Query M (.pq) script')
+}
+
 function exportCsv() {
   if (!matrix.value) return
   const csv = buildPivotCsv(matrix.value)
@@ -757,6 +785,16 @@ function openGeneratedMdx() {
         >
           <Database class="h-3.5 w-3.5 text-primary" />
           .pbids
+        </button>
+        <button
+          type="button"
+          data-testid="export-pivot-pq"
+          @click="exportPq"
+          class="inline-flex h-7 items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent"
+          title="Download Excel / Power BI Power Query M (.pq) script"
+        >
+          <Code2 class="h-3.5 w-3.5 text-primary" />
+          .pq
         </button>
         <button
           type="button"

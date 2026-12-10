@@ -170,6 +170,8 @@ mod tests {
             default_measure: None,
             dimensions: dims,
             roles: vec![],
+            final_required: false,
+            aggregate_tables: vec![],
         }
     }
 
@@ -183,6 +185,8 @@ mod tests {
                 dim_column: "id".to_string(),
                 relationship: Relationship::ManyToOne,
             }),
+            parent_dimension: None,
+            bridge: None,
             hierarchies: vec![],
             is_calendar: false,
             py_day_column: None,

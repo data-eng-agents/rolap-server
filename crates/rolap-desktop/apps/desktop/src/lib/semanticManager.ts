@@ -1,4 +1,5 @@
 import type {
+  CubeAggregateTableMeta,
   CubeDimensionMeta,
   CubeHierarchyMeta,
   CubeLevelMeta,
@@ -30,12 +31,20 @@ export interface SemanticDimensionInput {
   name: string
   table?: string | null
   degenerate?: boolean
+  parent_dimension?: string | null
   fact_column?: string | null
   dim_column?: string | null
   relationship?: 'many_to_one' | 'one_to_one' | string | null
   is_calendar?: boolean
   hierarchy_name?: string | null
   levels?: SemanticLevelInput[]
+  bridge?: {
+    bridge_table: string
+    bridge_fact_column: string
+    bridge_dim_column: string
+    dim_column: string
+    weight_column?: string | null
+  } | null
 }
 
 export interface SemanticCubeInput {
@@ -45,6 +54,7 @@ export interface SemanticCubeInput {
   fact_table?: string | null
   grain?: string | null
   default_measure?: string | null
+  final_required?: boolean
 }
 
 export interface SemanticLineTarget {
@@ -242,7 +252,7 @@ export function parseCubeYamlToMeta(yamlText: string, sourceFile?: string): Cube
     let hierIndent = -1
     let curLevel: CubeLevelMeta | null = null
     let levelIndent = -1
-    let context: 'root' | 'join' | 'hierarchies' | 'levels' = 'root'
+    let context: 'root' | 'join' | 'bridge' | 'hierarchies' | 'levels' = 'root'
 
     const flushLevel = () => {
       if (curLevel && curLevel.name && curHier) {
@@ -317,6 +327,16 @@ export function parseCubeYamlToMeta(yamlText: string, sourceFile?: string): Cube
         curDim.join = curDim.join ?? {}
         continue
       }
+      if (key === 'bridge' && ind <= dimIndent + 4) {
+        context = 'bridge'
+        curDim.bridge = curDim.bridge ?? {
+          bridge_table: '',
+          bridge_fact_column: '',
+          bridge_dim_column: '',
+          dim_column: '',
+        }
+        continue
+      }
       if (key === 'hierarchies' && ind <= dimIndent + 4) {
         context = 'hierarchies'
         continue
@@ -332,12 +352,86 @@ export function parseCubeYamlToMeta(yamlText: string, sourceFile?: string): Cube
         if (key === 'fact_column') curDim.join.fact_column = val
         else if (key === 'dim_column') curDim.join.dim_column = val
         else if (key === 'relationship') curDim.join.relationship = val
+      } else if (context === 'bridge' && curDim.bridge && ind > dimIndent + 2) {
+        if (key === 'bridge_table') curDim.bridge.bridge_table = val
+        else if (key === 'bridge_fact_column') curDim.bridge.bridge_fact_column = val
+        else if (key === 'bridge_dim_column') curDim.bridge.bridge_dim_column = val
+        else if (key === 'dim_column') curDim.bridge.dim_column = val
+        else if (key === 'weight_column') curDim.bridge.weight_column = val || null
       } else if (ind <= dimIndent + 4) {
         context = 'root'
         assignDimProp(curDim, key, rawVal)
       }
     }
     flushDim()
+  }
+
+  const aggregateTables: CubeAggregateTableMeta[] = []
+  const aggSpan = layout.sections.find((s) => s.key === 'aggregate_tables')
+  if (aggSpan && aggSpan.inlineValue !== '[]') {
+    let curAgg: CubeAggregateTableMeta | null = null
+    let itemIndent = -1
+    let subCtx: 'none' | 'grain_dimensions' | 'measures' | 'measure_columns' = 'none'
+    let mapIndent = -1
+    for (let i = aggSpan.startLine + 1; i < aggSpan.endLine; i++) {
+      const raw = lines[i]
+      const trimmed = stripInlineComment(raw).trim()
+      if (!trimmed) continue
+      const ind = indentOf(raw)
+      if (trimmed.startsWith('- ') && (itemIndent === -1 || ind <= itemIndent)) {
+        itemIndent = ind
+        subCtx = 'none'
+        if (curAgg && curAgg.table) aggregateTables.push(curAgg)
+        curAgg = { table: '', grain_dimensions: [], measures: [] }
+        const kv = /^([a-zA-Z0-9_]+)\s*:(.*)$/.exec(trimmed.slice(2).trim())
+        if (kv && kv[1] === 'table') curAgg.table = unquoteYaml(kv[2])
+        continue
+      }
+      if (!curAgg) continue
+      if (trimmed.startsWith('- ')) {
+        const item = unquoteYaml(trimmed.slice(2))
+        if (subCtx === 'grain_dimensions' && item) curAgg.grain_dimensions.push(item)
+        else if (subCtx === 'measures' && item) curAgg.measures.push(item)
+        continue
+      }
+      const kv = /^([a-zA-Z0-9_]+)\s*:(.*)$/.exec(trimmed)
+      if (!kv) continue
+      const [, key, rawVal] = kv
+      if (subCtx === 'measure_columns' && ind > mapIndent) {
+        curAgg.measure_columns = curAgg.measure_columns ?? {}
+        curAgg.measure_columns[key] = unquoteYaml(rawVal)
+        continue
+      }
+      if (key === 'table') {
+        subCtx = 'none'
+        curAgg.table = unquoteYaml(rawVal)
+      } else if (key === 'grain_dimensions') {
+        subCtx = 'grain_dimensions'
+        if (rawVal.trim().startsWith('[') && rawVal.trim().endsWith(']')) {
+          curAgg.grain_dimensions = rawVal
+            .trim()
+            .slice(1, -1)
+            .split(',')
+            .map(unquoteYaml)
+            .filter(Boolean)
+        }
+      } else if (key === 'measures') {
+        subCtx = 'measures'
+        if (rawVal.trim().startsWith('[') && rawVal.trim().endsWith(']')) {
+          curAgg.measures = rawVal
+            .trim()
+            .slice(1, -1)
+            .split(',')
+            .map(unquoteYaml)
+            .filter(Boolean)
+        }
+      } else if (key === 'measure_columns') {
+        subCtx = 'measure_columns'
+        mapIndent = ind
+        curAgg.measure_columns = curAgg.measure_columns ?? {}
+      }
+    }
+    if (curAgg && curAgg.table) aggregateTables.push(curAgg)
   }
 
   return [
@@ -347,6 +441,8 @@ export function parseCubeYamlToMeta(yamlText: string, sourceFile?: string): Cube
       datasource: getScalar('datasource') ?? null,
       fact_table: getScalar('fact_table') ?? null,
       grain: getScalar('grain') ?? null,
+      final_required: getScalar('final_required')?.toLowerCase() === 'true',
+      aggregate_tables: aggregateTables,
       source_file: sourceFile ?? null,
       measures,
       dimensions,
@@ -405,6 +501,9 @@ function assignDimProp(d: CubeDimensionMeta, key: string, rawVal: string) {
       break
     case 'ref':
       d.ref = val || null
+      break
+    case 'parent_dimension':
+      d.parent_dimension = val || null
       break
     case 'is_calendar':
       d.is_calendar = val.toLowerCase() === 'true'
@@ -491,6 +590,9 @@ function serializeDimensionsSection(
     if (d.ref) {
       out.push(`${propPad}ref: ${formatYamlScalar(d.ref)}`)
     }
+    if (d.parent_dimension) {
+      out.push(`${propPad}parent_dimension: ${formatYamlScalar(d.parent_dimension)}`)
+    }
     if (d.is_calendar) {
       out.push(`${propPad}is_calendar: true`)
     }
@@ -502,6 +604,16 @@ function serializeDimensionsSection(
       if (d.join.fact_column) out.push(`${subPad}fact_column: ${formatYamlScalar(d.join.fact_column)}`)
       if (d.join.dim_column) out.push(`${subPad}dim_column: ${formatYamlScalar(d.join.dim_column)}`)
       out.push(`${subPad}relationship: ${d.join.relationship || 'many_to_one'}`)
+    }
+    if (d.bridge && d.bridge.bridge_table) {
+      out.push(`${propPad}bridge:`)
+      out.push(`${subPad}bridge_table: ${formatYamlScalar(d.bridge.bridge_table)}`)
+      out.push(`${subPad}bridge_fact_column: ${formatYamlScalar(d.bridge.bridge_fact_column)}`)
+      out.push(`${subPad}bridge_dim_column: ${formatYamlScalar(d.bridge.bridge_dim_column)}`)
+      out.push(`${subPad}dim_column: ${formatYamlScalar(d.bridge.dim_column)}`)
+      if (d.bridge.weight_column) {
+        out.push(`${subPad}weight_column: ${formatYamlScalar(d.bridge.weight_column)}`)
+      }
     }
     const hierarchies = d.hierarchies ?? []
     if (hierarchies.length > 0) {
@@ -524,9 +636,48 @@ function serializeDimensionsSection(
   return out
 }
 
-function spliceSection(
+export function serializeAggregateTablesSection(
+  aggTables: CubeAggregateTableMeta[],
+  bodyIndent: number,
+): string[] {
+  const pad = ' '.repeat(bodyIndent)
+  const itemPad = ' '.repeat(bodyIndent + 2)
+  const propPad = ' '.repeat(bodyIndent + 4)
+  const subPad = ' '.repeat(bodyIndent + 6)
+  if (aggTables.length === 0) return []
+  const out: string[] = [`${pad}aggregate_tables:`]
+  for (const agg of aggTables) {
+    out.push(`${itemPad}- table: ${formatYamlScalar(agg.table)}`)
+    if (agg.grain_dimensions.length > 0) {
+      out.push(`${propPad}grain_dimensions:`)
+      for (const gd of agg.grain_dimensions) {
+        out.push(`${subPad}- ${formatYamlScalar(gd)}`)
+      }
+    } else {
+      out.push(`${propPad}grain_dimensions: []`)
+    }
+    if (agg.measures.length > 0) {
+      out.push(`${propPad}measures:`)
+      for (const m of agg.measures) {
+        out.push(`${subPad}- ${formatYamlScalar(m)}`)
+      }
+    } else {
+      out.push(`${propPad}measures: []`)
+    }
+    const entries = Object.entries(agg.measure_columns ?? {})
+    if (entries.length > 0) {
+      out.push(`${propPad}measure_columns:`)
+      for (const [k, v] of entries) {
+        out.push(`${subPad}${formatYamlScalar(k)}: ${formatYamlScalar(v)}`)
+      }
+    }
+  }
+  return out
+}
+
+export function spliceSection(
   yamlText: string,
-  sectionKey: 'measures' | 'dimensions',
+  sectionKey: 'measures' | 'dimensions' | 'aggregate_tables',
   replacementLines: string[],
 ): string {
   const lines = yamlText.replace(/\r\n/g, '\n').split('\n')
@@ -647,14 +798,26 @@ export function upsertDimensionInYaml(
     ...existing,
     name,
     table: degenerate ? null : input.table?.trim() || null,
+    parent_dimension: degenerate ? null : input.parent_dimension?.trim() || null,
     is_calendar: input.is_calendar === true,
-    join: degenerate
+    join: degenerate || input.bridge?.bridge_table
       ? null
       : {
           fact_column: input.fact_column?.trim() || existing?.join?.fact_column || '',
           dim_column: input.dim_column?.trim() || existing?.join?.dim_column || 'id',
           relationship: input.relationship?.trim() || existing?.join?.relationship || 'many_to_one',
         },
+    bridge: input.bridge?.bridge_table
+      ? {
+          bridge_table: input.bridge.bridge_table.trim(),
+          bridge_fact_column: input.bridge.bridge_fact_column.trim(),
+          bridge_dim_column: input.bridge.bridge_dim_column.trim(),
+          dim_column: input.bridge.dim_column.trim(),
+          ...(input.bridge.weight_column?.trim()
+            ? { weight_column: input.bridge.weight_column.trim() }
+            : {}),
+        }
+      : existing?.bridge ?? null,
     hierarchies,
   }
 
@@ -778,6 +941,7 @@ export function updateCubeMetadataInYaml(
     ['fact_table', input.fact_table?.trim() || null],
     ['grain', input.grain?.trim() || null],
     ['default_measure', input.default_measure?.trim() || null],
+    ['final_required', input.final_required === true ? 'true' : null],
   ]
 
   const working = [...lines]

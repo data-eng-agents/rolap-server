@@ -94,7 +94,7 @@ export interface PivotDrillthroughPayload {
 
 export interface PivotExportedPayload {
   cube: string
-  format: 'xlsx' | 'odc' | 'csv' | 'pbids'
+  format: 'xlsx' | 'odc' | 'csv' | 'pbids' | 'pq'
   rowCount?: number
 }
 

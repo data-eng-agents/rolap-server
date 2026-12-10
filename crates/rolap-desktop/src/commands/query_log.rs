@@ -66,7 +66,7 @@ pub struct PurgeRequest {
 /// Absent or blank optional fields are omitted rather than sent empty: the
 /// server treats an empty string as "no filter", but not sending them keeps the
 /// URL readable in the log when something goes wrong.
-fn filter_pairs(filter: &QueryHistoryFilter) -> Vec<(String, String)> {
+pub(crate) fn filter_pairs(filter: &QueryHistoryFilter) -> Vec<(String, String)> {
     let push = |pairs: &mut Vec<(String, String)>, key: &str, value: Option<&String>| {
         if let Some(value) = value.map(|v| v.trim()).filter(|v| !v.is_empty()) {
             pairs.push((key.to_string(), value.to_string()));

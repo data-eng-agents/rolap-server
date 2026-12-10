@@ -2,7 +2,7 @@
 import { ref, computed } from 'vue'
 import {
   LayoutDashboard, Database, FileText, Terminal, Server, Settings, RefreshCw,
-  Plus, Bug, GitBranch, List, PieChart, PanelLeftClose, PanelLeftOpen, Sparkles,
+  Plus, Bug, GitBranch, List, PieChart, PanelLeftClose, PanelLeftOpen, Sparkles, Layers,
 } from '@lucide/vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConnectionsStore, type Connection } from '@/stores/connections'
@@ -69,6 +69,7 @@ const navItems = [
   { label: 'Profile', icon: PieChart, path: '/profile' },
   { label: 'Query', icon: Terminal, path: '/query' },
   { label: 'XMLA', icon: Server, path: '/xmla' },
+  { label: 'Lakehouse', icon: Layers, path: '/lakehouse' },
   { label: 'Logs', icon: Bug, path: '/logs' },
   { label: 'Settings', icon: Settings, path: '/settings' },
 ]

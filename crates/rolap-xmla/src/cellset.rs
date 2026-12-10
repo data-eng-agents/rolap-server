@@ -964,6 +964,9 @@ mod tests {
             cell_properties: Vec::new(),
             measure_columns: measures,
             fact_table: "t".to_string(),
+            is_drillthrough: false,
+            measure_shorthands: Vec::new(),
+            effective_table: None,
         }
     }
 

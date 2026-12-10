@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   FileText, Save, RefreshCw, CheckCircle, History, Plus, Search,
-  AlertTriangle, XCircle, Upload, Copy, Box, SquareDimensions, GitBranch, Database, Wand2, FolderTree,
+  AlertTriangle, XCircle, Upload, Copy, Box, SquareDimensions, GitBranch, Database, Wand2, FolderTree, Network, Loader2,
 } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
@@ -18,6 +18,7 @@ import SchemaPicker from '@/components/SchemaPicker.vue'
 import SchemaPanel from '@/components/SchemaPanel.vue'
 import CubeWizard from '@/components/CubeWizard.vue'
 import SemanticLayerTree from '@/components/SemanticLayerTree.vue'
+import VisualCubeDesigner from '@/components/VisualCubeDesigner.vue'
 import type { CubeMeta } from '@/lib/mdxLanguage'
 import {
   deleteDimensionFromYaml,
@@ -45,6 +46,8 @@ const toast = useToast()
 const { setBreadcrumbs } = useBreadcrumbs()
 
 const leftTab = ref<'files' | 'tree'>('files')
+const workspaceMode = ref<'yaml' | 'split' | 'visual'>('yaml')
+const syncingLive = ref(false)
 const wizardOpen = ref(false)
 const newFileDialogOpen = ref(false)
 const newFilePath = ref('schemas/examples/new_cube.yaml')
@@ -276,6 +279,23 @@ const doDeploy = async () => {
   }
 }
 
+const doSyncLive = async () => {
+  if (!activeFile.value || activeFile.value.kind !== 'yaml' || !editorContent.value.trim()) return
+  syncingLive.value = true
+  try {
+    await invoke('sync_live_catalog', {
+      name: treeCubes.value[0]?.name || null,
+      yaml: editorContent.value,
+      schema_path: activeFile.value.path,
+    })
+    toast.success(`Synced '${treeCubes.value[0]?.name || activeFile.value.name}' live to server`)
+  } catch (e: any) {
+    toast.error(String(e?.message ?? e))
+  } finally {
+    syncingLive.value = false
+  }
+}
+
 const doNewFile = () => {
   newFilePath.value = 'schemas/examples/new_cube.yaml'
   newCubeName.value = 'NewCube'
@@ -356,6 +376,7 @@ const applyYamlMutation = (
 
 const onRevealSemanticNode = (target: SemanticLineTarget) => {
   if (!editorContent.value) return
+  if (workspaceMode.value === 'visual') workspaceMode.value = 'split'
   const line = findSemanticNodeLine(editorContent.value, target)
   editorRef.value?.revealLine(line, 1)
 }
@@ -568,6 +589,18 @@ onUnmounted(() => {
         <Button @click="doDeploy" variant="outline" size="sm">
           <Upload class="mr-1 h-3.5 w-3.5" /> Deploy
         </Button>
+        <Button
+          v-if="activeFile?.kind === 'yaml'"
+          @click="doSyncLive"
+          :disabled="syncingLive"
+          variant="outline"
+          size="sm"
+          data-testid="schema-sync-live"
+        >
+          <Loader2 v-if="syncingLive" class="mr-1 h-3.5 w-3.5 animate-spin" />
+          <Network v-else class="mr-1 h-3.5 w-3.5 text-primary" />
+          Sync Live
+        </Button>
         <Button @click="showArchive = !showArchive; showArchive && store.loadArchive()" variant="ghost" size="sm">
           <History class="mr-1 h-3.5 w-3.5" /> History
         </Button>
@@ -724,27 +757,77 @@ onUnmounted(() => {
         </div>
       </Card>
 
-      <Card class="lg:col-span-2 flex flex-col">
-        <div class="p-3 border-b flex items-center justify-between">
+      <Card class="lg:col-span-2 flex flex-col overflow-hidden">
+        <div class="p-3 border-b flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-sm font-medium truncate">{{ activeFile?.name || 'Select a file' }}</span>
             <span v-if="activeFile?.dirty" class="text-xs text-warning">●</span>
             <span class="text-xs text-muted-foreground">{{ activeFile?.kind }}</span>
           </div>
-          <div class="flex items-center gap-1">
+          <div class="flex items-center gap-2">
+            <div
+              v-if="activeFile?.kind === 'yaml'"
+              class="inline-flex rounded-md border border-border bg-muted p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                data-testid="schema-mode-yaml"
+                class="rounded px-2 py-0.5 font-medium transition-colors"
+                :class="workspaceMode === 'yaml' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+                @click="workspaceMode = 'yaml'"
+              >
+                YAML
+              </button>
+              <button
+                type="button"
+                data-testid="schema-mode-split"
+                class="rounded px-2 py-0.5 font-medium transition-colors"
+                :class="workspaceMode === 'split' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+                @click="workspaceMode = 'split'"
+              >
+                Split
+              </button>
+              <button
+                type="button"
+                data-testid="schema-mode-visual"
+                class="rounded px-2 py-0.5 font-medium transition-colors"
+                :class="workspaceMode === 'visual' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+                @click="workspaceMode = 'visual'"
+              >
+                Visual ER
+              </button>
+            </div>
             <Button @click="copyContent" variant="ghost" size="icon" class="h-7 w-7" aria-label="Copy schema content">
               <Copy class="h-3.5 w-3.5" />
             </Button>
           </div>
         </div>
-        <div class="flex-1 min-h-[400px]">
-          <Editor
-            v-if="activeFile"
-            ref="editorRef"
-            :content="editorContent"
-            :language="activeFile.kind === 'xml' ? 'xml' : 'yaml'"
-            @update:content="onEditorChange"
-          />
+        <div class="flex flex-1 flex-col min-h-[460px]">
+          <template v-if="activeFile">
+            <div
+              v-if="activeFile.kind === 'yaml' && (workspaceMode === 'visual' || workspaceMode === 'split')"
+              :class="workspaceMode === 'split' ? 'h-[480px] border-b' : 'flex-1 min-h-[520px]'"
+            >
+              <VisualCubeDesigner
+                :yaml="editorContent"
+                :cubes="treeCubes"
+                :active-path="activeFile.path"
+                @update:yaml="onEditorChange"
+                @reveal-node="onRevealSemanticNode"
+              />
+            </div>
+            <div
+              v-if="activeFile.kind !== 'yaml' || workspaceMode === 'yaml' || workspaceMode === 'split'"
+              :class="workspaceMode === 'split' && activeFile.kind === 'yaml' ? 'h-[320px]' : 'flex-1 min-h-[460px]'"
+            >
+              <Editor
+                ref="editorRef"
+                :content="editorContent"
+                :language="activeFile.kind === 'xml' ? 'xml' : 'yaml'"
+                @update:content="onEditorChange"
+              />
+            </div>
+          </template>
           <div v-else class="flex items-center justify-center h-full text-sm text-muted-foreground">
             Select a schema file on the left.
           </div>

@@ -526,6 +526,16 @@ async fn check_l4(
                         line_for(source, Some(&d.name)),
                     ));
                 }
+                if let Some(bridge) = &d.bridge {
+                    wanted_cols.push((
+                        cube_ds.clone(),
+                        cat.map(str::to_string),
+                        s.to_string(),
+                        t.to_string(),
+                        bridge.dim_column.clone(),
+                        line_for(source, Some(&d.name)),
+                    ));
+                }
                 for h in &d.hierarchies {
                     for l in &h.levels {
                         wanted_cols.push((
@@ -539,10 +549,61 @@ async fn check_l4(
                     }
                 }
             }
-            // The fact-side of the join lives on the fact table when a join is declared.
-            if let (Some(join), Some((cat, s, t))) =
-                (&d.join, split_table_parts(&cube.fact_table))
-            {
+            if let Some(bridge) = &d.bridge {
+                let d_line = line_for(source, Some(&d.name));
+                if let Some((cat, s, t)) = split_table_parts(&bridge.bridge_table) {
+                    wanted_tables.insert((
+                        cube_ds.clone(),
+                        cat.map(str::to_string),
+                        s.to_string(),
+                        t.to_string(),
+                    ));
+                    for col in [&bridge.bridge_fact_column, &bridge.bridge_dim_column] {
+                        wanted_cols.push((
+                            cube_ds.clone(),
+                            cat.map(str::to_string),
+                            s.to_string(),
+                            t.to_string(),
+                            col.clone(),
+                            d_line,
+                        ));
+                    }
+                    if let Some(wcol) = &bridge.weight_column {
+                        wanted_cols.push((
+                            cube_ds.clone(),
+                            cat.map(str::to_string),
+                            s.to_string(),
+                            t.to_string(),
+                            wcol.clone(),
+                            d_line,
+                        ));
+                    }
+                }
+                let lhs_tbl = d
+                    .parent_dimension
+                    .as_deref()
+                    .and_then(|p| cube.dimension(p))
+                    .map(|p| p.effective_table(&cube.fact_table))
+                    .unwrap_or(&cube.fact_table);
+                if let Some((cat, s, t)) = split_table_parts(lhs_tbl) {
+                    wanted_cols.push((
+                        cube_ds.clone(),
+                        cat.map(str::to_string),
+                        s.to_string(),
+                        t.to_string(),
+                        bridge.fact_column.clone(),
+                        d_line,
+                    ));
+                }
+            }
+            // The fact-side of the join lives on the fact table (or parent_dimension table).
+            let lhs_tbl = d
+                .parent_dimension
+                .as_deref()
+                .and_then(|p| cube.dimension(p))
+                .map(|p| p.effective_table(&cube.fact_table))
+                .unwrap_or(&cube.fact_table);
+            if let (Some(join), Some((cat, s, t))) = (&d.join, split_table_parts(lhs_tbl)) {
                 wanted_cols.push((
                     cube_ds.clone(),
                     cat.map(str::to_string),
@@ -551,6 +612,26 @@ async fn check_l4(
                     join.fact_column.clone(),
                     line_for(source, Some(&d.name)),
                 ));
+            }
+        }
+        for agg_tbl in &cube.aggregate_tables {
+            if let Some((cat, s, t)) = split_table_parts(&agg_tbl.table) {
+                wanted_tables.insert((
+                    cube_ds.clone(),
+                    cat.map(str::to_string),
+                    s.to_string(),
+                    t.to_string(),
+                ));
+                for col in agg_tbl.measure_columns.values() {
+                    wanted_cols.push((
+                        cube_ds.clone(),
+                        cat.map(str::to_string),
+                        s.to_string(),
+                        t.to_string(),
+                        col.clone(),
+                        line_for(source, Some(&agg_tbl.name)),
+                    ));
+                }
             }
         }
         for m in cube.measures() {

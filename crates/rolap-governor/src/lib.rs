@@ -71,6 +71,7 @@ fn count_union_branches(node: &RelNode) -> u64 {
         RelNode::Union { inputs } => inputs.len() as u64,
         RelNode::With { body, .. } => count_union_branches(body),
         RelNode::Project { source, .. }
+        | RelNode::Having { source, .. }
         | RelNode::Sort { source, .. }
         | RelNode::Limit { source, .. }
         | RelNode::Distinct { source }

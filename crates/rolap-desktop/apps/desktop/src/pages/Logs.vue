@@ -4,8 +4,9 @@ import { useRoute } from 'vue-router'
 import {
   Bug, RefreshCw, Copy, Check, ChevronLeft, ChevronRight, FolderOpen,
   XCircle, AlertTriangle, Info, RotateCcw, AlertCircle, Trash2, Database,
-  Server, Radio, Activity, ShieldAlert, Ban, ExternalLink,
+  Server, Radio, Activity, ShieldAlert, Ban, ExternalLink, Download,
 } from '@lucide/vue'
+import { invoke } from '@/lib/tauri'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
@@ -38,6 +39,7 @@ const expandedEvents = ref<Set<string>>(new Set())
 const copied = ref<string | null>(null)
 const dirInput = ref('')
 const savingDir = ref(false)
+const exporting = ref(false)
 const clientEvents = ref<ClientEventRecord[]>(clientEventDispatcher.recent(50))
 let unsubClientEvents: (() => void) | null = null
 
@@ -253,6 +255,53 @@ const refresh = () => {
   if (tab.value === 'events') return queryStore.loadEvents(queryStore.eventsCurrentPage)
   if (activeQueriesAvailable.value) void queryStore.loadActiveQueries().catch(() => {})
   return queryStore.load(queryStore.currentPage)
+}
+
+const triggerTextDownload = (filename: string, contentType: string, content: string) => {
+  const blob = new Blob([content], { type: contentType || 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+const exportAudit = async (kind: 'queries' | 'events', format: 'csv' | 'jsonl') => {
+  exporting.value = true
+  try {
+    const res =
+      kind === 'queries'
+        ? await invoke<{ filename: string; contentType: string; content: string }>(
+            'export_query_logs',
+            {
+              filter: {
+                search: queryStore.search,
+                status: queryStore.status,
+              },
+              options: { format, limit: 2000 },
+            },
+          )
+        : await invoke<{ filename: string; contentType: string; content: string }>(
+            'export_system_events',
+            {
+              filter: {
+                search: queryStore.eventsSearch,
+                eventType: queryStore.eventsType,
+                status: queryStore.eventsStatus,
+              },
+              options: { format, limit: 2000 },
+            },
+          )
+    triggerTextDownload(res.filename, res.contentType, res.content)
+    toast.success(`Exported ${res.filename}`)
+  } catch (e: any) {
+    toast.error(`Export failed: ${String(e?.message ?? e)}`)
+  } finally {
+    exporting.value = false
+  }
 }
 
 const openPurge = (target: 'queries' | 'events') => {
@@ -793,9 +842,29 @@ watch(
           </div>
           <div class="ml-auto flex items-center gap-2">
             <Button
+              variant="outline"
+              size="sm"
+              class="h-8 px-2 text-xs whitespace-nowrap"
+              data-testid="logs-export-queries-csv"
+              :disabled="queryTotal === 0 || exporting"
+              @click="exportAudit('queries', 'csv')"
+            >
+              <Download class="mr-1 h-3.5 w-3.5" /> CSV
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-8 px-2 text-xs whitespace-nowrap"
+              data-testid="logs-export-queries-jsonl"
+              :disabled="queryTotal === 0 || exporting"
+              @click="exportAudit('queries', 'jsonl')"
+            >
+              <Download class="mr-1 h-3.5 w-3.5" /> JSONL
+            </Button>
+            <Button
               variant="destructive"
               size="sm"
-              class="h-8 px-2 text-xs"
+              class="h-8 px-2 text-xs whitespace-nowrap"
               :disabled="queryTotal === 0 || queryStore.purging"
               title="Purge queries"
               @click="openPurge('queries')"
@@ -963,6 +1032,26 @@ watch(
             </select>
           </div>
           <div class="ml-auto flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-8 px-2 text-xs whitespace-nowrap shrink-0"
+              data-testid="logs-export-events-csv"
+              :disabled="eventTotal === 0 || exporting"
+              @click="exportAudit('events', 'csv')"
+            >
+              <Download class="mr-1 h-3.5 w-3.5" /> CSV
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-8 px-2 text-xs whitespace-nowrap shrink-0"
+              data-testid="logs-export-events-jsonl"
+              :disabled="eventTotal === 0 || exporting"
+              @click="exportAudit('events', 'jsonl')"
+            >
+              <Download class="mr-1 h-3.5 w-3.5" /> JSONL
+            </Button>
             <Button
               variant="destructive"
               size="sm"

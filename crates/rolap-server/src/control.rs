@@ -2255,10 +2255,7 @@ async fn execute_explain_mdx(
         .effective_table
         .clone()
         .unwrap_or_else(|| plan.fact_table.clone());
-    let has_rls = matches!(ir, rolap_ir::OlapIr::SecurityFilter { .. })
-        || serde_json::to_string(&ir)
-            .map(|s| s.contains("SecurityFilter"))
-            .unwrap_or(false);
+    let has_rls = matches!(ir, rolap_ir::OlapIr::Filter { .. });
 
     let stages = vec![
         json!({

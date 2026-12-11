@@ -10,7 +10,10 @@ use serde_json::{json, Value};
 use tauri::State;
 
 use super::query_log::{filter_pairs, QueryHistoryFilter};
-use super::{cmd_err, control_delete, control_get, control_get_text, control_post, with_query};
+use super::{
+    cmd_err, cmd_fault, control_delete, control_get, control_get_text, control_post, ensure_pin,
+    with_query,
+};
 use crate::AppState;
 
 /// Filter payload for `GET /tasks`.
@@ -402,6 +405,224 @@ pub async fn run_iceberg_maintenance(
     payload: Value,
 ) -> Result<Value, String> {
     control_post(&state, "/lakehouse/iceberg/maintenance", payload).await
+}
+
+enum LicenseHttpResult {
+    Ok(Value),
+    Offline,
+}
+
+async fn send_license_control(
+    state: &AppState,
+    method: reqwest::Method,
+    path: &str,
+    payload: Option<Value>,
+) -> Result<LicenseHttpResult, String> {
+    let (base, creds, profile) = {
+        let config = state
+            .assist_config
+            .lock()
+            .map_err(|e| cmd_err("config.lock", format!("lock failed: {e}")))?;
+        (
+            config.server_url().to_string(),
+            config.resolved_server_credentials(),
+            config.server.active_profile().cloned(),
+        )
+    };
+    if base.trim().is_empty() {
+        return Ok(LicenseHttpResult::Offline);
+    }
+    ensure_pin(profile)
+        .await
+        .map_err(|fault| cmd_fault("license", fault))?;
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let client = crate::xmla::client().map_err(|fault| cmd_fault("license", fault))?;
+    let mut req = client.request(method, &url);
+    if let Some(auth) = crate::xmla::basic_auth_header(Some(&creds)) {
+        req = req.header("Authorization", auth);
+    }
+    if let Some(body) = payload {
+        req = req.json(&body);
+    }
+    let Ok(resp) = req.send().await else {
+        return Ok(LicenseHttpResult::Offline);
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if status.is_success() {
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| cmd_fault("license", crate::fault::Fault::malformed_response(e)))?;
+        return Ok(LicenseHttpResult::Ok(parsed));
+    }
+    if matches!(status.as_u16(), 401 | 403) {
+        return Err(cmd_fault(
+            "license",
+            crate::fault::Fault::auth_rejected(status.as_u16()),
+        ));
+    }
+    if status.as_u16() == 503 {
+        return Ok(LicenseHttpResult::Offline);
+    }
+    let msg = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("License request failed (HTTP {})", status.as_u16()));
+    Err(cmd_err("license", msg))
+}
+
+fn local_license_snapshot() -> rolap_license::LicenseSnapshot {
+    let dir = rolap_license::default_license_state_dir();
+    let env_eval = rolap_license::evaluate_from_env();
+    let (_, snap) = rolap_license::evaluate_license_snapshot(
+        &dir,
+        &env_eval,
+        false,
+        rolap_license::current_unix_seconds(),
+    );
+    snap
+}
+
+/// Resolve authoritative license snapshot (server control plane first, falling
+/// back cleanly to `~/.olap-assist` when offline) and gate non-ClickHouse engines.
+pub(crate) async fn ensure_engine_licensed(state: &AppState, db_type: &str) -> Result<(), String> {
+    let trimmed = db_type.trim();
+    if trimmed.eq_ignore_ascii_case("clickhouse") {
+        return Ok(());
+    }
+    let snap = match send_license_control(state, reqwest::Method::GET, "/license", None).await? {
+        LicenseHttpResult::Ok(val) => val
+            .get("license")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<rolap_license::LicenseSnapshot>(v).ok())
+            .unwrap_or_else(local_license_snapshot),
+        LicenseHttpResult::Offline => local_license_snapshot(),
+    };
+    if let Err(denial) = rolap_license::check_engine_entitlement(
+        snap.tier,
+        snap.is_trial,
+        snap.trial_eligible,
+        trimmed,
+    ) {
+        return Err(cmd_fault(
+            "add_database",
+            crate::fault::Fault::license_required(
+                &denial.engine,
+                denial.required_plan.display_name(),
+                denial.trial_eligible,
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Fetch active license status, unlocked engines, trial lock flag, and pricing plans.
+#[tauri::command]
+pub async fn get_license_status(state: State<'_, AppState>) -> Result<Value, String> {
+    match send_license_control(&state, reqwest::Method::GET, "/license", None).await? {
+        LicenseHttpResult::Ok(val) => Ok(val),
+        LicenseHttpResult::Offline => Ok(json!({
+            "license": local_license_snapshot(),
+            "plans": rolap_license::pricing_catalog(),
+            "offlineLocal": true,
+        })),
+    }
+}
+
+/// Activate a commercial key (`OLAP-PRO-...` / `OLAP-ENT-...`), `OLAP1.` token,
+/// trial promo key, or signed `.lic` JSON certificate.
+#[tauri::command]
+pub async fn activate_license_key(
+    state: State<'_, AppState>,
+    license_key: String,
+    licensed_to: Option<String>,
+    seats: Option<u32>,
+) -> Result<Value, String> {
+    let payload = json!({
+        "license_key": license_key,
+        "licensed_to": licensed_to,
+        "seats": seats,
+    });
+    match send_license_control(&state, reqwest::Method::POST, "/license/activate", Some(payload))
+        .await?
+    {
+        LicenseHttpResult::Ok(val) => Ok(val),
+        LicenseHttpResult::Offline => {
+            let dir = rolap_license::default_license_state_dir();
+            rolap_license::activate_license_input(
+                &dir,
+                &license_key,
+                licensed_to.as_deref(),
+                seats,
+                false,
+                rolap_license::current_unix_seconds(),
+            )
+            .map_err(|e| cmd_err("activate_license_key", e))?;
+            Ok(json!({
+                "activated": true,
+                "license": local_license_snapshot(),
+                "offlineLocal": true,
+            }))
+        }
+    }
+}
+
+/// Claim the one-time 14-day free trial (locked permanently across emails & keys).
+#[tauri::command]
+pub async fn start_trial_license(
+    state: State<'_, AppState>,
+    email: String,
+    trial_key: Option<String>,
+) -> Result<Value, String> {
+    let payload = json!({
+        "email": email,
+        "trial_key": trial_key,
+    });
+    match send_license_control(&state, reqwest::Method::POST, "/license/trial", Some(payload))
+        .await?
+    {
+        LicenseHttpResult::Ok(val) => Ok(val),
+        LicenseHttpResult::Offline => {
+            let dir = rolap_license::default_license_state_dir();
+            rolap_license::activate_trial_with_lock(
+                &dir,
+                &email,
+                trial_key.as_deref(),
+                false,
+                rolap_license::current_unix_seconds(),
+            )
+            .map_err(|e| cmd_err("start_trial_license", e))?;
+            Ok(json!({
+                "activated": true,
+                "license": local_license_snapshot(),
+                "offlineLocal": true,
+            }))
+        }
+    }
+}
+
+/// Deactivate current license back to Community (`trial.lock` remains preserved).
+#[tauri::command]
+pub async fn deactivate_license(state: State<'_, AppState>) -> Result<Value, String> {
+    match send_license_control(
+        &state,
+        reqwest::Method::POST,
+        "/license/deactivate",
+        Some(json!({})),
+    )
+    .await?
+    {
+        LicenseHttpResult::Ok(val) => Ok(val),
+        LicenseHttpResult::Offline => {
+            let dir = rolap_license::default_license_state_dir();
+            rolap_license::clear_stored_license(&dir).map_err(|e| cmd_err("deactivate_license", e))?;
+            Ok(json!({
+                "deactivated": true,
+                "license": local_license_snapshot(),
+                "offlineLocal": true,
+            }))
+        }
+    }
 }
 
 #[cfg(test)]

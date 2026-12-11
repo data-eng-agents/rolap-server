@@ -27,6 +27,7 @@ import {
   buildPbidsDocument,
   buildPivotCsv,
   buildPivotMdx,
+  buildPowerQueryMAuthNotes,
   buildPowerQueryMDocument,
   encodePivotShareState,
   formatFilterMemberLabel,
@@ -82,6 +83,10 @@ const executionTimeMs = ref<number | null>(null)
 const matrix = ref<PivotCrossTabMatrix | null>(null)
 const shareUrl = ref<string | null>(null)
 const showMdxPreview = ref(false)
+const pbidsProtocol = ref<'postgresql' | 'flightsql'>('postgresql')
+const pqAuthMode = ref<'basic' | 'oauth' | 'anonymous'>('basic')
+const showPqAuthHelp = ref(false)
+const pqAuthNotes = buildPowerQueryMAuthNotes()
 const drillPage = ref(1)
 const drillPageSize = ref(25)
 
@@ -578,16 +583,19 @@ function exportOdc() {
 
 function exportPbids() {
   const activeCatalog = resolveActiveCatalog()
+  const protocol = pbidsProtocol.value
   const pbids = buildPbidsDocument({
     host: resolveServerHost(),
-    port: 5433,
+    port: protocol === 'flightsql' ? 8815 : 5433,
     catalog: activeCatalog,
     mode: 'DirectQuery',
+    protocol,
   })
+  const suffix = protocol === 'flightsql' ? 'flightsql' : 'pgwire'
   triggerDownload(
     pbids,
     'application/json;charset=utf-8',
-    `${activeCatalog.toLowerCase()}-pgwire.pbids`,
+    `${activeCatalog.toLowerCase()}-${suffix}.pbids`,
   )
   emitWorkspaceEvent(
     'pivot:exported',
@@ -597,7 +605,11 @@ function exportPbids() {
     },
     { source: 'pivot' },
   )
-  toast.success('Downloaded Power BI .pbids DirectQuery bundle')
+  toast.success(
+    protocol === 'flightsql'
+      ? 'Downloaded Power BI Flight SQL .pbids DirectQuery bundle (:8815)'
+      : 'Downloaded Power BI PG-Wire .pbids DirectQuery bundle (:5433)',
+  )
 }
 
 function exportPq() {
@@ -610,6 +622,7 @@ function exportPq() {
     columns: currentConfig.value.columns,
     values: currentConfig.value.values,
     filters: currentConfig.value.filters,
+    authMode: pqAuthMode.value,
   })
   triggerDownload(
     pq,
@@ -776,16 +789,27 @@ function openGeneratedMdx() {
           <Table2 class="h-3.5 w-3.5 text-primary" />
           .odc
         </button>
-        <button
-          type="button"
-          data-testid="export-pivot-pbids"
-          @click="exportPbids"
-          class="inline-flex h-7 items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent"
-          title="Download Power BI DirectQuery .pbids connection bundle"
-        >
-          <Database class="h-3.5 w-3.5 text-primary" />
-          .pbids
-        </button>
+        <div class="inline-flex items-center rounded-md border border-input bg-background">
+          <select
+            v-model="pbidsProtocol"
+            aria-label="Power BI .pbids protocol"
+            data-testid="pivot-pbids-protocol"
+            class="h-7 rounded-l-md bg-transparent px-1.5 text-[11px] font-medium text-muted-foreground outline-none"
+          >
+            <option value="postgresql">PG :5433</option>
+            <option value="flightsql">Flight :8815</option>
+          </select>
+          <button
+            type="button"
+            data-testid="export-pivot-pbids"
+            @click="exportPbids"
+            class="inline-flex h-7 items-center gap-1 whitespace-nowrap shrink-0 border-l border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent rounded-r-md"
+            title="Download Power BI DirectQuery .pbids connection bundle"
+          >
+            <Database class="h-3.5 w-3.5 text-primary" />
+            .pbids
+          </button>
+        </div>
         <button
           type="button"
           data-testid="export-pivot-pq"
@@ -795,6 +819,15 @@ function openGeneratedMdx() {
         >
           <Code2 class="h-3.5 w-3.5 text-primary" />
           .pq
+        </button>
+        <button
+          type="button"
+          data-testid="toggle-pq-auth-help"
+          @click="showPqAuthHelp = !showPqAuthHelp"
+          class="inline-flex h-7 items-center whitespace-nowrap shrink-0 rounded-md border border-input px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent"
+          title="Power Query M &amp; .mez authentication setup notes"
+        >
+          BI Auth
         </button>
         <button
           type="button"
@@ -821,9 +854,41 @@ function openGeneratedMdx() {
       </div>
     </div>
 
-    <!-- MDX Preview & Share Banner -->
+    <!-- MDX Preview & Power Query Auth Notes & Share Banner -->
     <div v-if="showMdxPreview" class="border-b bg-surface-2 px-3 py-2">
       <pre class="overflow-x-auto font-mono text-xs text-foreground">{{ buildPivotMdx(currentConfig) }}</pre>
+    </div>
+
+    <div
+      v-if="showPqAuthHelp"
+      data-testid="pivot-pq-auth-help"
+      class="border-b bg-surface-2 px-3 py-2 text-xs space-y-2"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-medium text-foreground">Power Query M &amp; Power BI (.mez) Authentication Prompt Guide</span>
+        <label class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span>.pq template auth mode</span>
+          <select
+            v-model="pqAuthMode"
+            class="h-6 rounded border border-input bg-background px-1.5 text-[11px] text-foreground outline-none"
+          >
+            <option value="basic">Basic</option>
+            <option value="oauth">OIDC / Bearer SSO</option>
+            <option value="anonymous">Anonymous (Dev)</option>
+          </select>
+        </label>
+      </div>
+      <div class="grid gap-2 md:grid-cols-3">
+        <div
+          v-for="note in pqAuthNotes"
+          :key="note.mode"
+          class="rounded border border-border bg-background p-2 space-y-1"
+        >
+          <div class="font-medium text-foreground">{{ note.label }}</div>
+          <p class="text-[11px] text-muted-foreground">{{ note.powerBiPrompt }}</p>
+          <p class="font-mono text-[10px] text-muted-foreground">{{ note.serverRequirement }}</p>
+        </div>
+      </div>
     </div>
 
     <div

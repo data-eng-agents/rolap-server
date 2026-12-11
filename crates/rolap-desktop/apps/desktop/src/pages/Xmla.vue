@@ -9,7 +9,12 @@ import { useSchemaStore } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import { invoke } from '@/lib/tauri'
 import { emitWorkspaceEvent } from '@/lib/events'
-import { buildOdcDocument, buildPbidsDocument, buildPowerQueryMDocument } from '@/lib/pivotMatrix'
+import {
+  buildOdcDocument,
+  buildPbidsDocument,
+  buildPowerQueryMAuthNotes,
+  buildPowerQueryMDocument,
+} from '@/lib/pivotMatrix'
 
 type Tab = 'discover' | 'schema' | 'graph' | 'connections'
 
@@ -17,6 +22,8 @@ const store = useSchemaStore()
 const tab = ref<Tab>('discover')
 const serverUrl = ref('http://127.0.0.1:8081')
 const copiedKey = ref<string | null>(null)
+const pbidsProtocol = ref<'postgresql' | 'flightsql'>('flightsql')
+const pqAuthNotes = buildPowerQueryMAuthNotes()
 const activeCubeSample = ref<{ cube: string; measure: string; dimLevel: string } | null>(null)
 
 // The graph follows whichever schema file is active in the store, so the
@@ -66,11 +73,27 @@ const pgWireEnvCmd = computed(() => {
   return `ROLAP_PGWIRE_BIND=127.0.0.1:5433 rolap-server run\n\n-- Query any defined semantic cube as a governed PostgreSQL view:\nSELECT ${selectCol}, SUM(${measureCol}) AS ${measureCol}\nFROM ${cubeName}\nGROUP BY ${selectCol}\nLIMIT 20;`
 })
 
+const flightSqlUri = computed(() => `grpc://${serverHost.value}:8815`)
+
+const flightMezSnippet = computed(() => {
+  const sample = activeCubeSample.value
+  const cubeName = sample?.cube || 'Sales'
+  const measureCol = sample?.measure || 'Unit Sales'
+  return `// Build OlapAssist.mez (Power BI Custom Connectors):
+powershell -ExecutionPolicy Bypass -File scripts/build-powerbi-mez.ps1
+
+// Power BI Tabular XMLA / DAX Live Endpoint (${serverUrl.value.replace(/\/+$/, '')}/xmla):
+EVALUATE TOPN(25, SUMMARIZECOLUMNS("Cube", "${cubeName}", "Measure", [${measureCol}]))
+
+// Server env:
+ROLAP_FLIGHT_BIND=127.0.0.1:8815 ROLAP_XMLA_TABULAR=true rolap-server run`
+})
+
 const tabs: Array<{ id: Tab; label: string; icon: typeof Server }> = [
   { id: 'discover', label: 'Discover', icon: Server },
   { id: 'schema', label: 'Schema', icon: FileCode },
   { id: 'graph', label: 'Cube Graph', icon: Network },
-  { id: 'connections', label: 'MCP & PG-Wire', icon: Terminal },
+  { id: 'connections', label: 'BI & Protocol Endpoints', icon: Terminal },
 ]
 
 /**
@@ -154,13 +177,16 @@ function downloadXmlaOdc() {
 
 function downloadXmlaPbids() {
   const cube = activeCubeSample.value?.cube || 'Sales'
+  const protocol = pbidsProtocol.value
   const pbids = buildPbidsDocument({
     host: serverHost.value,
-    port: 5433,
+    port: protocol === 'flightsql' ? 8815 : 5433,
     catalog: 'FoodMart',
     mode: 'DirectQuery',
+    protocol,
   })
-  triggerFileDownload(pbids, 'application/json;charset=utf-8', 'foodmart-pgwire.pbids')
+  const suffix = protocol === 'flightsql' ? 'flightsql' : 'pgwire'
+  triggerFileDownload(pbids, 'application/json;charset=utf-8', `foodmart-${suffix}.pbids`)
   emitWorkspaceEvent('pivot:exported', { cube, format: 'pbids' }, { source: 'xmla' })
 }
 
@@ -358,6 +384,45 @@ onMounted(async () => {
         <pre class="rounded-md border bg-muted/50 p-3 text-xs font-mono overflow-x-auto text-foreground">{{ pgWireEnvCmd }}</pre>
       </div>
 
+      <div class="lg:col-span-2 rounded-lg border bg-card p-5 space-y-3" data-testid="powerbi-flight-dax-panel">
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <Database class="h-5 w-5 text-primary shrink-0" />
+            <div>
+              <h2 class="text-sm font-semibold">Power BI DirectQuery (Arrow Flight SQL) &amp; Tabular XMLA/DAX</h2>
+              <p class="text-xs text-muted-foreground">
+                Columnar Apache Arrow DirectQuery via <code class="font-mono">OlapAssist.mez</code> plus Level 3
+                <code class="font-mono">TMSCHEMA_*</code> / <code class="font-mono">ms-binxml</code> &amp; OIDC dynamic RLS.
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-7 px-2 text-xs shrink-0"
+            data-testid="copy-flightsql-uri"
+            @click="copySnippet('flightsql-uri', flightSqlUri, flightSqlUri)"
+          >
+            <Check v-if="copiedKey === 'flightsql-uri'" class="h-3.5 w-3.5 mr-1 text-primary" />
+            <Copy v-else class="h-3.5 w-3.5 mr-1" />
+            {{ copiedKey === 'flightsql-uri' ? 'Copied' : 'Copy Flight URI' }}
+          </Button>
+        </div>
+
+        <div class="grid gap-2 sm:grid-cols-2 text-xs">
+          <div class="rounded border bg-muted/40 px-3 py-2 flex items-center justify-between gap-2">
+            <span class="text-muted-foreground">Arrow Flight SQL:</span>
+            <code class="font-mono text-foreground select-all">{{ flightSqlUri }}</code>
+          </div>
+          <div class="rounded border bg-muted/40 px-3 py-2 flex items-center justify-between gap-2">
+            <span class="text-muted-foreground">Tabular XMLA (DAX / CSDL):</span>
+            <code class="font-mono text-foreground select-all">{{ serverUrl.replace(/\/+$/, '') }}/xmla</code>
+          </div>
+        </div>
+
+        <pre class="rounded-md border bg-muted/50 p-3 text-xs font-mono overflow-x-auto text-foreground">{{ flightMezSnippet }}</pre>
+      </div>
+
       <div class="lg:col-span-2 rounded-lg border bg-card p-5 space-y-3" data-testid="bi-onboarding-downloads">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -379,17 +444,27 @@ onMounted(async () => {
               <Download class="h-3 w-3" />
               Excel .odc
             </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              class="h-7 gap-1.5 px-2.5 text-xs"
-              data-testid="xmla-download-pbids"
-              @click="downloadXmlaPbids"
-            >
-              <Database class="h-3.5 w-3.5 text-primary" />
-              <Download class="h-3 w-3" />
-              Power BI .pbids
-            </Button>
+            <div class="inline-flex items-center rounded-md border border-input bg-background">
+              <select
+                v-model="pbidsProtocol"
+                aria-label="Power BI .pbids transport"
+                class="h-7 rounded-l-md bg-transparent px-2 text-xs font-medium text-muted-foreground outline-none"
+              >
+                <option value="flightsql">Flight SQL :8815</option>
+                <option value="postgresql">PG-Wire :5433</option>
+              </select>
+              <Button
+                variant="ghost"
+                size="sm"
+                class="h-7 gap-1.5 px-2.5 text-xs rounded-l-none border-l border-input"
+                data-testid="xmla-download-pbids"
+                @click="downloadXmlaPbids"
+              >
+                <Database class="h-3.5 w-3.5 text-primary" />
+                <Download class="h-3 w-3" />
+                Power BI .pbids
+              </Button>
+            </div>
             <Button
               variant="outline"
               size="sm"
@@ -401,6 +476,18 @@ onMounted(async () => {
               <Download class="h-3 w-3" />
               Power Query .pq
             </Button>
+          </div>
+        </div>
+
+        <div class="grid gap-2.5 md:grid-cols-3 pt-1" data-testid="xmla-pq-auth-notes">
+          <div
+            v-for="note in pqAuthNotes"
+            :key="note.mode"
+            class="rounded-md border border-border bg-muted/30 p-3 space-y-1 text-xs"
+          >
+            <div class="font-medium text-foreground">{{ note.label }}</div>
+            <p class="text-[11px] text-muted-foreground">{{ note.powerBiPrompt }}</p>
+            <p class="font-mono text-[10px] text-muted-foreground">{{ note.serverRequirement }}</p>
           </div>
         </div>
       </div>

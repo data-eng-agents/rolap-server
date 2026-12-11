@@ -69,11 +69,13 @@ pub struct AuthUser {
 }
 
 /// Resolved server authentication store supporting multi-user Basic Auth,
-/// optional HS256 Bearer JWT claims, and legacy `ROLAP_USERNAME`/`ROLAP_PASSWORD`.
+/// optional HS256 / OIDC RS256 Bearer JWT claims, and legacy `ROLAP_USERNAME`/`ROLAP_PASSWORD`.
 #[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
     pub users: Vec<AuthUser>,
     pub jwt_hs256_secret: Option<String>,
+    pub oidc: Option<crate::oidc::OidcValidator>,
+    pub trusted_service_principals: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,7 +99,7 @@ struct EnvUserEntry {
 
 impl AuthConfig {
     pub fn has_credentials(&self) -> bool {
-        !self.users.is_empty() || self.jwt_hs256_secret.is_some()
+        !self.users.is_empty() || self.jwt_hs256_secret.is_some() || self.oidc.is_some()
     }
 
     /// Build [`AuthConfig`] from resolved [`Settings`] (`[[users]]`) plus
@@ -199,9 +201,13 @@ impl AuthConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let oidc = crate::oidc::OidcValidator::from_config(&settings.oidc)?;
+
         Ok(Self {
             users,
             jwt_hs256_secret,
+            oidc,
+            trusted_service_principals: settings.trusted_service_principals.clone(),
         })
     }
 
@@ -217,6 +223,8 @@ impl AuthConfig {
         Self {
             users,
             jwt_hs256_secret: None,
+            oidc: None,
+            trusted_service_principals: Vec::new(),
         }
     }
 
@@ -241,8 +249,34 @@ impl AuthConfig {
     }
 
     pub fn authenticate_bearer(&self, token: &str) -> Option<UserPrincipal> {
-        let secret = self.jwt_hs256_secret.as_deref()?;
-        verify_hs256_jwt(token, secret)
+        if let Some(secret) = self.jwt_hs256_secret.as_deref() {
+            if let Some(p) = verify_hs256_jwt(token, secret) {
+                return Some(p);
+            }
+        }
+        if let Some(oidc) = &self.oidc {
+            if let Ok(p) = oidc.verify_token_sync(token) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub async fn authenticate_bearer_async(&self, token: &str) -> Option<UserPrincipal> {
+        if let Some(secret) = self.jwt_hs256_secret.as_deref() {
+            if let Some(p) = verify_hs256_jwt(token, secret) {
+                return Some(p);
+            }
+        }
+        if let Some(oidc) = &self.oidc {
+            match oidc.verify_token(token).await {
+                Ok(p) => return Some(p),
+                Err(err) => {
+                    tracing::warn!(target: "auth", %err, "OIDC bearer JWT verification failed");
+                }
+            }
+        }
+        None
     }
 
     pub fn check_request(&self, headers: &HeaderMap) -> Result<UserPrincipal, AuthOutcome> {
@@ -261,6 +295,33 @@ impl AuthConfig {
                 .authenticate_bearer(token.trim())
                 .ok_or(AuthOutcome::Unauthorized);
         }
+        self.check_basic_header(trimmed)
+    }
+
+    pub async fn check_request_async(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<UserPrincipal, AuthOutcome> {
+        if !self.has_credentials() {
+            return Err(AuthOutcome::NotConfigured);
+        }
+        let Some(value) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+            return Err(AuthOutcome::Unauthorized);
+        };
+        let trimmed = value.trim();
+        if let Some(token) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            return self
+                .authenticate_bearer_async(token.trim())
+                .await
+                .ok_or(AuthOutcome::Unauthorized);
+        }
+        self.check_basic_header(trimmed)
+    }
+
+    fn check_basic_header(&self, trimmed: &str) -> Result<UserPrincipal, AuthOutcome> {
         let Some(encoded) = trimmed
             .strip_prefix("Basic ")
             .or_else(|| trimmed.strip_prefix("basic "))
@@ -334,6 +395,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+pub(crate) fn constant_time_eq_pub(a: &[u8], b: &[u8]) -> bool {
+    constant_time_eq(a, b)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -605,7 +670,7 @@ pub async fn verify_with_config(
         "authentication attempt"
     );
 
-    match config.check_request(request.headers()) {
+    match config.check_request_async(request.headers()).await {
         Ok(principal) => {
             request.extensions_mut().insert(principal);
             next.run(request).await
@@ -691,7 +756,7 @@ fn json_string(s: &str) -> String {
 ///
 /// Avoids pulling in a dependency for ~30 lines: the control plane only ever
 /// decodes short `user:pass` blobs.
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),
@@ -968,6 +1033,7 @@ mod tests {
                 },
             ],
             jwt_hs256_secret: None,
+            ..Default::default()
         };
 
         let alice = cfg
@@ -994,6 +1060,7 @@ mod tests {
         let cfg = AuthConfig {
             users: Vec::new(),
             jwt_hs256_secret: Some(secret.to_string()),
+            ..Default::default()
         };
         let future_exp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1027,6 +1094,7 @@ mod tests {
         let bad_cfg = AuthConfig {
             users: Vec::new(),
             jwt_hs256_secret: Some("wrong-secret".to_string()),
+            ..Default::default()
         };
         assert_eq!(bad_cfg.check_request(&h), Err(AuthOutcome::Unauthorized));
 

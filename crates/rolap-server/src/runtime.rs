@@ -17,9 +17,30 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::auth::AuthConfig;
 use crate::config::{bind_policy, load_pgwire_tls_config, load_tls_config, Settings, TlsMode};
 use crate::logs::{server_log_dir, SERVER_LOG_MAX_BYTES, SERVER_LOG_PREFIX};
 use crate::{control, pipeline};
+
+struct ServerFlightAuthenticator(AuthConfig);
+
+#[async_trait::async_trait]
+impl rolap_flight::FlightAuthenticator for ServerFlightAuthenticator {
+    fn authenticate_basic(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Option<rolap_semantic::rbac::UserPrincipal> {
+        self.0.authenticate_basic(username, password)
+    }
+
+    async fn authenticate_bearer(
+        &self,
+        token: &str,
+    ) -> Option<rolap_semantic::rbac::UserPrincipal> {
+        self.0.authenticate_bearer_async(token).await
+    }
+}
 
 /// Seconds a graceful shutdown waits for in-flight requests.
 ///
@@ -76,6 +97,13 @@ pub async fn serve(
         ),
         None => None,
     };
+    let flight_bind: Option<std::net::SocketAddr> = match settings.effective_flight_bind() {
+        Some(raw) => Some(
+            raw.parse()
+                .map_err(|e| anyhow::anyhow!("invalid ROLAP_FLIGHT_BIND `{raw}`: {e}"))?,
+        ),
+        None => None,
+    };
     let tls_mode = bind_policy(
         bind,
         settings.tls_cert.as_deref(),
@@ -85,6 +113,15 @@ pub async fn serve(
     let pgwire_tls_mode = match pgwire_bind {
         Some(pg_addr) => Some(bind_policy(
             pg_addr,
+            settings.tls_cert.as_deref(),
+            settings.tls_key.as_deref(),
+            settings.trust_proxy,
+        )?),
+        None => None,
+    };
+    let flight_tls_mode = match flight_bind {
+        Some(fl_addr) => Some(bind_policy(
+            fl_addr,
             settings.tls_cert.as_deref(),
             settings.tls_key.as_deref(),
             settings.trust_proxy,
@@ -104,10 +141,13 @@ pub async fn serve(
     // are reported as present/absent and never by value: this line is copied into
     // bug reports.
     let pgwire_label = pgwire_bind.map(|a| a.to_string());
+    let flight_label = flight_bind.map(|a| a.to_string());
     tracing::info!(
         target: "config",
         bind = %bind,
         pgwire_bind = pgwire_label.as_deref().unwrap_or("off"),
+        flight_bind = flight_label.as_deref().unwrap_or("off"),
+        tabular_enabled = settings.tabular_enabled,
         tls = match tls_mode {
             TlsMode::Plain => "off",
             TlsMode::Tls => "on",
@@ -127,25 +167,28 @@ pub async fn serve(
 
     // Default control-plane store: embedded Turso, single file, no server
     // process — see docs/OBSERVABILITY.md §2 and ADR-0019.
-    let (audit, shared_report_sink): (
+    let (audit, shared_report_sink, trial_ledger_sink): (
         Arc<CentralAuditManager>,
         Option<Arc<dyn rolap_audit::SharedReportSink>>,
+        Option<Arc<dyn rolap_audit::TrialLedgerSink>>,
     ) = match TursoSink::open(&settings.db_path).await {
         Ok(sink) => {
             tracing::info!(path = %settings.db_path, "opened embedded query & event audit store (Turso)");
             let shared = Arc::new(sink);
             let report_sink: Arc<dyn rolap_audit::SharedReportSink> = shared.clone();
+            let ledger_sink: Arc<dyn rolap_audit::TrialLedgerSink> = shared.clone();
             let manager = Arc::new(
                 CentralAuditManager::new(shared.clone(), shared.clone())
                     .with_task_sink(shared)
                     .with_sql_tagging(sql_tagging),
             );
-            (manager, Some(report_sink))
+            (manager, Some(report_sink), Some(ledger_sink))
         }
         Err(err) => {
             tracing::warn!(%err, "failed to open embedded audit store; falling back to noop (not persisted)");
             (
                 Arc::new(CentralAuditManager::noop().with_sql_tagging(sql_tagging)),
+                None,
                 None,
             )
         }
@@ -253,7 +296,8 @@ pub async fn serve(
 
     let state = pipeline::app_state_from_settings(settings)?
         .with_query_log(audit.query_sink().clone())
-        .with_cache(cache.clone());
+        .with_cache(cache.clone())
+        .with_directory_users(auth_config.users.iter().map(|u| u.principal.clone()));
 
     dispatcher
         .dispatch_and_persist(
@@ -278,10 +322,19 @@ pub async fn serve(
     }
 
     let pg_dispatcher = dispatcher.clone();
+    let flight_dispatcher = dispatcher.clone();
     let catalog = control::catalog_for(&state);
     let shared_reports = match shared_report_sink {
         Some(sink) => control::SharedReportStore::with_sink(sink),
         None => control::SharedReportStore::default(),
+    };
+    let license_store = match trial_ledger_sink {
+        Some(sink) => control::LicenseStore::with_sink(
+            rolap_license::default_license_state_dir(),
+            license,
+            sink,
+        ),
+        None => control::LicenseStore::new(rolap_license::default_license_state_dir(), license),
     };
     let control_state = control::ControlState {
         app: state.clone(),
@@ -294,7 +347,7 @@ pub async fn serve(
         cache,
         shared_reports,
         auth: auth_config.clone(),
-        license,
+        license: license_store,
     };
 
     // One gate on both planes. `/xmla` was deliberately left open while the
@@ -351,6 +404,41 @@ pub async fn serve(
         tokio::spawn(async move {
             if let Err(err) = pg_server.listen(pg_addr).await {
                 tracing::error!(target: "pgwire", bind = %pg_addr, %err, "pgwire listener stopped");
+            }
+        });
+    }
+
+    if let Some(fl_addr) = flight_bind {
+        let flight_tls = if matches!(flight_tls_mode, Some(TlsMode::Tls)) {
+            let cert_path = settings
+                .tls_cert
+                .as_deref()
+                .expect("bind_policy guarantees cert is present");
+            let key_path = settings
+                .tls_key
+                .as_deref()
+                .expect("bind_policy guarantees key is present");
+            let cert = std::fs::read(cert_path)
+                .map_err(|e| anyhow::anyhow!("cannot read flight TLS cert {cert_path}: {e}"))?;
+            let key = std::fs::read(key_path)
+                .map_err(|e| anyhow::anyhow!("cannot read flight TLS key {key_path}: {e}"))?;
+            Some((cert, key))
+        } else {
+            None
+        };
+        let fl_state = state.clone();
+        let fl_auth = Arc::new(ServerFlightAuthenticator(auth_config.clone()));
+        tokio::spawn(async move {
+            if let Err(err) = rolap_flight::serve(
+                fl_addr,
+                fl_state,
+                fl_auth,
+                Some(flight_dispatcher),
+                flight_tls,
+            )
+            .await
+            {
+                tracing::error!(target: "flight", bind = %fl_addr, %err, "Arrow Flight SQL listener stopped");
             }
         });
     }

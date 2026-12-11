@@ -48,6 +48,7 @@ use super::{
     AuditSummary, DurableTask, DurableTaskSink, Error, EventFilter, EventLogSink, EventPage,
     EventStatus, EventType, QueryFilter, QueryLogEntry, QueryLogSink, QueryPage, QueryStatus,
     SharedReportSink, StoredPivotReport, SystemEvent, TaskFilter, TaskPage, TaskStatus,
+    TrialClaimEntry, TrialLedgerSink,
 };
 
 const SCHEMA: &str = r#"
@@ -111,6 +112,17 @@ const SCHEMA: &str = r#"
         ON durable_tasks (status, created_at DESC);
     CREATE INDEX IF NOT EXISTS durable_tasks_idempotency_idx
         ON durable_tasks (idempotency_key, status);
+    CREATE TABLE IF NOT EXISTS license_trial_ledger (
+        fingerprint_hash TEXT PRIMARY KEY,
+        email_hash       TEXT NOT NULL,
+        trial_key_hash   TEXT NOT NULL,
+        started_at       INTEGER NOT NULL,
+        expires_at       INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS license_trial_email_idx
+        ON license_trial_ledger (email_hash);
+    CREATE INDEX IF NOT EXISTS license_trial_key_idx
+        ON license_trial_ledger (trial_key_hash);
 "#;
 
 /// How long a busy database is waited on before giving up.
@@ -1254,6 +1266,84 @@ impl DurableTaskSink for TursoSink {
     }
 }
 
+#[async_trait]
+impl TrialLedgerSink for TursoSink {
+    async fn has_claimed_trial(
+        &self,
+        fingerprint_hash: &str,
+        email_hash: &str,
+        trial_key_hash: Option<&str>,
+    ) -> Result<bool, Error> {
+        let conn = self.checkout().await?;
+        let key = trial_key_hash.unwrap_or("").to_string();
+        let res = async {
+            let mut rows = conn
+                .query(
+                    "SELECT 1 FROM license_trial_ledger \
+                     WHERE fingerprint_hash = ?1 \
+                        OR (?2 <> '' AND email_hash = ?2) \
+                        OR (?3 <> '' AND trial_key_hash = ?3) \
+                     LIMIT 1",
+                    (fingerprint_hash.to_string(), email_hash.to_string(), key),
+                )
+                .await
+                .map_err(|e| Error::Sink(format!("has_claimed_trial: {e}")))?;
+            Ok(rows
+                .next()
+                .await
+                .map_err(|e| Error::Sink(format!("has_claimed_trial row: {e}")))?
+                .is_some())
+        }
+        .await;
+        self.checkin(conn).await;
+        res
+    }
+
+    async fn record_trial_claim(&self, entry: &TrialClaimEntry) -> Result<(), Error> {
+        let conn = self.writer.lock().await;
+        let mut existing = conn
+            .query(
+                "SELECT 1 FROM license_trial_ledger \
+                 WHERE fingerprint_hash = ?1 OR email_hash = ?2 OR trial_key_hash = ?3 LIMIT 1",
+                (
+                    entry.fingerprint_hash.clone(),
+                    entry.email_hash.clone(),
+                    entry.trial_key_hash.clone(),
+                ),
+            )
+            .await
+            .map_err(|e| Error::Sink(format!("record_trial_claim lookup: {e}")))?;
+        if existing
+            .next()
+            .await
+            .map_err(|e| Error::Sink(format!("record_trial_claim lookup row: {e}")))?
+            .is_some()
+        {
+            return Err(Error::Conflict(
+                "14-day free trial has already been claimed on this installation or email"
+                    .to_string(),
+            ));
+        }
+        drop(existing);
+
+        conn.execute(
+            "INSERT INTO license_trial_ledger \
+                (fingerprint_hash, email_hash, trial_key_hash, started_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                entry.fingerprint_hash.clone(),
+                entry.email_hash.clone(),
+                entry.trial_key_hash.clone(),
+                entry.started_at,
+                entry.expires_at,
+            ),
+        )
+        .await
+        .map_err(|e| Error::Sink(format!("record_trial_claim insert: {e}")))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1804,6 +1894,58 @@ mod tests {
                 .await
                 .expect("cancel succeeds"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn license_trial_ledger_blocks_repeat_fingerprint_email_or_key() {
+        let dir = scratch("trial-ledger");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = format!("{dir}/audit.db");
+
+        let sink = TursoSink::open(&db_file).await.expect("open");
+        assert!(!sink
+            .has_claimed_trial("fp1", "email1", Some("key1"))
+            .await
+            .expect("check empty"));
+
+        let claim = TrialClaimEntry {
+            fingerprint_hash: "fp1".to_string(),
+            email_hash: "email1".to_string(),
+            trial_key_hash: "key1".to_string(),
+            started_at: 1_750_000_000,
+            expires_at: 1_751_209_600,
+        };
+        sink.record_trial_claim(&claim).await.expect("first claim");
+
+        // Same fingerprint + different email must be blocked.
+        assert!(sink
+            .has_claimed_trial("fp1", "email2", Some("key2"))
+            .await
+            .expect("check fp"));
+        // Different fingerprint + same email must be blocked.
+        assert!(sink
+            .has_claimed_trial("fp2", "email1", Some("key2"))
+            .await
+            .expect("check email"));
+        // Same key must be blocked.
+        assert!(sink
+            .has_claimed_trial("fp2", "email2", Some("key1"))
+            .await
+            .expect("check key"));
+
+        let conflict = sink
+            .record_trial_claim(&TrialClaimEntry {
+                fingerprint_hash: "fp1".to_string(),
+                email_hash: "email9".to_string(),
+                trial_key_hash: "key9".to_string(),
+                started_at: 1_750_000_100,
+                expires_at: 1_751_209_700,
+            })
+            .await
+            .expect_err("duplicate must conflict");
+        assert!(matches!(conflict, Error::Conflict(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

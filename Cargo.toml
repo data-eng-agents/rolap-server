@@ -16,6 +16,8 @@ members = [
     "crates/rolap-logging",
     "crates/rolap-mcp",
     "crates/rolap-pgwire",
+    "crates/rolap-flight",
+    "crates/rolap-dax",
     "crates/rolap-test-harness",
     "crates/rolap-desktop",
 ]

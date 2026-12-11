@@ -38,6 +38,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
+pub mod otel;
+
 /// Default log directory name, created under the platform temp dir.
 pub const DEFAULT_DIR_NAME: &str = "olap-assist";
 /// Default retention for daily-rotated files.
@@ -386,10 +388,14 @@ fn init_inner(
         .json()
         .with_writer(writer)
         .with_ansi(false);
+    let otel_cfg = otel::OtelConfig::from_env();
+    let otel_endpoint_redacted = otel_cfg.as_ref().map(otel::OtelConfig::redacted_endpoint);
+    let otel_layer = otel_cfg.map(otel::OtelLayer::spawn);
 
     tracing_subscriber::registry()
         .with(filter)
         .with(file_layer)
+        .with(otel_layer)
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .try_init()
         .map_err(|e| format!("try_init failed: {e}"))?;
@@ -407,6 +413,7 @@ fn init_inner(
         // 0 means "no size cap"; the value is the resolved policy either way.
         max_size_bytes = max_size.unwrap_or(0),
         retention_days,
+        otel_endpoint = otel_endpoint_redacted.as_deref().unwrap_or("off"),
         "centralized logging initialised"
     );
     Ok(())

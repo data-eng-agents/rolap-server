@@ -13,6 +13,7 @@ import Query from '@/pages/Query.vue'
 import Xmla from '@/pages/Xmla.vue'
 import Logs from '@/pages/Logs.vue'
 import Lakehouse from '@/pages/Lakehouse.vue'
+import Plans from '@/pages/Plans.vue'
 import Settings from '@/pages/Settings.vue'
 
 /**
@@ -51,6 +52,7 @@ export const routes = [
       { path: 'xmla', name: 'xmla', component: Xmla, meta: { title: 'xmla' } },
       { path: 'logs', name: 'logs', component: Logs, meta: { title: 'logs' } },
       { path: 'lakehouse', name: 'lakehouse', component: Lakehouse, meta: { title: 'lakehouse' } },
+      { path: 'plans', name: 'plans', component: Plans, meta: { title: 'plans & licensing' } },
       { path: 'settings', name: 'settings', component: Settings, meta: { title: 'settings' } },
       // Without this, an unknown hash renders the shell around an empty
       // RouterView - a blank page with working navigation, which reads as a

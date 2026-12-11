@@ -8,6 +8,8 @@ import {
   ChevronDown,
   ChevronUp,
   Database,
+  KeyRound,
+  Lock,
   RefreshCw,
   Save,
   TestTube,
@@ -30,10 +32,12 @@ import {
   validateConnectionDraft,
 } from '@/lib/wizardFlows'
 import { useConnectionsStore } from '@/stores/connections'
+import { useLicenseStore } from '@/stores/license'
 
 const router = useRouter()
 const toast = useToast()
 const connStore = useConnectionsStore()
+const licenseStore = useLicenseStore()
 const { setBreadcrumbs } = useBreadcrumbs()
 
 type Step = 1 | 2 | 3
@@ -67,6 +71,17 @@ const isSqlHttpEngine = computed(
   () => form.value.type === 'starrocks' || form.value.type === 'doris',
 )
 const isIcebergRest = computed(() => form.value.type === 'iceberg_rest')
+const selectedEngineUnlocked = computed(() => licenseStore.supportsEngine(selectedType.value))
+const selectedRequiredTier = computed(() => licenseStore.engineRequirement(selectedType.value))
+
+const engineTierBadge = (engineType: SupportedDbType) => {
+  const req = licenseStore.engineRequirement(engineType)
+  if (req === 'community') return { label: 'Free forever', unlocked: true }
+  if (licenseStore.supportsEngine(engineType)) {
+    return { label: req === 'enterprise' ? 'Enterprise · Unlocked' : 'Pro · Unlocked', unlocked: true }
+  }
+  return { label: req === 'enterprise' ? 'Enterprise / Trial' : 'Pro / Trial', unlocked: false }
+}
 
 const pickEngine = (engineType: SupportedDbType, advance = false) => {
   selectedType.value = engineType
@@ -166,6 +181,11 @@ const saveAndVerify = async (runVerify: boolean) => {
     const msg = typeof e === 'string' ? e : e?.message || 'Failed to save connection'
     if (msg.toLowerCase().includes('keychain')) {
       showConfigStorageOptIn.value = true
+    } else if (
+      msg.toLowerCase().includes('requires olapassist') ||
+      msg.toLowerCase().includes('license')
+    ) {
+      licenseStore.openLicenseModal(msg)
     }
     toast.error(msg)
   } finally {
@@ -203,6 +223,7 @@ onMounted(() => {
     { label: 'New Connection Wizard' },
   ])
   void connStore.ensureLoaded()
+  void licenseStore.ensureLoaded()
 })
 </script>
 
@@ -295,7 +316,17 @@ onMounted(() => {
                 <Database class="h-4 w-4 text-primary" />
                 {{ eng.label }}
               </span>
-              <span class="font-mono text-[11px] text-fg-tertiary tabular-nums">
+              <span class="flex items-center gap-1.5 font-mono text-[11px] text-fg-tertiary tabular-nums">
+                <span
+                  class="rounded border px-1.5 py-0.5 font-sans text-[10px] font-semibold"
+                  :class="
+                    engineTierBadge(eng.type).unlocked
+                      ? 'border-success/30 bg-success/10 text-success'
+                      : 'border-primary/30 bg-primary-soft/60 text-primary'
+                  "
+                >
+                  {{ engineTierBadge(eng.type).label }}
+                </span>
                 {{ eng.defaultPort > 0 ? `Port ${eng.defaultPort}` : 'Embedded' }}
               </span>
             </div>
@@ -310,6 +341,53 @@ onMounted(() => {
 
     <!-- STEP 2: Endpoint & Credentials Form -->
     <section v-else-if="step === 2" class="space-y-4">
+      <!-- Tier Lock Callout when selected engine requires Pro / Enterprise -->
+      <div
+        v-if="!selectedEngineUnlocked"
+        data-testid="wizard-license-callout"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary-soft/50 px-4 py-3 text-xs"
+      >
+        <div class="flex items-start gap-2.5">
+          <Lock class="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+          <div>
+            <p class="font-semibold text-foreground">
+              {{ currentGuide.label }} requires OlapAssist
+              {{ selectedRequiredTier === 'enterprise' ? 'Enterprise' : 'Pro' }}
+              (ClickHouse remains free forever)
+            </p>
+            <p class="text-fg-secondary">
+              {{
+                licenseStore.snapshot.trial_eligible
+                  ? 'Start a one-time 14-day free trial or activate a license key in-place before saving.'
+                  : 'One-time trial already claimed on this machine. Activate a license key to save paid connectors.'
+              }}
+            </p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            class="h-7 px-2.5 text-xs"
+            @click="router.push('/plans')"
+          >
+            Compare Plans
+          </Button>
+          <Button
+            size="sm"
+            class="h-7 gap-1 px-2.5 text-xs"
+            @click="
+              licenseStore.openLicenseModal(
+                `${currentGuide.label} connector requires ${selectedRequiredTier === 'enterprise' ? 'Enterprise' : 'Pro'} or an active 14-day trial.`,
+              )
+            "
+          >
+            <KeyRound class="h-3 w-3" />
+            {{ licenseStore.snapshot.trial_eligible ? 'Start 14-day Trial / Key' : 'Enter License Key' }}
+          </Button>
+        </div>
+      </div>
+
       <!-- Engine Guidance Banner -->
       <div class="rounded-xl border bg-surface-2/60 px-4 py-3 text-xs space-y-1">
         <div class="flex items-center justify-between gap-2">

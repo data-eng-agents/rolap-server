@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
+import { KeyRound } from '@lucide/vue'
 import { useTheme } from '@/composables/useTheme'
 import { useShortcuts } from '@/composables/useShortcuts'
 import { useBreakpoint } from '@/composables/useBreakpoint'
@@ -14,9 +15,15 @@ import Breadcrumbs from '@/components/Breadcrumbs.vue'
 import StatusBar from '@/components/status-bar.vue'
 import ApiVersionBanner from '@/components/ApiVersionBanner.vue'
 import TabBar from '@/components/tab-bar.vue'
+import LicenseModal from '@/components/LicenseModal.vue'
+import { useLicenseStore } from '@/stores/license'
 
 useTheme()
 const route = useRoute()
+const licenseStore = useLicenseStore()
+onMounted(() => {
+  void licenseStore.ensureLoaded()
+})
 
 // Responsive: below 1100 px the sidebar collapses (explorer overlay behavior,
 // spec §3.6 §8). Above 1100 px it stays open unless the user collapses it.
@@ -70,7 +77,26 @@ useShortcuts({
       <!-- 32 px sub-header: breadcrumb trail (left), contextual actions (right) -->
       <div class="flex h-8 shrink-0 items-center justify-between border-b bg-background px-3">
         <Breadcrumbs />
-        <div class="flex items-center gap-1 text-[11px] text-fg-tertiary" />
+        <div class="flex items-center gap-2 text-[11px] text-fg-tertiary">
+          <router-link
+            to="/plans"
+            data-testid="shell-current-edition"
+            class="hidden sm:inline-flex items-center gap-1 text-fg-secondary hover:text-foreground transition-colors"
+            title="Compare OlapAssist Community, Pro & Enterprise plans"
+          >
+            <span>Edition:</span>
+            <strong class="font-semibold text-foreground">{{ licenseStore.badgeLabel }}</strong>
+          </router-link>
+          <button
+            type="button"
+            data-testid="shell-license-btn"
+            class="inline-flex h-5.5 items-center gap-1 rounded bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+            @click="licenseStore.openLicenseModal()"
+          >
+            <KeyRound class="h-3 w-3" />
+            <span>{{ licenseStore.isPaidOrTrial ? 'License' : 'Enter license key' }}</span>
+          </button>
+        </div>
       </div>
 
       <!-- One banner, only for a server whose contract is too old. -->
@@ -87,5 +113,6 @@ useShortcuts({
       <!-- Status bar: state dot, round-trip timing, column count -->
       <StatusBar />
     </div>
+    <LicenseModal />
   </div>
 </template>

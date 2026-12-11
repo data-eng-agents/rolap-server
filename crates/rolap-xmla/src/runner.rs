@@ -274,6 +274,69 @@ impl<'a> QueryRunner<'a> {
         }
     }
 
+    /// Execute a governed Tabular DAX query, track in-flight, and record `query_log`.
+    pub async fn run_dax_tabular(
+        self,
+        req: QueryRequest<'_>,
+    ) -> Result<RunnerOutcome<TabularResult>, RunnerError> {
+        let (connector, backend) = self.resolve_target(req.model, req.cube_hint);
+        let cube_label = cube_label_for(req.cube_hint, req.mdx);
+        let query_id = self.request_id.to_string();
+        let guard = self.app.in_flight().register_with_connector(
+            self.request_id,
+            cube_label,
+            Some(backend.clone()),
+            req.mdx,
+            connector.clone(),
+        );
+        let outcome = execute::run_dax_for_principal(
+            req.model,
+            connector.as_ref(),
+            req.mdx,
+            req.principal,
+            req.requested_role,
+            req.cube_hint,
+            req.session,
+            self.app.limits(),
+            &query_id,
+        )
+        .await;
+        drop(guard);
+
+        match outcome {
+            Ok(tab) => {
+                audit::record_success(
+                    self.app.query_log(),
+                    self.app.audit_user(),
+                    self.app.audit_tenant(),
+                    Some(backend.clone()),
+                    self.request_id,
+                    tab.cube.clone(),
+                    req.mdx,
+                    tab.sql.clone(),
+                    self.started_at,
+                    self.started,
+                    tab.row_count,
+                )
+                .await;
+                Ok(RunnerOutcome {
+                    request_id: self.request_id,
+                    backend,
+                    value: tab,
+                })
+            }
+            Err(error) => {
+                self.record_error(Some(backend.clone()), req.mdx, &error)
+                    .await;
+                Err(RunnerError {
+                    request_id: self.request_id,
+                    backend,
+                    error,
+                })
+            }
+        }
+    }
+
     /// Record an L3 cached hit directly into `query_log`.
     pub async fn record_cache_hit(
         &self,

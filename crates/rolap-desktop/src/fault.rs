@@ -378,6 +378,21 @@ impl Fault {
         )
         .with_detail(detail)
     }
+
+    /// Paid datasource connector requires Pro/Enterprise license or 14-day trial.
+    pub fn license_required(engine: &str, required_plan: &str, trial_eligible: bool) -> Self {
+        let trial_action = if trial_eligible {
+            "Start your one-time 14-day free trial or activate a license key in Plans & Licensing."
+        } else {
+            "Activate a Pro or Enterprise license key in Plans & Licensing (ClickHouse remains free forever)."
+        };
+        Self::new(
+            "license.engine_locked",
+            format!("Engine '{engine}' requires OlapAssist {required_plan}."),
+            trial_action,
+        )
+        .with_detail(format!("engine={engine} required_plan={required_plan}"))
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +423,7 @@ mod tests {
             Fault::api_too_old(1, 3),
             Fault::server_not_configured(),
             Fault::client_build("builder error"),
+            Fault::license_required("starrocks", "Pro", true),
         ];
         for fault in faults {
             assert!(
@@ -453,6 +469,7 @@ mod tests {
             Fault::api_too_old(1, 3),
             Fault::server_not_configured(),
             Fault::client_build("builder error"),
+            Fault::license_required("starrocks", "Pro", true),
         ];
         let mut seen = std::collections::HashSet::new();
         for fault in faults {

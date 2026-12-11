@@ -46,6 +46,9 @@ pub enum EventType {
     TaskFailed,
     TaskCancelled,
     TaskRecovered,
+    LicenseTrialStarted,
+    LicenseActivated,
+    LicenseDeactivated,
     Custom(String),
 }
 
@@ -74,6 +77,9 @@ impl EventType {
             EventType::TaskFailed => "task_failed",
             EventType::TaskCancelled => "task_cancelled",
             EventType::TaskRecovered => "task_recovered",
+            EventType::LicenseTrialStarted => "license_trial_started",
+            EventType::LicenseActivated => "license_activated",
+            EventType::LicenseDeactivated => "license_deactivated",
             EventType::Custom(s) => s.as_str(),
         }
     }
@@ -102,6 +108,9 @@ impl EventType {
             "task_failed" => EventType::TaskFailed,
             "task_cancelled" => EventType::TaskCancelled,
             "task_recovered" => EventType::TaskRecovered,
+            "license_trial_started" => EventType::LicenseTrialStarted,
+            "license_activated" => EventType::LicenseActivated,
+            "license_deactivated" => EventType::LicenseDeactivated,
             other => EventType::Custom(other.to_string()),
         }
     }

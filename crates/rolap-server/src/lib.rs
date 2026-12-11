@@ -12,6 +12,7 @@ pub mod auth;
 pub mod config;
 pub mod control;
 pub mod logs;
+pub mod oidc;
 pub mod pipeline;
 pub mod runtime;
 pub mod service;

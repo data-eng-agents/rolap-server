@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { Plus, Trash2, Wifi, Edit, TestTube, Save, Database, Wand2 } from '@lucide/vue'
+import { Plus, Trash2, Wifi, Edit, TestTube, Save, Database, Wand2, ShieldCheck } from '@lucide/vue'
 import Button from '@/components/ui/button.vue'
 import Card from '@/components/ui/card.vue'
 import Input from '@/components/ui/input.vue'
@@ -10,12 +10,8 @@ import Badge from '@/components/ui/badge.vue'
 import Dialog from '@/components/ui/dialog.vue'
 import { useToast } from '@/composables/useToast'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
-import {
-  useConnectionsStore,
-  DB_TYPES,
-  type Connection,
-  type ConnectionDraft,
-} from '@/stores/connections'
+import { useConnectionsStore, DB_TYPES, type Connection, type ConnectionDraft } from '@/stores/connections'
+import { useLicenseStore } from '@/stores/license'
 import {
   dbTypeLabel,
   defaultPortForType,
@@ -25,6 +21,7 @@ import {
 
 const router = useRouter()
 const connStore = useConnectionsStore()
+const licenseStore = useLicenseStore()
 
 const connections = computed(() => connStore.connections)
 const dialogOpen = ref(false)
@@ -77,7 +74,10 @@ function setOption(key: string, value: string) {
 
 const toast = useToast()
 
-onMounted(() => connStore.reload())
+onMounted(() => {
+  void connStore.reload()
+  void licenseStore.ensureLoaded()
+})
 
 /**
  * Open the form for a new or existing database.
@@ -122,6 +122,11 @@ const submitForm = async () => {
     const msg = String(e?.message ?? e)
     if (msg.toLowerCase().includes('keychain')) {
       showConfigStorageOptIn.value = true
+    } else if (
+      msg.toLowerCase().includes('requires olapassist') ||
+      msg.toLowerCase().includes('license')
+    ) {
+      licenseStore.openLicenseModal(msg)
     }
     toast.error(msg)
   } finally {
@@ -237,6 +242,24 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
       </div>
     </div>
 
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-2/50 px-3.5 py-2 text-xs">
+      <div class="flex items-center gap-2 text-fg-secondary">
+        <ShieldCheck class="h-4 w-4 shrink-0 text-primary" />
+        <span>
+          <strong class="text-foreground">ClickHouse stays free forever</strong> on Community.
+          Apache Doris, StarRocks, DuckDB &amp; Iceberg REST unlock with a 14-day Trial or Pro/Enterprise key.
+        </span>
+      </div>
+      <div class="flex items-center gap-2">
+        <Button variant="ghost" size="sm" class="h-7 px-2 text-xs text-primary" @click="router.push('/plans')">
+          Compare Plans
+        </Button>
+        <Button variant="outline" size="sm" class="h-7 px-2.5 text-xs" @click="licenseStore.openLicenseModal()">
+          {{ licenseStore.isPaidOrTrial ? licenseStore.badgeLabel : 'Unlock / Trial' }}
+        </Button>
+      </div>
+    </div>
+
     <!--
       A failed read is not an empty configuration. Without this the page rendered
       "No connections configured." for a YAML it could not parse, which invites
@@ -338,6 +361,15 @@ watch([dialogOpen, () => editing.value?.name], syncBreadcrumbs, { immediate: tru
           <select id="type" v-model="form.type" class="input" @change="onTypeChange">
             <option v-for="t in DB_TYPES" :key="t.value" :value="t.value">
               {{ t.label }}
+              ({{
+                licenseStore.engineRequirement(t.value) === 'community'
+                  ? 'Free forever'
+                  : licenseStore.supportsEngine(t.value)
+                    ? 'Unlocked'
+                    : licenseStore.engineRequirement(t.value) === 'enterprise'
+                      ? 'Enterprise / Trial'
+                      : 'Pro / Trial'
+              }})
             </option>
           </select>
         </div>

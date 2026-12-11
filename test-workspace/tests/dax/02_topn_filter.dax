@@ -1,0 +1,16 @@
+DEFINE
+  MEASURE 'Sales'[Avg Basket] = DIVIDE([Store Sales], [Unit Sales])
+EVALUATE
+  TOPN(
+    25,
+    SUMMARIZECOLUMNS(
+      'Time'[Year],
+      'Product'[Brand],
+      "Avg Basket", [Avg Basket],
+      "Unit Sales", [Unit Sales]
+    ),
+    [Unit Sales],
+    0
+  )
+ORDER BY
+  [Unit Sales] DESC

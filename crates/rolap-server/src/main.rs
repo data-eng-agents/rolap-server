@@ -41,6 +41,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "ADDR:PORT")]
     pgwire_bind: Option<String>,
 
+    /// Optional Arrow Flight SQL DirectQuery listener address, e.g. 127.0.0.1:8815
+    #[arg(long, global = true, value_name = "ADDR:PORT")]
+    flight_bind: Option<String>,
+
     /// Port only; binds loopback (the pre-ROLAP_BIND way)
     #[arg(long, global = true, value_name = "PORT")]
     port: Option<String>,
@@ -91,6 +95,7 @@ impl Cli {
         CliOverrides {
             bind: self.bind.clone(),
             pgwire_bind: self.pgwire_bind.clone(),
+            flight_bind: self.flight_bind.clone(),
             port: self.port.clone(),
             tls_cert: self.tls_cert.clone(),
             tls_key: self.tls_key.clone(),

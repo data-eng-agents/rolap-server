@@ -19,6 +19,7 @@ quick-xml = { workspace = true }
 arrow = { workspace = true }
 serde-xml-rs = "0.6"
 rolap-mdx = { path = "../rolap-mdx" }
+rolap-dax = { path = "../rolap-dax" }
 rolap-ir = { path = "../rolap-ir" }
 rolap-semantic = { path = "../rolap-semantic" }
 rolap-sql = { path = "../rolap-sql" }

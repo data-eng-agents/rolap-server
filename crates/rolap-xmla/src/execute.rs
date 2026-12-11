@@ -666,6 +666,154 @@ pub async fn run_drillthrough_for_principal(
     ))
 }
 
+/// Identity-bound Tabular DAX pipeline (`P3.2`, `ADR-0001`): parses DAX,
+/// enforces RBAC/RLS at outermost `OlapIr::Filter`, compiles and executes via
+/// governed backend connector, and returns projected tabular rows.
+pub async fn run_dax_for_principal(
+    model: &SemanticModel,
+    connector: &dyn rolap_connector::DatabaseConnector,
+    dax: &str,
+    principal: &UserPrincipal,
+    requested_role: Option<&str>,
+    cube_hint: Option<&str>,
+    session: &std::collections::BTreeMap<String, String>,
+    limits: &rolap_governor::Limits,
+    query_id: &str,
+) -> Result<TabularResult, ExecuteError> {
+    let ast = rolap_dax::parse_dax(dax.trim()).map_err(|e| ExecuteError::Parse(e.to_string()))?;
+    let lowered = rolap_dax::lower_dax(&ast, model, principal, requested_role, cube_hint)
+        .map_err(|e| match e {
+            rolap_dax::LowerDaxError::Unsupported(m) => ExecuteError::Lower(m),
+            other => ExecuteError::Resolve(other.to_string()),
+        })?;
+    let merged_session = merge_principal_session(principal, session);
+    let plan = rolap_ir::lower(&lowered.ir, model, &merged_session)
+        .map_err(|e| ExecuteError::Lower(e.to_string()))?;
+    rolap_governor::check_cardinality(&plan.root, limits)
+        .map_err(|e| ExecuteError::Governance(e.to_string()))?;
+    let caps: Capabilities = connector.capabilities();
+    let sql = rolap_sql::compile(&plan.root, connector.name(), &caps)
+        .map_err(|e| ExecuteError::Compile(e.to_string()))?;
+    let exec_sql = if caps.supports_query_comment_tags {
+        if let Ok(req_uuid) = uuid::Uuid::parse_str(query_id.trim()) {
+            std::borrow::Cow::Owned(rolap_audit::tag_sql_with_request_id(&sql, req_uuid))
+        } else {
+            std::borrow::Cow::Borrowed(sql.as_str())
+        }
+    } else {
+        std::borrow::Cow::Borrowed(sql.as_str())
+    };
+    let batches = rolap_governor::execute_governed(connector, exec_sql.as_ref(), query_id, limits)
+        .await
+        .map_err(|e| match e {
+            rolap_governor::Error::CrossjoinCardinality { .. } => {
+                ExecuteError::Governance(e.to_string())
+            }
+            rolap_governor::Error::Timeout(limit) => ExecuteError::Governance(format!(
+                "query exceeded the {} second limit",
+                limit.as_secs_f64()
+            )),
+            rolap_governor::Error::Execution(m) => ExecuteError::Execute(m),
+        })?;
+    Ok(project_dax_batches(
+        lowered.cube_name,
+        &lowered.output_columns,
+        &lowered.post_order_by,
+        lowered.post_limit,
+        &batches,
+        Some(sql),
+    ))
+}
+
+fn project_dax_batches(
+    cube: String,
+    output_columns: &[rolap_dax::DaxOutputColumn],
+    post_order_by: &[(String, bool)],
+    post_limit: Option<usize>,
+    batches: &[RecordBatch],
+    sql: Option<String>,
+) -> TabularResult {
+    if output_columns.is_empty() {
+        return batches_to_tabular(cube, batches, post_limit, sql);
+    }
+
+    let columns: Vec<String> = output_columns
+        .iter()
+        .map(|c| c.tabular_name.clone())
+        .collect();
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    for batch in batches {
+        let schema = batch.schema();
+        let col_indices: Vec<Option<usize>> = output_columns
+            .iter()
+            .map(|c| {
+                schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.name() == &c.result_key || f.name() == &c.tabular_name)
+            })
+            .collect();
+        for r in 0..batch.num_rows() {
+            let mut row = Vec::with_capacity(output_columns.len());
+            for idx_opt in &col_indices {
+                let val = match idx_opt {
+                    Some(idx) => cellset::array_cell_to_json(batch.column(*idx).as_ref(), r),
+                    None => serde_json::Value::Null,
+                };
+                row.push(val);
+            }
+            rows.push(row);
+        }
+    }
+
+    if !post_order_by.is_empty() && !rows.is_empty() {
+        let sort_specs: Vec<(usize, bool)> = post_order_by
+            .iter()
+            .filter_map(|(key, asc)| {
+                output_columns
+                    .iter()
+                    .position(|c| &c.result_key == key || &c.tabular_name == key)
+                    .map(|idx| (idx, *asc))
+            })
+            .collect();
+        if !sort_specs.is_empty() {
+            rows.sort_by(|a, b| {
+                for &(idx, asc) in &sort_specs {
+                    let ord = cmp_json_values(&a[idx], &b[idx]);
+                    if ord != std::cmp::Ordering::Equal {
+                        return if asc { ord } else { ord.reverse() };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+    }
+
+    let mut truncated = false;
+    if let Some(limit) = post_limit {
+        if rows.len() > limit {
+            rows.truncate(limit);
+            truncated = true;
+        }
+    }
+    let row_count = rows.len();
+    TabularResult {
+        cube,
+        columns,
+        rows,
+        row_count,
+        truncated,
+        sql,
+    }
+}
+
+fn cmp_json_values(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(fa), Some(fb)) => fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal),
+        _ => a.to_string().cmp(&b.to_string()),
+    }
+}
+
 /// Encode tabular `DRILLTHROUGH` rows into an XMLA rowset `<root>` element.
 pub fn encode_tabular_rowset(res: &TabularResult) -> String {
     fn esc(s: &str) -> String {
@@ -1066,5 +1214,33 @@ mod tests {
             "drillthrough SQL must include RLS filter and LIMIT 50: {sql}"
         );
         assert_eq!(res.cube, "Sales");
+    }
+
+    #[tokio::test]
+    async fn dax_pipeline_enforces_rls_and_limit() {
+        let connector = RecordingConnector::new();
+        let mgr = UserPrincipal::with_role("alice", "RegionalManager")
+            .with_session_attr("store_country", "USA");
+        let dax = r#"
+EVALUATE
+  TOPN(5, SUMMARIZECOLUMNS('Time'[Year], "Unit Sales", [Unit Sales]), [Unit Sales], 0)
+"#;
+        let res = run_dax_for_principal(
+            &model(),
+            &connector,
+            dax,
+            &mgr,
+            Some("RegionalManager"),
+            Some("Sales"),
+            &BTreeMap::new(),
+            &rolap_governor::Limits::default(),
+            "QID-dax",
+        )
+        .await
+        .expect("authorized DAX query must succeed");
+        let sql = connector.captured();
+        assert!(sql.contains("USA"), "DAX SQL must enforce RLS: {sql}");
+        assert!(sql.contains("LIMIT 5"), "DAX SQL must carry TOPN limit: {sql}");
+        assert_eq!(res.columns, vec!["Time[Year]", "Unit Sales"]);
     }
 }

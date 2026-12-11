@@ -26,12 +26,16 @@ import { invoke } from '@/lib/tauri'
  * anything else is rejected with UnsupportedRestriction.
  */
 const requestTypes = [
-  { value: 'MDSCHEMA_CUBES', label: 'Cubes', icon: Box },
-  { value: 'MDSCHEMA_MEASURES', label: 'Measures', icon: Activity },
-  { value: 'MDSCHEMA_DIMENSIONS', label: 'Dimensions', icon: SquareDimensions },
-  { value: 'MDSCHEMA_HIERARCHIES', label: 'Hierarchies', icon: GitBranch },
-  { value: 'MDSCHEMA_LEVELS', label: 'Levels', icon: Layers },
-  { value: 'MDSCHEMA_MEMBERS', label: 'Members', icon: Database },
+  { value: 'MDSCHEMA_CUBES', label: 'Cubes (MD)', icon: Box },
+  { value: 'MDSCHEMA_MEASURES', label: 'Measures (MD)', icon: Activity },
+  { value: 'MDSCHEMA_DIMENSIONS', label: 'Dimensions (MD)', icon: SquareDimensions },
+  { value: 'MDSCHEMA_HIERARCHIES', label: 'Hierarchies (MD)', icon: GitBranch },
+  { value: 'MDSCHEMA_LEVELS', label: 'Levels (MD)', icon: Layers },
+  { value: 'MDSCHEMA_MEMBERS', label: 'Members (MD)', icon: Database },
+  { value: 'DISCOVER_CSDL_METADATA', label: 'Tabular CSDL ($metadata)', icon: Database },
+  { value: 'TMSCHEMA_MODELS', label: 'Tabular Models', icon: Box },
+  { value: 'TMSCHEMA_TABLES', label: 'Tabular Tables', icon: Layers },
+  { value: 'TMSCHEMA_MEASURES', label: 'Tabular Measures', icon: Activity },
 ]
 
 /** Rowsets that take a CUBE_NAME restriction to be scoped. */

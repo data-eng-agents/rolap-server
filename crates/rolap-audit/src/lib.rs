@@ -251,6 +251,46 @@ impl SharedReportSink for NoopSink {
     }
 }
 
+/// Durable anti-reuse ledger row preventing repeated 14-day free trial claims
+/// across emails, license keys, or restarts on the same server/installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialClaimEntry {
+    pub fingerprint_hash: String,
+    pub email_hash: String,
+    pub trial_key_hash: String,
+    pub started_at: i64,
+    pub expires_at: i64,
+}
+
+/// Durable sink tracking permanent 14-day trial claims.
+#[async_trait]
+pub trait TrialLedgerSink: Send + Sync {
+    async fn has_claimed_trial(
+        &self,
+        fingerprint_hash: &str,
+        email_hash: &str,
+        trial_key_hash: Option<&str>,
+    ) -> Result<bool, Error>;
+
+    async fn record_trial_claim(&self, entry: &TrialClaimEntry) -> Result<(), Error>;
+}
+
+#[async_trait]
+impl TrialLedgerSink for NoopSink {
+    async fn has_claimed_trial(
+        &self,
+        _fingerprint_hash: &str,
+        _email_hash: &str,
+        _trial_key_hash: Option<&str>,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    async fn record_trial_claim(&self, _entry: &TrialClaimEntry) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 #[cfg(feature = "turso")]
 mod turso_sink;
 
@@ -966,6 +1006,88 @@ mod postgres_sink {
                 }
             };
             rows.iter().map(decode_task_row).collect()
+        }
+    }
+
+    #[async_trait]
+    impl TrialLedgerSink for PostgresSink {
+        async fn has_claimed_trial(
+            &self,
+            fingerprint_hash: &str,
+            email_hash: &str,
+            trial_key_hash: Option<&str>,
+        ) -> Result<bool, Error> {
+            let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+            let key = trial_key_hash.unwrap_or("");
+            let row = sqlx::query(
+                r#"
+                SELECT 1 AS found FROM license_trial_ledger
+                WHERE fingerprint_hash = $1
+                   OR ($2 <> '' AND email_hash = $2)
+                   OR ($3 <> '' AND trial_key_hash = $3)
+                LIMIT 1
+                "#,
+            )
+            .bind(fingerprint_hash)
+            .bind(email_hash)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+            Ok(row.is_some())
+        }
+
+        async fn record_trial_claim(&self, entry: &TrialClaimEntry) -> Result<(), Error> {
+            let map_err = |e: sqlx::Error| Error::Sink(e.to_string());
+            let mut tx = self.pool.begin().await.map_err(map_err)?;
+            let existing = sqlx::query(
+                r#"
+                SELECT 1 AS found FROM license_trial_ledger
+                WHERE fingerprint_hash = $1
+                   OR ($2 <> '' AND email_hash = $2)
+                   OR ($3 <> '' AND trial_key_hash = $3)
+                LIMIT 1
+                "#,
+            )
+            .bind(&entry.fingerprint_hash)
+            .bind(&entry.email_hash)
+            .bind(&entry.trial_key_hash)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_err)?;
+
+            if existing.is_some() {
+                return Err(Error::Conflict(
+                    "14-day free trial has already been claimed on this installation or email"
+                        .to_string(),
+                ));
+            }
+
+            let res = sqlx::query(
+                r#"
+                INSERT INTO license_trial_ledger
+                    (fingerprint_hash, email_hash, trial_key_hash, started_at, expires_at)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (fingerprint_hash) DO NOTHING
+                "#,
+            )
+            .bind(&entry.fingerprint_hash)
+            .bind(&entry.email_hash)
+            .bind(&entry.trial_key_hash)
+            .bind(entry.started_at)
+            .bind(entry.expires_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+
+            if res.rows_affected() == 0 {
+                return Err(Error::Conflict(
+                    "14-day free trial has already been claimed on this installation or email"
+                        .to_string(),
+                ));
+            }
+            tx.commit().await.map_err(map_err)?;
+            Ok(())
         }
     }
 }

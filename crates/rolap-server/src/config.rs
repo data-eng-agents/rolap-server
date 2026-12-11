@@ -40,6 +40,9 @@ pub enum TlsMode {
 /// default; exposing the server is now an explicit `ROLAP_BIND` (with TLS).
 pub const DEFAULT_BIND: &str = "127.0.0.1:8081";
 
+/// Default Arrow Flight SQL DirectQuery listen address (loopback only).
+pub const DEFAULT_FLIGHT_BIND: &str = "127.0.0.1:8815";
+
 /// One physical datasource declared in `rolap.toml` (`[[datasources]]`).
 ///
 /// Never carries raw passwords: `password_ref` names an env var (`env:MY_PASS`)
@@ -88,6 +91,21 @@ pub struct UserFileEntry {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// OIDC / JWKS RS256 Bearer JWT authentication & dynamic RLS claim mapping (`rolap.toml` `[oidc]`).
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OidcFileConfig {
+    pub issuer: Option<String>,
+    pub jwks_url: Option<String>,
+    pub audience: Option<String>,
+    pub username_claim: Option<String>,
+    pub roles_claim: Option<String>,
+    pub default_role: Option<String>,
+    pub admin_role: Option<String>,
+    pub jwks_json: Option<String>,
+    pub jwks_cache_ttl_secs: Option<u64>,
+}
+
 /// The `rolap.toml` body, every field optional.
 ///
 /// A file that names only `bind` must not reset everything else to a default,
@@ -117,6 +135,17 @@ pub struct FileConfig {
     pub audit_retention_days: Option<u32>,
     /// Optional listen address for the PostgreSQL v3 Wire BI endpoint (`ROLAP_PGWIRE_BIND`).
     pub pgwire_bind: Option<String>,
+    /// Optional listen address for Arrow Flight SQL DirectQuery (`ROLAP_FLIGHT_BIND`).
+    pub flight_bind: Option<String>,
+    /// Explicit toggle for Arrow Flight SQL server (`ROLAP_FLIGHT_ENABLED`).
+    pub flight_enabled: Option<bool>,
+    /// Enable Level 3 XMLA Tabular (`TMSCHEMA_*`, `DISCOVER_CSDL_METADATA`, DAX Execute).
+    pub tabular_enabled: Option<bool>,
+    /// OIDC / JWKS settings (`[oidc]`).
+    pub oidc: Option<OidcFileConfig>,
+    /// Trusted service accounts allowed to impersonate XMLA `EffectiveUserName`.
+    #[serde(default)]
+    pub trusted_service_principals: Vec<String>,
     /// Additional physical datasources for multi-engine and Lakehouse routing.
     #[serde(default)]
     pub datasources: Vec<DatasourceFileEntry>,
@@ -133,6 +162,7 @@ pub struct FileConfig {
 pub struct CliOverrides {
     pub bind: Option<String>,
     pub pgwire_bind: Option<String>,
+    pub flight_bind: Option<String>,
     pub port: Option<String>,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
@@ -148,6 +178,9 @@ pub struct CliOverrides {
 pub struct Settings {
     pub bind: Option<String>,
     pub pgwire_bind: Option<String>,
+    pub flight_bind: Option<String>,
+    pub flight_enabled: bool,
+    pub tabular_enabled: bool,
     pub port: Option<String>,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
@@ -159,6 +192,8 @@ pub struct Settings {
     pub schema: Option<String>,
     pub backend: String,
     pub audit_retention_days: Option<u32>,
+    pub oidc: OidcFileConfig,
+    pub trusted_service_principals: Vec<String>,
     pub datasources: Vec<DatasourceFileEntry>,
     pub catalogs: Vec<CatalogFileEntry>,
     pub users: Vec<UserFileEntry>,
@@ -169,6 +204,9 @@ impl Default for Settings {
         Self {
             bind: None,
             pgwire_bind: None,
+            flight_bind: None,
+            flight_enabled: false,
+            tabular_enabled: true,
             port: None,
             tls_cert: None,
             tls_key: None,
@@ -178,6 +216,8 @@ impl Default for Settings {
             schema: None,
             backend: "clickhouse".to_string(),
             audit_retention_days: None,
+            oidc: OidcFileConfig::default(),
+            trusted_service_principals: Vec::new(),
             datasources: Vec::new(),
             catalogs: Vec::new(),
             users: Vec::new(),
@@ -189,6 +229,20 @@ impl Settings {
     /// The address `run` will bind, resolved exactly like it always was.
     pub fn bind_addr(&self) -> anyhow::Result<SocketAddr> {
         resolve_bind(self.bind.as_deref(), self.port.as_deref())
+    }
+
+    /// Effective bind address for Arrow Flight SQL DirectQuery when enabled.
+    pub fn effective_flight_bind(&self) -> Option<String> {
+        if !self.flight_enabled {
+            return None;
+        }
+        let raw = self
+            .flight_bind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_FLIGHT_BIND);
+        Some(raw.to_string())
     }
 
     /// The schema file the process will load.
@@ -221,6 +275,15 @@ fn pick(
         .find(|v| !v.is_empty())
 }
 
+fn parse_bool_flag(raw: Option<String>) -> Option<bool> {
+    let val = raw.map(|v| v.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())?;
+    match val.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// Merge the four sources into one [`Settings`].
 ///
 /// The environment is a parameter rather than read here, so the precedence can
@@ -231,6 +294,73 @@ pub fn resolve(
     env: impl Fn(&str) -> Option<String>,
     file: &FileConfig,
 ) -> Settings {
+    let flight_bind = pick(
+        cli.flight_bind.as_ref(),
+        || env("ROLAP_FLIGHT_BIND"),
+        file.flight_bind.as_ref(),
+    );
+    let flight_enabled = parse_bool_flag(env("ROLAP_FLIGHT_ENABLED"))
+        .or(file.flight_enabled)
+        .unwrap_or_else(|| flight_bind.is_some());
+    let tabular_enabled = parse_bool_flag(env("ROLAP_XMLA_TABULAR_ENABLED"))
+        .or(file.tabular_enabled)
+        .unwrap_or(true);
+
+    let file_oidc = file.oidc.clone().unwrap_or_default();
+    let oidc = OidcFileConfig {
+        issuer: pick(None, || env("ROLAP_OIDC_ISSUER"), file_oidc.issuer.as_ref()),
+        jwks_url: pick(None, || env("ROLAP_OIDC_JWKS_URL"), file_oidc.jwks_url.as_ref()),
+        audience: pick(None, || env("ROLAP_OIDC_AUDIENCE"), file_oidc.audience.as_ref()),
+        username_claim: pick(
+            None,
+            || env("ROLAP_OIDC_USERNAME_CLAIM"),
+            file_oidc.username_claim.as_ref(),
+        ),
+        roles_claim: pick(
+            None,
+            || env("ROLAP_OIDC_ROLES_CLAIM"),
+            file_oidc.roles_claim.as_ref(),
+        ),
+        default_role: pick(
+            None,
+            || env("ROLAP_OIDC_DEFAULT_ROLE"),
+            file_oidc.default_role.as_ref(),
+        ),
+        admin_role: pick(
+            None,
+            || env("ROLAP_OIDC_ADMIN_ROLE"),
+            file_oidc.admin_role.as_ref(),
+        ),
+        jwks_json: pick(
+            None,
+            || env("ROLAP_OIDC_JWKS_JSON"),
+            file_oidc.jwks_json.as_ref(),
+        ),
+        jwks_cache_ttl_secs: env("ROLAP_OIDC_JWKS_CACHE_TTL_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .or(file_oidc.jwks_cache_ttl_secs),
+    };
+
+    let mut trusted_service_principals = Vec::new();
+    for entry in &file.trusted_service_principals {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty()
+            && !trusted_service_principals
+                .iter()
+                .any(|x: &String| x == trimmed)
+        {
+            trusted_service_principals.push(trimmed.to_string());
+        }
+    }
+    if let Some(raw) = env("ROLAP_TRUSTED_SERVICE_PRINCIPALS") {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !trusted_service_principals.iter().any(|x| x == trimmed) {
+                trusted_service_principals.push(trimmed.to_string());
+            }
+        }
+    }
+
     Settings {
         bind: pick(cli.bind.as_ref(), || env("ROLAP_BIND"), file.bind.as_ref()),
         pgwire_bind: pick(
@@ -238,6 +368,9 @@ pub fn resolve(
             || env("ROLAP_PGWIRE_BIND"),
             file.pgwire_bind.as_ref(),
         ),
+        flight_bind,
+        flight_enabled,
+        tabular_enabled,
         port: pick(
             cli.port.as_ref(),
             || env("ROLAP_SERVER_PORT"),
@@ -288,6 +421,8 @@ pub fn resolve(
                 }
             })
             .or(file.audit_retention_days),
+        oidc,
+        trusted_service_principals,
         datasources: file.datasources.clone(),
         catalogs: file.catalogs.clone(),
         users: file.users.clone(),
@@ -578,6 +713,38 @@ pub fn problems(settings: &Settings) -> Vec<String> {
                 }
             }
             Err(err) => out.push(format!("pgwire listen address `{pg_raw}`: {err}")),
+        }
+    }
+
+    if let Some(fl_raw) = settings.effective_flight_bind() {
+        match fl_raw.parse::<SocketAddr>() {
+            Ok(fl_addr) => {
+                if let Err(err) = bind_policy(
+                    fl_addr,
+                    settings.tls_cert.as_deref(),
+                    settings.tls_key.as_deref(),
+                    settings.trust_proxy,
+                ) {
+                    out.push(format!("flight bind policy: {err}"));
+                }
+            }
+            Err(err) => out.push(format!("flight listen address `{fl_raw}`: {err}")),
+        }
+    }
+
+    if let Some(iss) = settings.oidc.issuer.as_deref() {
+        if !(iss.starts_with("https://") || iss.starts_with("http://")) {
+            out.push(format!("oidc.issuer `{iss}` must start with https:// or http://"));
+        }
+    }
+    if let Some(jwks) = settings.oidc.jwks_url.as_deref() {
+        if !(jwks.starts_with("https://") || jwks.starts_with("http://")) {
+            out.push(format!("oidc.jwks_url `{jwks}` must start with https:// or http://"));
+        }
+    }
+    if let Some(raw_jwks) = settings.oidc.jwks_json.as_deref() {
+        if let Err(err) = serde_json::from_str::<crate::oidc::JwkSet>(raw_jwks) {
+            out.push(format!("oidc.jwks_json is invalid JWKS JSON: {err}"));
         }
     }
 
@@ -1431,5 +1598,41 @@ schema = "/etc/rolap/finance.yaml"
             &file,
         );
         assert_eq!(from_cli.pgwire_bind.as_deref(), Some("127.0.0.1:5655"));
+    }
+
+    #[test]
+    fn flight_oidc_and_trusted_principals_resolve_with_precedence() {
+        let toml = r#"
+flight_enabled = true
+flight_bind = "127.0.0.1:8815"
+tabular_enabled = true
+trusted_service_principals = ["pbi_gateway"]
+
+[oidc]
+issuer = "https://idp.example.com"
+audience = "olap-assist"
+"#;
+        let parsed = parse_file(toml, Path::new("rolap.toml")).expect("p3 config parses");
+        let resolved = resolve(
+            &CliOverrides {
+                flight_bind: Some("127.0.0.1:9915".into()),
+                ..Default::default()
+            },
+            |k| match k {
+                "ROLAP_TRUSTED_SERVICE_PRINCIPALS" => Some("ssrs_svc, pbi_gateway".into()),
+                "ROLAP_OIDC_ROLES_CLAIM" => Some("groups".into()),
+                _ => None,
+            },
+            &parsed,
+        );
+        assert!(resolved.flight_enabled);
+        assert!(resolved.tabular_enabled);
+        assert_eq!(resolved.effective_flight_bind().as_deref(), Some("127.0.0.1:9915"));
+        assert_eq!(resolved.oidc.issuer.as_deref(), Some("https://idp.example.com"));
+        assert_eq!(resolved.oidc.roles_claim.as_deref(), Some("groups"));
+        assert_eq!(
+            resolved.trusted_service_principals,
+            vec!["pbi_gateway".to_string(), "ssrs_svc".to_string()]
+        );
     }
 }

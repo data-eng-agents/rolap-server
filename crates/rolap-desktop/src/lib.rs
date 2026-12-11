@@ -128,6 +128,10 @@ pub fn run() {
             commands::audit::list_iceberg_tables,
             commands::audit::list_iceberg_snapshots,
             commands::audit::run_iceberg_maintenance,
+            commands::audit::get_license_status,
+            commands::audit::activate_license_key,
+            commands::audit::start_trial_license,
+            commands::audit::deactivate_license,
             commands::server_logs::list_server_log_files,
             commands::server_logs::read_server_logs,
         ])

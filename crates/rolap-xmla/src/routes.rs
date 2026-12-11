@@ -235,6 +235,12 @@ pub struct AppState {
     default_principal: Option<UserPrincipal>,
     /// Shared L0-L3 query/plan/member/schema cache (`AUD-P0-5`).
     cache: Arc<CacheManager>,
+    /// Enable XMLA Tabular Level 3 (`TMSCHEMA_*`, `DISCOVER_CSDL_METADATA`, DAX Execute).
+    tabular_enabled: bool,
+    /// Service accounts authorized to impersonate XMLA `EffectiveUserName`.
+    trusted_service_principals: Vec<String>,
+    /// Server-bound directory principals keyed by username for safe impersonation lookup.
+    directory_users: Arc<RwLock<HashMap<String, UserPrincipal>>>,
 }
 
 impl AppState {
@@ -272,6 +278,9 @@ impl AppState {
             routing_policy: RoutingPolicy::default(),
             default_principal: None,
             cache: Arc::new(CacheManager::default()),
+            tabular_enabled: true,
+            trusted_service_principals: Vec::new(),
+            directory_users: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -308,6 +317,53 @@ impl AppState {
     pub fn with_default_principal(mut self, principal: UserPrincipal) -> Self {
         self.default_principal = Some(principal);
         self
+    }
+
+    /// Enable or disable XMLA Tabular Level 3 discovery and DAX execution.
+    pub fn with_tabular_enabled(mut self, enabled: bool) -> Self {
+        self.tabular_enabled = enabled;
+        self
+    }
+
+    /// Whether XMLA Tabular Level 3 is enabled on this instance.
+    pub fn tabular_enabled(&self) -> bool {
+        self.tabular_enabled
+    }
+
+    /// Register trusted service accounts allowed to pass XMLA `EffectiveUserName`.
+    pub fn with_trusted_service_principals(mut self, principals: Vec<String>) -> Self {
+        self.trusted_service_principals = principals;
+        self
+    }
+
+    /// Check whether `username` is configured as a trusted impersonating service account.
+    pub fn is_trusted_service_principal(&self, username: &str) -> bool {
+        self.trusted_service_principals
+            .iter()
+            .any(|p| p == username)
+    }
+
+    /// Populate server-bound directory principals used when resolving `EffectiveUserName`.
+    pub fn with_directory_users(self, users: impl IntoIterator<Item = UserPrincipal>) -> Self {
+        {
+            let mut guard = self
+                .directory_users
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for u in users {
+                guard.insert(u.username.clone(), u);
+            }
+        }
+        self
+    }
+
+    /// Look up a registered directory principal by username.
+    pub fn directory_user(&self, username: &str) -> Option<UserPrincipal> {
+        self.directory_users
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(username)
+            .cloned()
     }
 
     /// Configure the primary catalog name (defaults to `"FoodMart"`).
@@ -419,6 +475,9 @@ impl AppState {
             routing_policy: RoutingPolicy::default(),
             default_principal: None,
             cache: Arc::new(CacheManager::default()),
+            tabular_enabled: true,
+            trusted_service_principals: Vec::new(),
+            directory_users: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -610,9 +669,63 @@ async fn handle_xmla_route(
     State(state): State<AppState>,
     principal: Option<Extension<UserPrincipal>>,
     headers: axum::http::HeaderMap,
-    body: String,
+    raw_body: axum::body::Bytes,
 ) -> Response<Body> {
-    handle_xmla_with_principal(state, principal.map(|Extension(p)| p), headers, body).await
+    let want_binxml = crate::binxml::accepts_ms_binxml(&headers);
+    let body = if crate::binxml::is_ms_binxml_content_type(&headers) {
+        match crate::binxml::decode(&raw_body) {
+            Ok(xml) => xml,
+            Err(err) => {
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .body(Body::from(soap::fault(
+                        "XMLA.BinXml",
+                        &err.to_string(),
+                        None,
+                    )))
+                    .unwrap();
+            }
+        }
+    } else {
+        match String::from_utf8(raw_body.to_vec()) {
+            Ok(s) => s,
+            Err(err) => {
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .body(Body::from(soap::fault(
+                        "XMLA",
+                        &format!("Invalid UTF-8 XMLA body: {err}"),
+                        None,
+                    )))
+                    .unwrap();
+            }
+        }
+    };
+
+    let resp = handle_xmla_with_principal(state, principal.map(|Extension(p)| p), headers, body).await;
+    if !want_binxml {
+        return resp;
+    }
+
+    let (mut parts, resp_body) = resp.into_parts();
+    match axum::body::to_bytes(resp_body, usize::MAX).await {
+        Ok(bytes) => {
+            if let Ok(xml) = std::str::from_utf8(&bytes) {
+                if let Ok(encoded) = crate::binxml::encode(xml) {
+                    parts.headers.insert(
+                        header::CONTENT_TYPE,
+                        crate::binxml::MS_BINXML_CONTENT_TYPE.parse().unwrap(),
+                    );
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    return Response::from_parts(parts, Body::from(encoded));
+                }
+            }
+            Response::from_parts(parts, Body::from(bytes))
+        }
+        Err(_) => Response::from_parts(parts, Body::empty()),
+    }
 }
 
 /// POST /xmla — dispatch Discover vs Execute (library entrypoint).
@@ -794,11 +907,31 @@ async fn discover_handler(
     let (connector, _) = state.resolve_execution_target(&model, cube_hint);
     let catalog_names = state.catalog_names();
     let catalog_refs: Vec<&str> = catalog_names.iter().map(String::as_str).collect();
-    let effective_principal = resolve_effective_principal(
+    let base_principal = resolve_effective_principal(
         principal_opt,
         state.default_principal.clone(),
         std::env::var("ROLAP_XMLA_ROLE").ok(),
     );
+    let requested_effective_user = effective_user_from_request(&body);
+    let effective_principal = match resolve_impersonated_principal(
+        &state,
+        base_principal,
+        requested_effective_user.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            tracing::warn!(target: "xmla.security", error = %msg, "rejected unauthorized EffectiveUserName on Discover");
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header(header::CONTENT_TYPE, "text/xml")
+                .body(Body::from(soap::fault(
+                    "XMLA.Security",
+                    &msg,
+                    session.as_deref(),
+                )))
+                .unwrap();
+        }
+    };
     let discovery_role = if effective_principal.is_admin {
         "admin".to_string()
     } else if let Some(def) = &effective_principal.default_role {
@@ -811,6 +944,17 @@ async fn discover_handler(
         )
     };
     let session = session.as_deref();
+    if !state.tabular_enabled() && discover::is_tabular_request(&request_type) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/xml")
+            .body(Body::from(soap::fault(
+                "XMLA.Config",
+                "Tabular XMLA discovery is disabled on this server",
+                session,
+            )))
+            .unwrap();
+    }
     match discover::rowset_with_catalogs_and_cache(
         &model,
         &catalog_refs,
@@ -852,11 +996,34 @@ async fn execute_handler(
     let request_id = runner.request_id();
 
     let requested_role = role_from_request(&body);
-    let effective_principal = resolve_effective_principal(
+    let base_principal = resolve_effective_principal(
         principal_opt,
         state.default_principal.clone(),
         std::env::var("ROLAP_XMLA_ROLE").ok(),
     );
+    let requested_effective_user = effective_user_from_request(&body);
+    let effective_principal = match resolve_impersonated_principal(
+        &state,
+        base_principal,
+        requested_effective_user.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            tracing::warn!(target: "xmla.security", error = %msg, "rejected unauthorized EffectiveUserName on Execute");
+            let err = execute::ExecuteError::Resolve(msg.clone());
+            runner.record_error(None, &statement, &err).await;
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header(header::CONTENT_TYPE, "text/xml")
+                .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string())
+                .body(Body::from(soap::fault(
+                    "XMLA.Security",
+                    &msg,
+                    session.as_deref(),
+                )))
+                .unwrap();
+        }
+    };
 
     if statement.trim().is_empty() {
         return Response::builder()
@@ -903,10 +1070,52 @@ async fn execute_handler(
         requested_role: requested_role.as_deref(),
         session: &session_map,
     };
-    let is_drillthrough = statement
-        .trim_start()
-        .get(..12)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DRILLTHROUGH"));
+    let is_dax = rolap_dax::is_dax_statement(&statement);
+    let is_drillthrough = !is_dax
+        && statement
+            .trim_start()
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DRILLTHROUGH"));
+
+    if is_dax {
+        if !state.tabular_enabled() {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/xml")
+                .header(crate::audit::REQUEST_ID_HEADER, request_id.to_string())
+                .body(Body::from(soap::fault(
+                    "XMLA.Config",
+                    "Tabular DAX execution is disabled on this server",
+                    session.as_deref(),
+                )))
+                .unwrap();
+        }
+        return match runner.run_dax_tabular(req).await {
+            Ok(out) => {
+                let xml = soap::execute_response(
+                    &execute::encode_tabular_rowset(&out.value),
+                    session.as_deref(),
+                );
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .header(crate::audit::REQUEST_ID_HEADER, out.request_id.to_string());
+                if let Some(sql) = out.value.sql.as_deref().filter(|s| !s.is_empty()) {
+                    builder = builder.header(SQL_HEADER, crate::sqlheader::encode(sql));
+                }
+                builder.body(Body::from(xml)).unwrap()
+            }
+            Err(err) => {
+                let (status, fault) = fault_for(&err.error, session.as_deref());
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .header(crate::audit::REQUEST_ID_HEADER, err.request_id.to_string())
+                    .body(Body::from(fault))
+                    .unwrap()
+            }
+        };
+    }
 
     if is_drillthrough {
         return match runner.run_drillthrough(req).await {
@@ -1162,6 +1371,33 @@ fn catalog_from_request(xml: &str) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
+/// The `EffectiveUserName` property requested in XMLA `<PropertyList>`, if any.
+fn effective_user_from_request(xml: &str) -> Option<String> {
+    if let Some(val) = extract_properties(xml)
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("effectiveusername"))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|u| !u.is_empty())
+    {
+        return Some(val);
+    }
+    let mut rest = xml;
+    while let Some(start) = rest.find("<PropertyList>") {
+        rest = &rest[start + "<PropertyList>".len()..];
+        let Some(end) = rest.find("</PropertyList>") else {
+            break;
+        };
+        if let Some(val) = child_value(&rest[..end], "EffectiveUserName")
+            .map(|v| v.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            return Some(val);
+        }
+        rest = &rest[end + "</PropertyList>".len()..];
+    }
+    None
+}
+
 /// Resolve the effective [`UserPrincipal`] for an XMLA request.
 ///
 /// Server deployments always pass `authenticated` via the auth middleware.
@@ -1187,6 +1423,43 @@ fn resolve_effective_principal(
     } else {
         UserPrincipal::restricted("anonymous", Vec::new(), None)
     }
+}
+
+/// Enforce `EffectiveUserName` impersonation policy (`ADR-0001` / P3.2):
+/// only `is_admin` callers or configured `trusted_service_principals` may pass
+/// `EffectiveUserName`; impersonated principals never retain `is_admin`.
+fn resolve_impersonated_principal(
+    state: &AppState,
+    caller: UserPrincipal,
+    requested_effective_user: Option<&str>,
+) -> Result<UserPrincipal, String> {
+    let Some(target) = requested_effective_user
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(caller);
+    };
+    if !caller.is_admin && !state.is_trusted_service_principal(&caller.username) {
+        return Err(format!(
+            "principal '{}' is not permitted to impersonate EffectiveUserName",
+            caller.username
+        ));
+    }
+
+    let mut impersonated = match state.directory_user(target) {
+        Some(mut dir) => {
+            dir.is_admin = false;
+            dir
+        }
+        None => UserPrincipal::restricted(target, Vec::new(), None),
+    };
+    impersonated
+        .session_attrs
+        .insert("effective_user".to_string(), target.to_string());
+    impersonated
+        .session_attrs
+        .insert("impersonated_by".to_string(), caller.username);
+    Ok(impersonated)
 }
 
 /// Map an ExecuteError to a SOAP fault + HTTP status.
@@ -2439,5 +2712,105 @@ mod tests {
         .await;
         assert_eq!(resp4.status(), StatusCode::OK);
         assert_eq!(conn.calls(), 3, "replace_model must invalidate catalog cache");
+    }
+
+    #[tokio::test]
+    async fn effective_user_name_allows_trusted_service_and_forbids_untrusted_callers() {
+        let conn = Arc::new(NamedConnector::new("clickhouse"));
+        let dir_alice = UserPrincipal::with_role("alice@corp.local", "RegionalManager")
+            .with_session_attr("store_country", "USA");
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            conn.clone(),
+            default_schema_path(),
+            Instant::now(),
+        )
+        .with_trusted_service_principals(vec!["pbi_gateway".to_string()])
+        .with_directory_users(vec![dir_alice]);
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "SOAPAction",
+            "\"urn:schemas-microsoft-com:xml-analysis:Execute\""
+                .parse()
+                .unwrap(),
+        );
+        let body = r#"<Execute xmlns="urn:schemas-microsoft-com:xml-analysis"><Command><Statement>SELECT {[Measures].[Unit Sales]} ON COLUMNS FROM [Sales]</Statement></Command><Properties><PropertyList><EffectiveUserName>alice@corp.local</EffectiveUserName></PropertyList></Properties></Execute>"#.to_string();
+
+        // Untrusted non-admin caller attempting EffectiveUserName -> 403 Forbidden.
+        let regular_caller = UserPrincipal::with_role("mallory", "RegionalManager");
+        let forbidden = handle_xmla_with_principal(
+            state.clone(),
+            Some(regular_caller),
+            headers.clone(),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(conn.calls(), 0);
+
+        // Trusted service principal succeeds and binds alice's directory RLS attributes.
+        let gateway_caller = UserPrincipal::restricted("pbi_gateway", Vec::new(), None);
+        let allowed = handle_xmla_with_principal(
+            state,
+            Some(gateway_caller),
+            headers,
+            body,
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(conn.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn dax_execute_and_ms_binxml_route_work_with_effective_user_rls() {
+        use tower::ServiceExt;
+
+        let conn = Arc::new(NamedConnector::new("clickhouse"));
+        let dir_alice = UserPrincipal::with_role("alice@corp.local", "RegionalManager")
+            .with_session_attr("store_country", "Canada");
+        let state = AppState::from_parts(
+            Arc::new(model()),
+            conn.clone(),
+            default_schema_path(),
+            Instant::now(),
+        )
+        .with_trusted_service_principals(vec!["pbi_gateway".to_string()])
+        .with_directory_users(vec![dir_alice]);
+
+        let soap = r#"<Execute xmlns="urn:schemas-microsoft-com:xml-analysis"><Command><Statement>EVALUATE TOPN(5, SUMMARIZECOLUMNS('Time'[Year], "Sales", [Unit Sales]), [Sales], 0)</Statement></Command><Properties><PropertyList><Catalog>FoodMart</Catalog><EffectiveUserName>alice@corp.local</EffectiveUserName></PropertyList></Properties></Execute>"#;
+        let encoded_req = crate::binxml::encode(soap).unwrap();
+        let app = router(state).layer(Extension(UserPrincipal::restricted(
+            "pbi_gateway",
+            Vec::new(),
+            None,
+        )));
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/xmla")
+            .header("SOAPAction", "\"urn:schemas-microsoft-com:xml-analysis:Execute\"")
+            .header(header::CONTENT_TYPE, crate::binxml::MS_BINXML_CONTENT_TYPE)
+            .header(header::ACCEPT, crate::binxml::MS_BINXML_CONTENT_TYPE)
+            .body(Body::from(encoded_req))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(crate::binxml::MS_BINXML_CONTENT_TYPE)
+        );
+        let resp_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let decoded = crate::binxml::decode(&resp_bytes).unwrap();
+        assert!(decoded.contains("ExecuteResponse"), "{decoded}");
+        assert!(decoded.contains("sql:field=\"Time[Year]\""), "{decoded}");
+        let recorded_sql = conn.seen_sql.lock().unwrap().clone();
+        assert_eq!(recorded_sql.len(), 1);
+        assert!(recorded_sql[0].contains("Canada"), "{recorded_sql:?}");
+        assert!(recorded_sql[0].contains("LIMIT 5"), "{recorded_sql:?}");
     }
 }

@@ -275,7 +275,7 @@ fn control_error(status: u16, body: &str) -> String {
 /// handshake and the alternative is stalling a runtime worker for up to the
 /// probe timeout. The verdict is cached per profile/URL/pin for the session
 /// (`tls::PinCache`), so this costs one handshake, not one per request.
-async fn ensure_pin(profile: Option<crate::config::ServerProfile>) -> Result<(), String> {
+pub(crate) async fn ensure_pin(profile: Option<crate::config::ServerProfile>) -> Result<(), String> {
     let Some(profile) = profile else {
         return Ok(());
     };
@@ -429,11 +429,12 @@ pub fn get_active_database(state: State<'_, AppState>) -> Result<serde_json::Val
 
 /// Add a new database configuration to OlapAssist.yaml
 #[tauri::command]
-pub fn add_database(
+pub async fn add_database(
     state: State<'_, AppState>,
     database: DatabaseConfig,
     allow_config_storage: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    audit::ensure_engine_licensed(&state, &database.db_type).await?;
     let mut database = database;
     let mut config = state
         .assist_config
@@ -500,12 +501,13 @@ pub fn add_database(
 /// needs a way to say "replace this one", and `previous_name` is what allows
 /// the name itself to change.
 #[tauri::command]
-pub fn update_database(
+pub async fn update_database(
     state: State<'_, AppState>,
     previous_name: String,
     database: DatabaseConfig,
     allow_config_storage: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    audit::ensure_engine_licensed(&state, &database.db_type).await?;
     let mut database = database;
     let mut config = state
         .assist_config

@@ -88,7 +88,24 @@ pub const SUPPORTED: &[&str] = &[
     "MDSCHEMA_ACTIONS",
     "MDSCHEMA_FUNCTIONS",
     "MDSCHEMA_KPIS",
+    // XMLA Tabular Level 3 (Power BI Desktop / Analysis Services Tabular).
+    "DISCOVER_CSDL_METADATA",
+    "TMSCHEMA_MODELS",
+    "TMSCHEMA_TABLES",
+    "TMSCHEMA_COLUMNS",
+    "TMSCHEMA_MEASURES",
+    "TMSCHEMA_HIERARCHIES",
+    "TMSCHEMA_LEVELS",
+    "TMSCHEMA_RELATIONSHIPS",
+    "TMSCHEMA_ROLES",
+    "TMSCHEMA_PARTITIONS",
 ];
+
+/// Returns `true` when `request_type` is an Analysis Services Tabular Level 3
+/// discovery request (`DISCOVER_CSDL_METADATA` or `TMSCHEMA_*`).
+pub fn is_tabular_request(request_type: &str) -> bool {
+    request_type == "DISCOVER_CSDL_METADATA" || request_type.starts_with("TMSCHEMA_")
+}
 
 /// The one catalog this server serves. It has to agree everywhere the name
 /// appears (`MDSCHEMA_*` rowsets, `MDSCHEMA_CATALOGS`, the CATALOG_NAME
@@ -99,19 +116,25 @@ const CATALOG_NAME: &str = "FoodMart";
 /// Schemas of the cube-scoped rowsets, for a request that matches nothing
 /// (an unknown `CATALOG_NAME` restriction): MSOLAP parses a schema-only
 /// rowset fine, and that is what the spec prescribes for "no such catalog".
-fn schema_only(request_type: &str) -> Option<&'static str> {
-    Some(match request_type {
-        "MDSCHEMA_CUBES" => CUBES_XSD,
-        "MDSCHEMA_MEASURES" => MEASURES_XSD,
-        "MDSCHEMA_DIMENSIONS" => DIMENSIONS_XSD,
-        "MDSCHEMA_HIERARCHIES" => HIERARCHIES_XSD,
-        "MDSCHEMA_LEVELS" => LEVELS_XSD,
-        "MDSCHEMA_MEMBERS" => MEMBERS_XSD,
-        "MDSCHEMA_PROPERTIES" => PROPERTIES_MDS_XSD,
-        "MDSCHEMA_SETS" => SETS_XSD,
-        "MDSCHEMA_MEASUREGROUPS" => MEASUREGROUPS_XSD,
-        _ => return None,
-    })
+fn schema_only(request_type: &str) -> Option<String> {
+    if let Some(xsd) = tabular_xsd(request_type) {
+        return Some(xsd);
+    }
+    Some(
+        match request_type {
+            "MDSCHEMA_CUBES" => CUBES_XSD,
+            "MDSCHEMA_MEASURES" => MEASURES_XSD,
+            "MDSCHEMA_DIMENSIONS" => DIMENSIONS_XSD,
+            "MDSCHEMA_HIERARCHIES" => HIERARCHIES_XSD,
+            "MDSCHEMA_LEVELS" => LEVELS_XSD,
+            "MDSCHEMA_MEMBERS" => MEMBERS_XSD,
+            "MDSCHEMA_PROPERTIES" => PROPERTIES_MDS_XSD,
+            "MDSCHEMA_SETS" => SETS_XSD,
+            "MDSCHEMA_MEASUREGROUPS" => MEASUREGROUPS_XSD,
+            _ => return None,
+        }
+        .to_string(),
+    )
 }
 
 /// Build the rowset XML (inner `<root>` content) for `request_type`,
@@ -223,6 +246,27 @@ pub async fn rowset_with_catalogs_and_cache(
     if request_type == "DISCOVER_LITERALS" {
         return Ok(root(LITERALS_XSD, literals_rows()));
     }
+    if request_type == "DISCOVER_XML_METADATA"
+        && restrictions
+            .iter()
+            .any(|(k, _)| *k == "DatabaseID" || *k == "ObjectType")
+    {
+        if let Some(cube) = model.cubes().first() {
+            let db_id = restrictions
+                .iter()
+                .find(|(k, _)| *k == "DatabaseID")
+                .map(|(_, v)| *v)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(primary_catalog);
+            let mut out = String::new();
+            out.push_str("<root xmlns=\"urn:schemas-microsoft-com:xml-analysis:rowset\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:EX=\"urn:schemas-microsoft-com:xml-analysis:exception\">\n");
+            let xsd = empty_rowset_schema("DISCOVER_XML_METADATA").expect("DISCOVER_XML_METADATA xsd");
+            out.push_str(&xsd);
+            tabular_xml_metadata_rows(&mut out, cube, db_id);
+            out.push_str("</root>");
+            return Ok(out);
+        }
+    }
     if let Some(xsd) = empty_rowset_schema(request_type) {
         return Ok(root(&xsd, String::new()));
     }
@@ -234,7 +278,7 @@ pub async fn rowset_with_catalogs_and_cache(
         if !effective_catalogs.contains(catalog) {
             let schema = schema_only(request_type)
                 .ok_or_else(|| DiscoverError::UnknownRequestType(request_type.to_string()))?;
-            return Ok(root(schema, String::new()));
+            return Ok(root(&schema, String::new()));
         }
     }
     // Sub-restrictions Excel sends per field when filling the pivot field
@@ -304,6 +348,22 @@ pub async fn rowset_with_catalogs_and_cache(
                 | "LiteralName"
                 | "SchemaName"
                 | "DataSourceName"
+                // XMLA Tabular Level 3 / DISCOVER_CSDL_METADATA / TMSCHEMA_*
+                | "DATABASE_NAME"
+                | "VERSION"
+                | "ObjectType"
+                | "DatabaseID"
+                | "ID"
+                | "Name"
+                | "ModelID"
+                | "TableID"
+                | "ColumnID"
+                | "MeasureID"
+                | "HierarchyID"
+                | "LevelID"
+                | "RoleID"
+                | "ExplicitName"
+                | "InferredName"
         );
         if !known {
             return Err(DiscoverError::UnsupportedRestriction(k.to_string()));
@@ -350,6 +410,16 @@ pub async fn rowset_with_catalogs_and_cache(
         "MDSCHEMA_MEASUREGROUP_DIMENSIONS" => {
             measure_group_dimensions(&mut out, cube, active_catalog)
         }
+        "DISCOVER_CSDL_METADATA" => csdl_metadata(&mut out, cube, active_catalog),
+        "TMSCHEMA_MODELS" => tmschema_models(&mut out, cube),
+        "TMSCHEMA_TABLES" => tmschema_tables(&mut out, cube),
+        "TMSCHEMA_COLUMNS" => tmschema_columns(&mut out, cube),
+        "TMSCHEMA_MEASURES" => tmschema_measures(&mut out, cube),
+        "TMSCHEMA_HIERARCHIES" => tmschema_hierarchies(&mut out, cube),
+        "TMSCHEMA_LEVELS" => tmschema_levels(&mut out, cube),
+        "TMSCHEMA_RELATIONSHIPS" => tmschema_relationships(&mut out, cube),
+        "TMSCHEMA_ROLES" => tmschema_roles(&mut out, cube),
+        "TMSCHEMA_PARTITIONS" => tmschema_partitions(&mut out, cube),
         other => return Err(DiscoverError::UnknownRequestType(other.to_string())),
     }
     out.push_str("</root>");
@@ -991,6 +1061,102 @@ const SCHEMA_ROWSETS: &[SchemaRowset] = &[
         ],
         "Returns information about the named sets defined in a cube.",
     ),
+    (
+        "DISCOVER_CSDL_METADATA",
+        "28B0B2E2-9100-4E7C-8C35-2F8F37874201",
+        &[
+            ("CATALOG_NAME", "string"),
+            ("VERSION", "string"),
+        ],
+        "Returns CSDL metadata with BI annotations for Tabular clients.",
+    ),
+    (
+        "TMSCHEMA_MODELS",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00001",
+        &[("ID", "unsignedLong"), ("Name", "string")],
+        "Returns Tabular model objects.",
+    ),
+    (
+        "TMSCHEMA_TABLES",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00002",
+        &[
+            ("ID", "unsignedLong"),
+            ("ModelID", "unsignedLong"),
+            ("Name", "string"),
+        ],
+        "Returns Tabular table objects.",
+    ),
+    (
+        "TMSCHEMA_COLUMNS",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00003",
+        &[
+            ("ID", "unsignedLong"),
+            ("TableID", "unsignedLong"),
+            ("ExplicitName", "string"),
+            ("InferredName", "string"),
+        ],
+        "Returns Tabular column objects.",
+    ),
+    (
+        "TMSCHEMA_MEASURES",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00004",
+        &[
+            ("ID", "unsignedLong"),
+            ("TableID", "unsignedLong"),
+            ("Name", "string"),
+        ],
+        "Returns Tabular measure objects.",
+    ),
+    (
+        "TMSCHEMA_HIERARCHIES",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00005",
+        &[
+            ("ID", "unsignedLong"),
+            ("TableID", "unsignedLong"),
+            ("Name", "string"),
+        ],
+        "Returns Tabular hierarchy objects.",
+    ),
+    (
+        "TMSCHEMA_LEVELS",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00006",
+        &[
+            ("ID", "unsignedLong"),
+            ("HierarchyID", "unsignedLong"),
+            ("Name", "string"),
+        ],
+        "Returns Tabular hierarchy level objects.",
+    ),
+    (
+        "TMSCHEMA_RELATIONSHIPS",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00007",
+        &[
+            ("ID", "unsignedLong"),
+            ("ModelID", "unsignedLong"),
+            ("Name", "string"),
+        ],
+        "Returns Tabular relationship objects.",
+    ),
+    (
+        "TMSCHEMA_ROLES",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00008",
+        &[
+            ("ID", "unsignedLong"),
+            ("ModelID", "unsignedLong"),
+            ("Name", "string"),
+        ],
+        "Returns Tabular role objects.",
+    ),
+    (
+        "TMSCHEMA_PARTITIONS",
+        "C6A39B1D-F6A3-410C-9F37-7741D4C00009",
+        &[
+            ("ID", "unsignedLong"),
+            ("TableID", "unsignedLong"),
+            ("Name", "string"),
+        ],
+        "Returns Tabular partition objects.",
+    ),
 ];
 
 /// One row per rowset this server serves, advertising each restriction with
@@ -1224,6 +1390,423 @@ fn measure_group_dimensions(out: &mut String, cube: &Cube, catalog: &str) {
     dimension(&mut *out, "[Measures]", false);
     for d in &cube.dimensions {
         dimension(&mut *out, &format!("[{}]", d.name), false);
+    }
+}
+
+// ── XMLA Tabular Level 3 (DISCOVER_CSDL_METADATA + TMSCHEMA_* + XML_METADATA) ─
+
+const FACT_TABLE_ID: usize = 100;
+const DIM_TABLE_BASE_ID: usize = 200;
+
+const CSDL_COLS: &[(&str, &str)] = &[("METADATA", "string")];
+const TM_MODELS_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("Name", "string"),
+    ("Description", "string"),
+    ("DefaultMode", "int"),
+    ("Culture", "string"),
+    ("Collation", "string"),
+];
+const TM_TABLES_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("ModelID", "unsignedLong"),
+    ("Name", "string"),
+    ("DataCategory", "string"),
+    ("Description", "string"),
+    ("IsHidden", "boolean"),
+];
+const TM_COLUMNS_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("TableID", "unsignedLong"),
+    ("ExplicitName", "string"),
+    ("InferredName", "string"),
+    ("ExplicitDataType", "int"),
+    ("InferredDataType", "int"),
+    ("SourceColumn", "string"),
+    ("IsHidden", "boolean"),
+    ("Type", "int"),
+];
+const TM_MEASURES_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("TableID", "unsignedLong"),
+    ("Name", "string"),
+    ("DataType", "int"),
+    ("Expression", "string"),
+    ("FormatString", "string"),
+    ("IsHidden", "boolean"),
+    ("DisplayFolder", "string"),
+];
+const TM_HIERARCHIES_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("TableID", "unsignedLong"),
+    ("Name", "string"),
+    ("IsHidden", "boolean"),
+];
+const TM_LEVELS_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("HierarchyID", "unsignedLong"),
+    ("Ordinal", "int"),
+    ("Name", "string"),
+    ("ColumnID", "unsignedLong"),
+];
+const TM_RELATIONSHIPS_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("ModelID", "unsignedLong"),
+    ("Name", "string"),
+    ("IsActive", "boolean"),
+    ("Type", "int"),
+    ("FromTableID", "unsignedLong"),
+    ("FromColumnID", "unsignedLong"),
+    ("ToTableID", "unsignedLong"),
+    ("ToColumnID", "unsignedLong"),
+    ("CrossFilteringBehavior", "int"),
+];
+const TM_ROLES_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("ModelID", "unsignedLong"),
+    ("Name", "string"),
+    ("Description", "string"),
+    ("ModelPermission", "int"),
+];
+const TM_PARTITIONS_COLS: &[(&str, &str)] = &[
+    ("ID", "unsignedLong"),
+    ("TableID", "unsignedLong"),
+    ("Name", "string"),
+    ("Mode", "int"),
+    ("Type", "int"),
+    ("QueryDefinition", "string"),
+];
+
+fn tabular_xsd(request_type: &str) -> Option<String> {
+    let cols = match request_type {
+        "DISCOVER_CSDL_METADATA" => CSDL_COLS,
+        "TMSCHEMA_MODELS" => TM_MODELS_COLS,
+        "TMSCHEMA_TABLES" => TM_TABLES_COLS,
+        "TMSCHEMA_COLUMNS" => TM_COLUMNS_COLS,
+        "TMSCHEMA_MEASURES" => TM_MEASURES_COLS,
+        "TMSCHEMA_HIERARCHIES" => TM_HIERARCHIES_COLS,
+        "TMSCHEMA_LEVELS" => TM_LEVELS_COLS,
+        "TMSCHEMA_RELATIONSHIPS" => TM_RELATIONSHIPS_COLS,
+        "TMSCHEMA_ROLES" => TM_ROLES_COLS,
+        "TMSCHEMA_PARTITIONS" => TM_PARTITIONS_COLS,
+        _ => return None,
+    };
+    Some(build_xsd(cols))
+}
+
+fn sanitize_csdl_id(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out.insert(0, 'T');
+    }
+    out
+}
+
+fn tabular_xml_metadata_rows(out: &mut String, cube: &Cube, database_id: &str) {
+    let model_xml = format!(
+        "<Database xmlns=\"http://schemas.microsoft.com/analysisservices/2003/engine\">\
+<ID>{}</ID><Name>{}</Name><CompatibilityLevel>1500</CompatibilityLevel>\
+<Model><Name>{}</Name><DefaultMode>DirectQuery</DefaultMode></Model></Database>",
+        esc(database_id),
+        esc(database_id),
+        esc(&cube.name)
+    );
+    row_open(out);
+    field(out, "METADATA_TYPE", "Database");
+    field(out, "METADATA", &model_xml);
+    out.push_str("</row>\n");
+}
+
+fn csdl_metadata(out: &mut String, cube: &Cube, catalog: &str) {
+    out.push_str(&build_xsd(CSDL_COLS));
+    let ns = sanitize_csdl_id(catalog);
+    let fact_id = sanitize_csdl_id(&cube.name);
+
+    let mut csdl = String::with_capacity(4096);
+    csdl.push_str(&format!(
+        "<Schema Namespace=\"{ns}\" Alias=\"Self\" \
+xmlns:bi=\"http://schemas.microsoft.com/sqlbi/2010/10/edm/bi\" \
+xmlns=\"http://schemas.microsoft.com/ado/2008/09/edm\">\n"
+    ));
+    csdl.push_str(&format!(
+        "<EntityContainer Name=\"{ns}\" bi:CompareOptions=\"IgnoreCase\">\n"
+    ));
+    csdl.push_str(&format!(
+        "<EntitySet Name=\"{fact_id}\" EntityType=\"Self.{fact_id}\"><bi:EntitySet Caption=\"{}\"/></EntitySet>\n",
+        esc(&cube.name)
+    ));
+    for dim in &cube.dimensions {
+        let did = sanitize_csdl_id(&dim.name);
+        csdl.push_str(&format!(
+            "<EntitySet Name=\"{did}\" EntityType=\"Self.{did}\"><bi:EntitySet Caption=\"{}\"/></EntitySet>\n",
+            esc(&dim.name)
+        ));
+    }
+    csdl.push_str("</EntityContainer>\n");
+
+    // Fact EntityType with Measures & join FK properties.
+    csdl.push_str(&format!("<EntityType Name=\"{fact_id}\">\n<Key><PropertyRef Name=\"RowNumber\"/></Key>\n"));
+    csdl.push_str("<Property Name=\"RowNumber\" Type=\"Int64\" Nullable=\"false\"/>\n");
+    for m in &cube.measures {
+        let mid = sanitize_csdl_id(&m.name);
+        let vis = if m.hidden { " Hidden=\"true\"" } else { "" };
+        csdl.push_str(&format!(
+            "<Property Name=\"{mid}\" Type=\"Double\"><bi:Measure Caption=\"{}\"{vis}/></Property>\n",
+            esc(&m.name)
+        ));
+    }
+    csdl.push_str(&format!("<bi:EntityType Caption=\"{}\"/>\n</EntityType>\n", esc(&cube.name)));
+
+    // Dimension EntityTypes with levels & hierarchies.
+    for dim in &cube.dimensions {
+        let did = sanitize_csdl_id(&dim.name);
+        let levels_slice = dim.hierarchies.first().map(|h| h.levels.as_slice()).unwrap_or(&[]);
+        let key_name = levels_slice
+            .first()
+            .map(|l| sanitize_csdl_id(&l.name))
+            .unwrap_or_else(|| "Key".to_string());
+        csdl.push_str(&format!(
+            "<EntityType Name=\"{did}\">\n<Key><PropertyRef Name=\"{key_name}\"/></Key>\n"
+        ));
+        if levels_slice.is_empty() {
+            csdl.push_str("<Property Name=\"Key\" Type=\"String\" Nullable=\"false\"/>\n");
+        } else {
+            for lvl in levels_slice {
+                let lid = sanitize_csdl_id(&lvl.name);
+                let ty = if lvl.time_part.is_some() { "Int32" } else { "String" };
+                csdl.push_str(&format!(
+                    "<Property Name=\"{lid}\" Type=\"{ty}\"><bi:Property Caption=\"{}\"/></Property>\n",
+                    esc(&lvl.name)
+                ));
+            }
+        }
+        for h in &dim.hierarchies {
+            let hid = sanitize_csdl_id(&h.name);
+            csdl.push_str(&format!("<bi:Hierarchy Name=\"{hid}\" Caption=\"{}\">\n", esc(&h.name)));
+            for lvl in &h.levels {
+                let lid = sanitize_csdl_id(&lvl.name);
+                csdl.push_str(&format!("<bi:Level Name=\"{lid}\" Caption=\"{}\"><bi:Source><bi:PropertyRef Name=\"{lid}\"/></bi:Source></bi:Level>\n", esc(&lvl.name)));
+            }
+            csdl.push_str("</bi:Hierarchy>\n");
+        }
+        csdl.push_str(&format!("<bi:EntityType Caption=\"{}\"/>\n</EntityType>\n", esc(&dim.name)));
+    }
+    csdl.push_str("</Schema>");
+
+    row_open(out);
+    field(out, "METADATA", &csdl);
+    out.push_str("</row>\n");
+}
+
+fn tmschema_models(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_MODELS_COLS));
+    row_open(out);
+    field(out, "ID", "1");
+    field(out, "Name", &cube.name);
+    field_opt(out, "Description", cube.description.as_deref());
+    field(out, "DefaultMode", "1");
+    field(out, "Culture", "en-US");
+    field(out, "Collation", "Latin1_General_CI_AS");
+    out.push_str("</row>\n");
+}
+
+fn tmschema_tables(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_TABLES_COLS));
+    row_open(out);
+    field(out, "ID", &FACT_TABLE_ID.to_string());
+    field(out, "ModelID", "1");
+    field(out, "Name", &cube.name);
+    field(out, "DataCategory", "Regular");
+    field_opt(out, "Description", cube.description.as_deref());
+    field(out, "IsHidden", "false");
+    out.push_str("</row>\n");
+
+    for (idx, dim) in cube.dimensions.iter().enumerate() {
+        row_open(out);
+        field(out, "ID", &(DIM_TABLE_BASE_ID + idx).to_string());
+        field(out, "ModelID", "1");
+        field(out, "Name", &dim.name);
+        field(out, "DataCategory", if dim.is_calendar { "Time" } else { "Regular" });
+        field_opt(out, "Description", None);
+        field(out, "IsHidden", "false");
+        out.push_str("</row>\n");
+    }
+}
+
+fn tmschema_columns(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_COLUMNS_COLS));
+    let mut col_id: usize = 1000;
+    // Fact table RowNumber + FK columns.
+    row_open(out);
+    field(out, "ID", &col_id.to_string());
+    field(out, "TableID", &FACT_TABLE_ID.to_string());
+    field(out, "ExplicitName", "RowNumber");
+    field(out, "InferredName", "RowNumber");
+    field(out, "ExplicitDataType", "6");
+    field(out, "InferredDataType", "6");
+    field(out, "SourceColumn", "RowNumber");
+    field(out, "IsHidden", "true");
+    field(out, "Type", "3");
+    out.push_str("</row>\n");
+    col_id += 1;
+
+    for (dim_idx, dim) in cube.dimensions.iter().enumerate() {
+        let tid = DIM_TABLE_BASE_ID + dim_idx;
+        for h in &dim.hierarchies {
+            for lvl in &h.levels {
+                let dt = if lvl.time_part.is_some() { "6" } else { "2" };
+                row_open(out);
+                field(out, "ID", &col_id.to_string());
+                field(out, "TableID", &tid.to_string());
+                field(out, "ExplicitName", &lvl.name);
+                field(out, "InferredName", &lvl.name);
+                field(out, "ExplicitDataType", dt);
+                field(out, "InferredDataType", dt);
+                field(out, "SourceColumn", &lvl.column);
+                field(out, "IsHidden", "false");
+                field(out, "Type", "1");
+                out.push_str("</row>\n");
+                col_id += 1;
+            }
+        }
+    }
+}
+
+fn tmschema_measures(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_MEASURES_COLS));
+    for (idx, m) in cube.measures.iter().enumerate() {
+        let expr = m
+            .expression
+            .clone()
+            .unwrap_or_else(|| {
+                let col = m.column.as_deref().unwrap_or(&m.name);
+                let agg = match m.aggregation {
+                    Some(Aggregation::Count) => "COUNT",
+                    Some(Aggregation::CountDistinct) => "DISTINCTCOUNT",
+                    Some(Aggregation::Min) => "MIN",
+                    Some(Aggregation::Max) => "MAX",
+                    Some(Aggregation::Avg) => "AVERAGE",
+                    _ => "SUM",
+                };
+                format!("{agg}({}[{col}])", cube.name)
+            });
+        row_open(out);
+        field(out, "ID", &(2000 + idx).to_string());
+        field(out, "TableID", &FACT_TABLE_ID.to_string());
+        field(out, "Name", &m.name);
+        field(out, "DataType", "8");
+        field(out, "Expression", &expr);
+        field(out, "FormatString", m.format_string.as_deref().unwrap_or("#,##0.##"));
+        field(out, "IsHidden", if m.hidden { "true" } else { "false" });
+        field_opt(out, "DisplayFolder", m.folder.as_deref());
+        out.push_str("</row>\n");
+    }
+}
+
+fn tmschema_hierarchies(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_HIERARCHIES_COLS));
+    let mut hid: usize = 3000;
+    for (dim_idx, dim) in cube.dimensions.iter().enumerate() {
+        let tid = DIM_TABLE_BASE_ID + dim_idx;
+        for h in &dim.hierarchies {
+            row_open(out);
+            field(out, "ID", &hid.to_string());
+            field(out, "TableID", &tid.to_string());
+            field(out, "Name", &h.name);
+            field(out, "IsHidden", "false");
+            out.push_str("</row>\n");
+            hid += 1;
+        }
+    }
+}
+
+fn tmschema_levels(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_LEVELS_COLS));
+    let mut hid: usize = 3000;
+    let mut col_id: usize = 1001;
+    let mut lid: usize = 4000;
+    for dim in &cube.dimensions {
+        for h in &dim.hierarchies {
+            for (ordinal, lvl) in h.levels.iter().enumerate() {
+                row_open(out);
+                field(out, "ID", &lid.to_string());
+                field(out, "HierarchyID", &hid.to_string());
+                field(out, "Ordinal", &ordinal.to_string());
+                field(out, "Name", &lvl.name);
+                field(out, "ColumnID", &col_id.to_string());
+                out.push_str("</row>\n");
+                lid += 1;
+                col_id += 1;
+            }
+            hid += 1;
+        }
+    }
+}
+
+fn tmschema_relationships(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_RELATIONSHIPS_COLS));
+    let mut rid: usize = 5000;
+    let mut first_col_offset: usize = 1001;
+    for (dim_idx, dim) in cube.dimensions.iter().enumerate() {
+        let level_count: usize = dim.hierarchies.iter().map(|h| h.levels.len()).sum();
+        if dim.join.is_some() {
+            let dim_tid = DIM_TABLE_BASE_ID + dim_idx;
+            row_open(out);
+            field(out, "ID", &rid.to_string());
+            field(out, "ModelID", "1");
+            field(out, "Name", &format!("{}_{}", cube.name, dim.name));
+            field(out, "IsActive", "true");
+            field(out, "Type", "1");
+            field(out, "FromTableID", &FACT_TABLE_ID.to_string());
+            field(out, "FromColumnID", "1000");
+            field(out, "ToTableID", &dim_tid.to_string());
+            field(out, "ToColumnID", &first_col_offset.to_string());
+            field(out, "CrossFilteringBehavior", "1");
+            out.push_str("</row>\n");
+            rid += 1;
+        }
+        first_col_offset += level_count;
+    }
+}
+
+fn tmschema_roles(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_ROLES_COLS));
+    for (idx, role) in cube.roles.iter().enumerate() {
+        row_open(out);
+        field(out, "ID", &(6000 + idx).to_string());
+        field(out, "ModelID", "1");
+        field(out, "Name", &role.name);
+        field_opt(out, "Description", role.description.as_deref());
+        field(out, "ModelPermission", "2");
+        out.push_str("</row>\n");
+    }
+}
+
+fn tmschema_partitions(out: &mut String, cube: &Cube) {
+    out.push_str(&build_xsd(TM_PARTITIONS_COLS));
+    row_open(out);
+    field(out, "ID", "7000");
+    field(out, "TableID", &FACT_TABLE_ID.to_string());
+    field(out, "Name", &cube.fact_table);
+    field(out, "Mode", "1");
+    field(out, "Type", "1");
+    field(out, "QueryDefinition", &format!("SELECT * FROM {}", cube.fact_table));
+    out.push_str("</row>\n");
+
+    for (idx, dim) in cube.dimensions.iter().enumerate() {
+        let tid = DIM_TABLE_BASE_ID + idx;
+        let tbl = dim.effective_table(&cube.fact_table);
+        row_open(out);
+        field(out, "ID", &(7001 + idx).to_string());
+        field(out, "TableID", &tid.to_string());
+        field(out, "Name", tbl);
+        field(out, "Mode", "1");
+        field(out, "Type", "1");
+        field(out, "QueryDefinition", &format!("SELECT * FROM {tbl}"));
+        out.push_str("</row>\n");
     }
 }
 
@@ -3686,6 +4269,16 @@ mod tests {
         "MDSCHEMA_MEMBERS",
         "MDSCHEMA_PROPERTIES",
         "MDSCHEMA_SETS",
+        "DISCOVER_CSDL_METADATA",
+        "TMSCHEMA_MODELS",
+        "TMSCHEMA_TABLES",
+        "TMSCHEMA_COLUMNS",
+        "TMSCHEMA_MEASURES",
+        "TMSCHEMA_HIERARCHIES",
+        "TMSCHEMA_LEVELS",
+        "TMSCHEMA_RELATIONSHIPS",
+        "TMSCHEMA_ROLES",
+        "TMSCHEMA_PARTITIONS",
     ];
 
     /// The order check, applied to every rowset we serve rather than only the
@@ -3790,5 +4383,35 @@ mod tests {
         .unwrap();
         assert!(filtered.contains("<CATALOG_NAME>Finance</CATALOG_NAME>"));
         assert!(!filtered.contains("<CATALOG_NAME>FoodMart</CATALOG_NAME>"));
+    }
+
+    #[tokio::test]
+    async fn tabular_csdl_and_tmschema_discover_emit_valid_metadata() {
+        let csdl = rowset_mc(&model(), "DISCOVER_CSDL_METADATA", &[("CATALOG_NAME", "FoodMart")])
+            .await
+            .unwrap();
+        assert!(csdl.contains("EntityContainer"), "{csdl}");
+        assert!(csdl.contains("bi:Measure"), "{csdl}");
+        assert!(csdl.contains("bi:Hierarchy"), "{csdl}");
+
+        let tables = rowset_mc(&model(), "TMSCHEMA_TABLES", &[])
+            .await
+            .unwrap();
+        assert!(tables.contains("<Name>Sales</Name>"), "{tables}");
+        assert!(tables.contains("<Name>Store</Name>"), "{tables}");
+
+        let measures = rowset_mc(&model(), "TMSCHEMA_MEASURES", &[])
+            .await
+            .unwrap();
+        assert!(measures.contains("<Name>Unit Sales</Name>"), "{measures}");
+
+        let xml_meta = rowset_mc(
+            &model(),
+            "DISCOVER_XML_METADATA",
+            &[("DatabaseID", "FoodMart")],
+        )
+        .await
+        .unwrap();
+        assert!(xml_meta.contains("<METADATA_TYPE>Database</METADATA_TYPE>"), "{xml_meta}");
     }
 }

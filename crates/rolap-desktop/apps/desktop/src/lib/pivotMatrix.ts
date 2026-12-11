@@ -650,18 +650,29 @@ export function buildDrillthroughCsv(columns: string[], rows: unknown[][]): stri
   return lines.join('\r\n')
 }
 
+export interface PowerQueryAuthNote {
+  mode: 'anonymous' | 'basic' | 'bearer' | 'oauth'
+  label: string
+  powerBiPrompt: string
+  serverRequirement: string
+  recommendedFor: string
+}
+
 /**
- * Generates a Power BI `.pbids` connection bundle targeting ROLAP's PG-Wire BI
- * endpoint (without embedding plaintext credentials per spec §5.2).
+ * Generates a Power BI `.pbids` connection bundle targeting either ROLAP's
+ * PG-Wire (`5433`) or Arrow Flight SQL (`8815`, `.mez`) BI endpoint without
+ * embedding plaintext credentials.
  */
 export function buildPbidsDocument(options: {
   host: string
   port?: number
   catalog?: string
   mode?: 'DirectQuery' | 'Import'
+  protocol?: 'postgresql' | 'flightsql'
 }): string {
   const host = options.host.trim() || '127.0.0.1'
-  const port = options.port ?? 5433
+  const isFlight = options.protocol === 'flightsql'
+  const port = options.port ?? (isFlight ? 8815 : 5433)
   const database = options.catalog?.trim() || 'FoodMart'
   return JSON.stringify(
     {
@@ -669,13 +680,18 @@ export function buildPbidsDocument(options: {
       connections: [
         {
           details: {
-            protocol: 'postgresql',
+            protocol: isFlight ? 'arrow-flight-sql' : 'postgresql',
             address: {
               server: `${host}:${port}`,
               database,
             },
           },
-          options: {},
+          options: isFlight
+            ? {
+                connector: 'OlapAssist.Connector',
+                encryption: 'tls-when-non-loopback',
+              }
+            : {},
           mode: options.mode ?? 'DirectQuery',
         },
       ],
@@ -683,6 +699,36 @@ export function buildPbidsDocument(options: {
     null,
     2,
   )
+}
+
+/**
+ * Returns structured Power Query M / `.mez` authentication UX guidance so
+ * analysts select the right Power BI Desktop / Excel credential dialog option.
+ */
+export function buildPowerQueryMAuthNotes(): PowerQueryAuthNote[] {
+  return [
+    {
+      mode: 'basic',
+      label: 'Basic (Username & Password)',
+      powerBiPrompt: 'Choose Basic in Power BI Desktop / Excel and enter your ROLAP control-plane credentials.',
+      serverRequirement: 'ROLAP_USERNAME + ROLAP_PASSWORD (or multi-user credentials map).',
+      recommendedFor: 'Single-server deployments and PG-Wire / Flight SQL local DirectQuery.',
+    },
+    {
+      mode: 'oauth',
+      label: 'OIDC / Bearer SSO (Entra ID, Keycloak, Okta)',
+      powerBiPrompt: 'Choose Organizational Account (OAuth2) in OlapAssist.mez or pass an Authorization Bearer header.',
+      serverRequirement: 'ROLAP_OIDC_ISSUER + ROLAP_OIDC_AUDIENCE + ROLAP_OIDC_JWKS_URL.',
+      recommendedFor: 'Power BI Service scheduled refresh & dynamic $user.* RLS enforcement.',
+    },
+    {
+      mode: 'anonymous',
+      label: 'Anonymous (Loopback Dev Only)',
+      powerBiPrompt: 'Select Anonymous only when running an unauthenticated loopback sandbox.',
+      serverRequirement: 'Loopback bind (127.0.0.1) without auth enforcement.',
+      recommendedFor: 'Local smoke tests and CI sample queries.',
+    },
+  ]
 }
 
 /**
@@ -698,11 +744,13 @@ export function buildPowerQueryMDocument(options: {
   values?: string[]
   filters?: PivotFilterSpec[]
   limit?: number
+  authMode?: 'anonymous' | 'basic' | 'bearer' | 'oauth'
 }): string {
   const base = options.serverUrl.trim().replace(/\/+$/, '') || 'http://127.0.0.1:8081'
   const url = `${base}/semantic/query`
   const catalog = options.catalog?.trim() || 'FoodMart'
   const cube = options.cube.trim() || 'Sales'
+  const authMode = options.authMode ?? 'basic'
   const dims = [...(options.rows ?? []), ...(options.columns ?? [])]
   const measures = (options.values && options.values.length > 0 ? options.values : ['Unit Sales'])
   const payload = {
@@ -718,8 +766,16 @@ export function buildPowerQueryMDocument(options: {
     format: 'json',
     ...(options.limit ? { limit: options.limit } : {}),
   }
+  const authHint =
+    authMode === 'oauth' || authMode === 'bearer'
+      ? 'Power Query Auth: Select Organizational account / Bearer token in Data Source Settings (zero secrets stored here).'
+      : authMode === 'anonymous'
+        ? 'Power Query Auth: Select Anonymous only on loopback dev instances.'
+        : 'Power Query Auth: Select Basic in Excel / Power BI Data Source Settings and enter your ROLAP username & password.'
   const escapedJson = JSON.stringify(payload).replace(/"/g, '""')
-  return `let
+  return `// ${authHint}
+// Endpoint: ${url} (never embed credentials directly inside .pq source code)
+let
     Url = "${url}",
     Body = Text.ToBinary("${escapedJson}"),
     Source = Json.Document(Web.Contents(Url, [

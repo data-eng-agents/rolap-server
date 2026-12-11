@@ -15,7 +15,22 @@ use serde::{Deserialize, Serialize};
 
 const TOKEN_PREFIX: &str = "OLAP1";
 const MAX_LICENSE_FILE_BYTES: u64 = 64 * 1024;
-const SECONDS_PER_DAY: i64 = 86_400;
+pub(crate) const SECONDS_PER_DAY: i64 = 86_400;
+
+pub mod activation;
+pub mod catalog;
+
+pub use activation::{
+    activate_license_input, activate_trial_with_lock, clear_stored_license,
+    compute_install_fingerprint, default_license_state_dir, evaluate_license_snapshot,
+    generate_structured_key, load_stored_license, load_trial_lock, mask_license_key, sha256_hex,
+    ActivationError, LicenseSnapshot, SignedLicJson, StoredLicenseRecord, TrialLockRecord,
+    TRIAL_DURATION_DAYS,
+};
+pub use catalog::{
+    check_engine_entitlement, pricing_catalog, unlocked_engines_for, unlocked_features_for,
+    BillingCycle, EngineEntitlementDenial, PlanPricing, PlanSlug,
+};
 
 /// Commercial packaging tier (`docs/LICENSING.md`).
 #[derive(

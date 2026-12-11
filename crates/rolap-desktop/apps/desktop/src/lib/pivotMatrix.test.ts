@@ -11,6 +11,7 @@ import {
   buildPbidsDocument,
   buildPivotCsv,
   buildPivotMdx,
+  buildPowerQueryMAuthNotes,
   buildPowerQueryMDocument,
   buildXlsxBytes,
   decodePivotShareState,
@@ -415,11 +416,15 @@ describe('pivotMatrix', () => {
     assert.equal(csv, "id,sku,amount\r\n1,'=CMD(),2.5\r\n2,SKU-2,5")
   })
 
-  it('emits a zero-secret Power BI .pbids bundle targeting PG-Wire', () => {
+  it('emits a zero-secret Power BI .pbids bundle targeting PG-Wire or Arrow Flight SQL', () => {
     const raw = buildPbidsDocument({ host: '10.0.0.12', port: 5433, catalog: 'RetailDW' })
     const parsed = JSON.parse(raw) as {
       version: string
-      connections: { details: { protocol: string; address: { server: string; database: string } }; mode: string }[]
+      connections: {
+        details: { protocol: string; address: { server: string; database: string } }
+        options: Record<string, unknown>
+        mode: string
+      }[]
     }
     assert.equal(parsed.version, '0.1')
     assert.equal(parsed.connections[0]?.details.protocol, 'postgresql')
@@ -427,9 +432,20 @@ describe('pivotMatrix', () => {
     assert.equal(parsed.connections[0]?.details.address.database, 'RetailDW')
     assert.equal(parsed.connections[0]?.mode, 'DirectQuery')
     assert.ok(!raw.toLowerCase().includes('password'))
+
+    const flightRaw = buildPbidsDocument({
+      host: '10.0.0.12',
+      catalog: 'RetailDW',
+      protocol: 'flightsql',
+    })
+    const flightParsed = JSON.parse(flightRaw) as typeof parsed
+    assert.equal(flightParsed.connections[0]?.details.protocol, 'arrow-flight-sql')
+    assert.equal(flightParsed.connections[0]?.details.address.server, '10.0.0.12:8815')
+    assert.equal(flightParsed.connections[0]?.options.connector, 'OlapAssist.Connector')
+    assert.ok(!flightRaw.toLowerCase().includes('password'))
   })
 
-  it('emits a zero-secret Power Query M (.pq) script targeting /semantic/query', () => {
+  it('emits a zero-secret Power Query M (.pq) script with authMode hints and UX notes', () => {
     const pq = buildPowerQueryMDocument({
       serverUrl: 'http://127.0.0.1:8081/',
       catalog: 'RetailDW',
@@ -439,13 +455,19 @@ describe('pivotMatrix', () => {
       values: ['Unit Sales', 'Store Sales'],
       filters: [{ member: '[Store].[Country].[USA]' }],
       limit: 500,
+      authMode: 'oauth',
     })
+    assert.ok(pq.includes('Organizational account / Bearer token'))
     assert.ok(pq.includes('Url = "http://127.0.0.1:8081/semantic/query"'))
     assert.ok(pq.includes('Web.Contents(Url'))
     assert.ok(pq.includes('RetailDW'))
     assert.ok(pq.includes('Unit Sales'))
     assert.ok(pq.includes('[Store].[Country].[USA]'))
     assert.ok(!pq.toLowerCase().includes('password'))
+
+    const notes = buildPowerQueryMAuthNotes()
+    assert.equal(notes.length, 3)
+    assert.ok(notes.some((n) => n.mode === 'oauth' && n.serverRequirement.includes('ROLAP_OIDC_ISSUER')))
   })
 })
 

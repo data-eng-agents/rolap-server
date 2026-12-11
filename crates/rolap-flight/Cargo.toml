@@ -1,0 +1,33 @@
+[package]
+name = "rolap-flight"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Apache Arrow Flight SQL DirectQuery endpoint for Power BI and BI tools, enforcing rolap-ir row-level security and CentralAuditManager query logging."
+
+[dependencies]
+anyhow = { workspace = true }
+arrow = { workspace = true }
+arrow-flight = { workspace = true, features = ["flight-sql"] }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+futures-util = "0.3"
+prost = "0.14"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tonic = { version = "0.14", features = ["transport", "tls-aws-lc"] }
+tracing = { workspace = true }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+rolap-audit = { path = "../rolap-audit", default-features = false }
+rolap-connector = { path = "../rolap-connector" }
+rolap-governor = { path = "../rolap-governor" }
+rolap-ir = { path = "../rolap-ir" }
+rolap-pgwire = { path = "../rolap-pgwire" }
+rolap-semantic = { path = "../rolap-semantic" }
+rolap-sql = { path = "../rolap-sql" }
+rolap-xmla = { path = "../rolap-xmla" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -25,7 +25,7 @@ use chrono::{DateTime, Duration, Utc};
 use rolap_audit::{
     CentralAuditManager, DurableTask, EventDispatcher, EventFilter, EventStatus, EventType,
     QueryFilter, QueryStatus, SharedReportSink, StoredPivotReport, SystemEvent, TaskFilter,
-    TaskStatus,
+    TaskStatus, TrialClaimEntry, TrialLedgerSink,
 };
 use rolap_cache::CacheManager;
 use rolap_semantic::rbac::UserPrincipal;
@@ -127,6 +127,204 @@ impl SharedReportStore {
     }
 }
 
+/// Thread-safe server-side licensing, key activation, and irreversible
+/// 14-day trial fingerprint/email lock (`ADR-0025`).
+#[derive(Clone)]
+pub struct LicenseStore {
+    state_dir: std::path::PathBuf,
+    env_eval: rolap_license::LicenseEvaluation,
+    trial_ledger: Arc<dyn TrialLedgerSink>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for LicenseStore {
+    fn default() -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("rolap-license-test-{}", uuid::Uuid::new_v4()));
+        Self {
+            state_dir: dir,
+            env_eval: rolap_license::LicenseEvaluation::default(),
+            trial_ledger: Arc::new(rolap_audit::NoopSink),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+}
+
+impl LicenseStore {
+    pub fn new(
+        state_dir: std::path::PathBuf,
+        env_eval: rolap_license::LicenseEvaluation,
+    ) -> Self {
+        Self {
+            state_dir,
+            env_eval,
+            trial_ledger: Arc::new(rolap_audit::NoopSink),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub fn with_sink(
+        state_dir: std::path::PathBuf,
+        env_eval: rolap_license::LicenseEvaluation,
+        trial_ledger: Arc<dyn TrialLedgerSink>,
+    ) -> Self {
+        Self {
+            state_dir,
+            env_eval,
+            trial_ledger,
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub async fn evaluation_and_snapshot(
+        &self,
+    ) -> (rolap_license::LicenseEvaluation, rolap_license::LicenseSnapshot) {
+        let _guard = self.write_lock.lock().await;
+        self.eval_locked().await
+    }
+
+    pub async fn snapshot(&self) -> rolap_license::LicenseSnapshot {
+        self.evaluation_and_snapshot().await.1
+    }
+
+    async fn eval_locked(
+        &self,
+    ) -> (rolap_license::LicenseEvaluation, rolap_license::LicenseSnapshot) {
+        let fp = rolap_license::compute_install_fingerprint(&self.state_dir);
+        let local_lock = rolap_license::load_trial_lock(&self.state_dir);
+        let email_hash = local_lock
+            .as_ref()
+            .map(|l| l.email_hash.as_str())
+            .unwrap_or("");
+        let key_hash = local_lock.as_ref().map(|l| l.trial_key_hash.as_str());
+        let db_locked = match self
+            .trial_ledger
+            .has_claimed_trial(&fp, email_hash, key_hash)
+            .await
+        {
+            Ok(locked) => locked,
+            Err(err) => {
+                tracing::warn!(target: "license", %err, "failed to read trial ledger; preserving local lock state");
+                local_lock.is_some()
+            }
+        };
+        rolap_license::evaluate_license_snapshot(
+            &self.state_dir,
+            &self.env_eval,
+            db_locked,
+            rolap_license::current_unix_seconds(),
+        )
+    }
+
+    pub async fn activate(
+        &self,
+        raw_input: &str,
+        licensed_to: Option<&str>,
+        seats: Option<u32>,
+    ) -> Result<rolap_license::LicenseSnapshot, rolap_license::ActivationError> {
+        let _guard = self.write_lock.lock().await;
+        let fp = rolap_license::compute_install_fingerprint(&self.state_dir);
+        let email_hash = licensed_to
+            .filter(|s| s.contains('@'))
+            .map(|e| rolap_license::sha256_hex(e.trim().to_ascii_lowercase()))
+            .unwrap_or_default();
+        let key_hash = rolap_license::sha256_hex(raw_input.trim().to_ascii_uppercase());
+        let db_locked = self
+            .trial_ledger
+            .has_claimed_trial(&fp, &email_hash, Some(&key_hash))
+            .await
+            .map_err(|e| rolap_license::ActivationError::Storage(format!("trial ledger check failed: {e}")))?;
+
+        let (_stored, trial_lock_opt) = rolap_license::activate_license_input(
+            &self.state_dir,
+            raw_input,
+            licensed_to,
+            seats,
+            db_locked,
+            rolap_license::current_unix_seconds(),
+        )?;
+
+        if let Some(lock) = trial_lock_opt {
+            let entry = TrialClaimEntry {
+                fingerprint_hash: lock.fingerprint_hash,
+                email_hash: lock.email_hash,
+                trial_key_hash: lock.trial_key_hash,
+                started_at: lock.started_at,
+                expires_at: lock.expires_at,
+            };
+            if let Err(err) = self.trial_ledger.record_trial_claim(&entry).await {
+                if matches!(err, rolap_audit::Error::Conflict(_)) {
+                    let _ = rolap_license::clear_stored_license(&self.state_dir);
+                    return Err(rolap_license::ActivationError::TrialAlreadyClaimed {
+                        reason: err.to_string(),
+                    });
+                }
+                tracing::warn!(target: "license", %err, "failed to record trial claim to audit ledger; local lock preserved");
+            }
+        }
+
+        let (_, snap) = self.eval_locked().await;
+        Ok(snap)
+    }
+
+    pub async fn start_trial(
+        &self,
+        email: &str,
+        trial_key: Option<&str>,
+    ) -> Result<rolap_license::LicenseSnapshot, rolap_license::ActivationError> {
+        let _guard = self.write_lock.lock().await;
+        let fp = rolap_license::compute_install_fingerprint(&self.state_dir);
+        let trimmed_email = email.trim().to_ascii_lowercase();
+        let email_hash = rolap_license::sha256_hex(&trimmed_email);
+        let key_hash = trial_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|k| rolap_license::sha256_hex(k.to_ascii_uppercase()));
+        let db_locked = self
+            .trial_ledger
+            .has_claimed_trial(&fp, &email_hash, key_hash.as_deref())
+            .await
+            .map_err(|e| rolap_license::ActivationError::Storage(format!("trial ledger check failed: {e}")))?;
+
+        let (_stored, lock) = rolap_license::activate_trial_with_lock(
+            &self.state_dir,
+            &trimmed_email,
+            trial_key,
+            db_locked,
+            rolap_license::current_unix_seconds(),
+        )?;
+
+        let entry = TrialClaimEntry {
+            fingerprint_hash: lock.fingerprint_hash,
+            email_hash: lock.email_hash,
+            trial_key_hash: lock.trial_key_hash,
+            started_at: lock.started_at,
+            expires_at: lock.expires_at,
+        };
+        if let Err(err) = self.trial_ledger.record_trial_claim(&entry).await {
+            if matches!(err, rolap_audit::Error::Conflict(_)) {
+                let _ = rolap_license::clear_stored_license(&self.state_dir);
+                return Err(rolap_license::ActivationError::TrialAlreadyClaimed {
+                    reason: err.to_string(),
+                });
+            }
+            tracing::warn!(target: "license", %err, "failed to record trial claim to audit ledger; local lock preserved");
+        }
+
+        let (_, snap) = self.eval_locked().await;
+        Ok(snap)
+    }
+
+    pub async fn deactivate(
+        &self,
+    ) -> Result<rolap_license::LicenseSnapshot, rolap_license::ActivationError> {
+        let _guard = self.write_lock.lock().await;
+        rolap_license::clear_stored_license(&self.state_dir)?;
+        let (_, snap) = self.eval_locked().await;
+        Ok(snap)
+    }
+}
+
 /// State shared by the control router.
 #[derive(Clone)]
 pub struct ControlState {
@@ -145,8 +343,8 @@ pub struct ControlState {
     pub shared_reports: SharedReportStore,
     /// Authentication store (multi-user Basic, JWT Bearer, or legacy env creds).
     pub auth: AuthConfig,
-    /// Evaluated commercial entitlement state (informational / enterprise gating only; ADR-0025).
-    pub license: rolap_license::LicenseEvaluation,
+    /// Commercial entitlement store with persistent 14-day trial anti-reuse lock (ADR-0025).
+    pub license: LicenseStore,
 }
 
 /// Build the authenticated control router.
@@ -188,6 +386,10 @@ pub fn router(state: ControlState) -> Router {
         .route("/lakehouse/iceberg/tables", get(list_iceberg_tables))
         .route("/lakehouse/iceberg/snapshots", get(list_iceberg_snapshots))
         .route("/lakehouse/iceberg/maintenance", post(iceberg_maintenance))
+        .route("/license", get(get_license))
+        .route("/license/activate", post(activate_license))
+        .route("/license/trial", post(start_license_trial))
+        .route("/license/deactivate", post(deactivate_license))
         .route("/mcp", post(mcp_rpc))
         .with_state(state)
 }
@@ -221,6 +423,29 @@ fn gate_principal(
 
 fn gate_state(state: &ControlState, headers: &HeaderMap) -> GateResult {
     gate_principal(state, headers, None).map(|_| ())
+}
+
+fn gate_admin(
+    state: &ControlState,
+    headers: &HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+) -> Result<UserPrincipal, Box<Response>> {
+    let principal = gate_principal(state, headers, principal_ext)?;
+    let rbac_admins_configured = state.auth.users.iter().any(|u| u.principal.is_admin)
+        || state.auth.jwt_hs256_secret.is_some()
+        || state.auth.oidc.is_some();
+    if rbac_admins_configured && !principal.is_admin {
+        return Err(Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "admin privileges required for licensing and datasource administration"
+                })),
+            )
+                .into_response(),
+        ));
+    }
+    Ok(principal)
 }
 
 /// Build the catalog the server validates against: the same connector the
@@ -398,6 +623,7 @@ async fn server_info(State(state): State<ControlState>, headers: HeaderMap) -> R
     if let Err(r) = gate_state(&state, &headers) {
         return *r;
     }
+    let (eval, _snap) = state.license.evaluation_and_snapshot().await;
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "api_version": API_VERSION,
@@ -408,7 +634,7 @@ async fn server_info(State(state): State<ControlState>, headers: HeaderMap) -> R
         "schema_path": state.app.schema_path().display().to_string(),
         "cube_count": state.app.model_snapshot().cubes().len(),
         "active_queries": state.app.in_flight().count(),
-        "license": state.license.summary(),
+        "license": eval.summary(),
     }))
     .into_response()
 }
@@ -454,6 +680,10 @@ pub const CAPABILITIES: &[&str] = &[
     "lakehouse.iceberg",
     "mcp.tools",
     "pgwire.sql",
+    "flight.sql",
+    "auth.oidc",
+    "xmla.tabular",
+    "license.manage",
 ];
 
 /// Default page size for `GET /logs/queries`; the desktop UI shows this many.
@@ -1029,9 +1259,10 @@ async fn list_datasources(State(state): State<ControlState>, headers: HeaderMap)
 async fn register_datasource(
     State(state): State<ControlState>,
     headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(r) = gate_state(&state, &headers) {
+    if let Err(r) = gate_admin(&state, &headers, principal_ext) {
         return *r;
     }
     let Some(name) = body
@@ -1050,6 +1281,22 @@ async fn register_datasource(
         Ok(k) => k,
         Err(e) => return bad_request(format!("invalid datasource kind: {e}")),
     };
+    let snap = state.license.snapshot().await;
+    if let Err(denial) = rolap_license::check_engine_entitlement(
+        snap.tier,
+        snap.is_trial,
+        snap.trial_eligible,
+        kind.as_str(),
+    ) {
+        return (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({
+                "error": denial.message,
+                "denial": denial,
+            })),
+        )
+            .into_response();
+    }
     let Some(endpoint) = body
         .get("endpoint")
         .and_then(|v| v.as_str())
@@ -4069,6 +4316,203 @@ fn purge_scope(params: &HashMap<String, String>) -> Result<PurgeScope, String> {
     }
 }
 
+/// `GET /license` — returns active license snapshot + pricing catalog.
+async fn get_license(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    let snap = state.license.snapshot().await;
+    Json(json!({
+        "license": snap,
+        "plans": rolap_license::pricing_catalog(),
+    }))
+    .into_response()
+}
+
+/// `POST /license/activate` — activates a commercial key, trial promo key,
+/// `OLAP1.` Ed25519 token, or signed `.lic` JSON certificate in-place.
+async fn activate_license(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = gate_admin(&state, &headers, principal_ext) {
+        return *r;
+    }
+    let raw_key = body
+        .get("license_key")
+        .or_else(|| body.get("key"))
+        .or_else(|| body.get("token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(raw_key) = raw_key else {
+        return bad_request(
+            "request body must include non-empty 'license_key' or 'token'".to_string(),
+        );
+    };
+    let licensed_to = body
+        .get("licensed_to")
+        .or_else(|| body.get("email"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let seats = body
+        .get("seats")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 10_000) as u32);
+
+    match state.license.activate(raw_key, licensed_to, seats).await {
+        Ok(snap) => {
+            let ev_type = if snap.is_trial {
+                EventType::LicenseTrialStarted
+            } else {
+                EventType::LicenseActivated
+            };
+            state
+                .dispatcher
+                .dispatch_and_persist(
+                    SystemEvent::new(ev_type, EventStatus::Ok)
+                        .actor("control_plane")
+                        .target(snap.edition.as_str().to_string())
+                        .detail(format!(
+                            "tier={} seats={} key={} fp={}",
+                            snap.tier,
+                            snap.seats,
+                            snap.masked_key.as_deref().unwrap_or("none"),
+                            snap.fingerprint_prefix
+                        )),
+                )
+                .await;
+            Json(json!({
+                "activated": true,
+                "license": snap,
+            }))
+            .into_response()
+        }
+        Err(rolap_license::ActivationError::TrialAlreadyClaimed { reason }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("14-day free trial already claimed: {reason}"),
+                "code": "license.trial_already_claimed",
+                "trial_eligible": false,
+            })),
+        )
+            .into_response(),
+        Err(
+            err @ (rolap_license::ActivationError::InvalidEmail
+            | rolap_license::ActivationError::InvalidKey(_)),
+        ) => bad_request(err.to_string()),
+        Err(rolap_license::ActivationError::Storage(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /license/trial` — claims the one-time 14-day free trial and binds
+/// machine fingerprint + email hash + optional key hash permanently.
+async fn start_license_trial(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = gate_admin(&state, &headers, principal_ext) {
+        return *r;
+    }
+    let email = body
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    let trial_key = body
+        .get("trial_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match state.license.start_trial(email, trial_key).await {
+        Ok(snap) => {
+            state
+                .dispatcher
+                .dispatch_and_persist(
+                    SystemEvent::new(EventType::LicenseTrialStarted, EventStatus::Ok)
+                        .actor("control_plane")
+                        .target("trial_14d")
+                        .detail(format!(
+                            "tier={} days_remaining={:?} fp={}",
+                            snap.tier, snap.trial_days_remaining, snap.fingerprint_prefix
+                        )),
+                )
+                .await;
+            Json(json!({
+                "activated": true,
+                "license": snap,
+            }))
+            .into_response()
+        }
+        Err(rolap_license::ActivationError::TrialAlreadyClaimed { reason }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("14-day free trial has already been claimed on this installation ({reason})"),
+                "code": "license.trial_already_claimed",
+                "trial_eligible": false,
+            })),
+        )
+            .into_response(),
+        Err(
+            err @ (rolap_license::ActivationError::InvalidEmail
+            | rolap_license::ActivationError::InvalidKey(_)),
+        ) => bad_request(err.to_string()),
+        Err(rolap_license::ActivationError::Storage(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /license/deactivate` — reverts active edition to `Community` (ClickHouse
+/// stays free forever; the internal `trial.lock` & ledger record remain locked).
+async fn deactivate_license(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+) -> Response {
+    if let Err(r) = gate_admin(&state, &headers, principal_ext) {
+        return *r;
+    }
+    match state.license.deactivate().await {
+        Ok(snap) => {
+            state
+                .dispatcher
+                .dispatch_and_persist(
+                    SystemEvent::new(EventType::LicenseDeactivated, EventStatus::Ok)
+                        .actor("control_plane")
+                        .target("community")
+                        .detail(format!(
+                            "reverted_to=community fp={} trial_eligible={}",
+                            snap.fingerprint_prefix, snap.trial_eligible
+                        )),
+                )
+                .await;
+            Json(json!({
+                "deactivated": true,
+                "license": snap,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// A 400 whose body names the problem.
 fn bad_request(message: String) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
@@ -4349,6 +4793,10 @@ mod tests {
                 "lakehouse.iceberg",
                 "mcp.tools",
                 "pgwire.sql",
+                "flight.sql",
+                "auth.oidc",
+                "xmla.tabular",
+                "license.manage",
             ],
             "capabilities must match the routes in `router` exactly"
         );
@@ -4555,7 +5003,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
         let app_router = router(state);
 
@@ -4609,7 +5057,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
         let admin = UserPrincipal::admin("test");
 
@@ -4732,7 +5180,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
 
         let body = json!({
@@ -4785,7 +5233,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
 
         let payload = json!({
@@ -4900,7 +5348,7 @@ mod tests {
             cache: cache.clone(),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
 
         let body = json!({
@@ -5057,6 +5505,7 @@ mod tests {
                 secret: crate::auth::StoredSecret::Plain("test".to_string()),
             }],
             jwt_hs256_secret: None,
+            ..Default::default()
         };
         let state = ControlState {
             catalog: catalog_for(&app),
@@ -5067,7 +5516,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth,
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
         let app_router = router(state);
 
@@ -5161,7 +5610,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
 
         let resp = execute_explain_mdx(
@@ -5218,6 +5667,7 @@ mod tests {
                 secret: crate::auth::StoredSecret::Plain("test".to_string()),
             }],
             jwt_hs256_secret: None,
+            ..Default::default()
         };
         let state = ControlState {
             catalog: catalog_for(&app),
@@ -5228,7 +5678,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth,
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
         let app_router = router(state);
 
@@ -5429,6 +5879,7 @@ mod tests {
                 secret: crate::auth::StoredSecret::Plain("test".to_string()),
             }],
             jwt_hs256_secret: None,
+            ..Default::default()
         };
         let queued = DurableTask::new("iceberg_expire_snapshots")
             .idempotency_key("iceberg:lake:lake.orders:expire_snapshots")
@@ -5445,7 +5896,7 @@ mod tests {
             cache: Arc::new(CacheManager::default()),
             shared_reports: SharedReportStore::default(),
             auth,
-            license: rolap_license::LicenseEvaluation::default(),
+            license: LicenseStore::default(),
         };
         let app_router = router(state);
 
@@ -5526,6 +5977,243 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("application/x-ndjson; charset=utf-8")
         );
+    }
+
+    #[tokio::test]
+    async fn license_trial_lock_blocks_reuse_and_clickhouse_stays_free_forever() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("rolap-ctrl-lic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("trial-ledger.db");
+        let turso = Arc::new(
+            rolap_audit::TursoSink::open(db_path.to_str().unwrap())
+                .await
+                .expect("open turso sink"),
+        );
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("clickhouse"));
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let auth = AuthConfig {
+            users: vec![
+                crate::auth::AuthUser {
+                    principal: UserPrincipal::admin("test"),
+                    secret: crate::auth::StoredSecret::Plain("test".to_string()),
+                },
+                crate::auth::AuthUser {
+                    principal: UserPrincipal::with_role("viewer", "RegionalManager"),
+                    secret: crate::auth::StoredSecret::Plain("viewerpass".to_string()),
+                },
+            ],
+            jwt_hs256_secret: None,
+            ..Default::default()
+        };
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit,
+            dispatcher,
+            cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
+            auth,
+            license: LicenseStore::with_sink(
+                dir.join("lic-state"),
+                rolap_license::LicenseEvaluation::default(),
+                turso,
+            ),
+        };
+        let app_router = router(state);
+
+        // 1. Paid StarRocks fails with 402 on Community, while ClickHouse succeeds.
+        let denied_sr = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/datasources")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "sr_blocked",
+                            "kind": "starrocks",
+                            "endpoint": "http://127.0.0.1:8030",
+                            "database": "sales",
+                            "connect": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_sr.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // 2. Claim 14-day trial -> unlocks paid engines.
+        let trial_ok = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/license/trial")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "email": "first.user@acme.io" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trial_ok.status(), StatusCode::OK);
+
+        // 3. StarRocks & Iceberg REST now register cleanly during trial.
+        let allowed_sr = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/datasources")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "sr_trial",
+                            "kind": "starrocks",
+                            "endpoint": "http://127.0.0.1:8030",
+                            "database": "sales",
+                            "connect": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_sr.status(), StatusCode::OK);
+
+        // 4. Deactivate + retry with different email & key -> 409 CONFLICT.
+        let deact = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/license/deactivate")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deact.status(), StatusCode::OK);
+
+        let retry = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/license/trial")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "email": "second.alias@gmail.com" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), StatusCode::CONFLICT);
+        let retry_bytes = retry.into_body().collect().await.unwrap().to_bytes();
+        let retry_json: Value = serde_json::from_slice(&retry_bytes).unwrap();
+        assert_eq!(retry_json["trial_eligible"], false);
+
+        // 5. Structured Pro key activates cleanly.
+        let pro_key =
+            rolap_license::generate_structured_key("OLAP-PRO", ["S005", "ACME", "9988"], None);
+        let act_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/license/activate")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "license_key": pro_key, "licensed_to": "Acme BI" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(act_resp.status(), StatusCode::OK);
+
+        // 6. Non-admin viewer can read GET /license but receives 403 FORBIDDEN on license or datasource mutations.
+        let viewer_read = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/license")
+                    .header(header::AUTHORIZATION, "Basic dmlld2VyOnZpZXdlcnBhc3M=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer_read.status(), StatusCode::OK);
+
+        let viewer_deact = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/license/deactivate")
+                    .header(header::AUTHORIZATION, "Basic dmlld2VyOnZpZXdlcnBhc3M=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer_deact.status(), StatusCode::FORBIDDEN);
+
+        let viewer_ds = app_router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/datasources")
+                    .header(header::AUTHORIZATION, "Basic dmlld2VyOnZpZXdlcnBhc3M=")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "ch_viewer",
+                            "kind": "clickhouse",
+                            "endpoint": "127.0.0.1:9000",
+                            "database": "foodmart",
+                            "connect": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer_ds.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

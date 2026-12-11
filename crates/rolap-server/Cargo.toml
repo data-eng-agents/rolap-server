@@ -51,6 +51,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 rolap-logging = { path = "../rolap-logging" }
 rolap-mcp = { path = "../rolap-mcp" }
 rolap-pgwire = { path = "../rolap-pgwire" }
+rolap-flight = { path = "../rolap-flight" }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 # Self-signed certificate generation for the TLS loader tests. Test-only: it

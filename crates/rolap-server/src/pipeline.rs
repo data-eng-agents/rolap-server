@@ -311,7 +311,9 @@ pub fn app_state_from_settings(settings: &Settings) -> anyhow::Result<AppState> 
 
     let state = AppState::new(Arc::new(model), primary_conn.clone())
         .with_schema_path(&schema)
-        .with_limits(governor_limits());
+        .with_limits(governor_limits())
+        .with_tabular_enabled(settings.tabular_enabled)
+        .with_trusted_service_principals(settings.trusted_service_principals.clone());
     state.register_datasource(primary_cfg, Some(primary_conn));
 
     let mut need_federation = state

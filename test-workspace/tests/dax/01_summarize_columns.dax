@@ -1,0 +1,13 @@
+DEFINE
+  VAR __DS0FilterTable = TREATAS({"USA"}, 'Store'[Country])
+  VAR __DS0Core = SUMMARIZECOLUMNS(
+    'Time'[Year],
+    'Store'[Country],
+    __DS0FilterTable,
+    "Unit Sales", [Unit Sales],
+    "Store Sales", [Store Sales]
+  )
+EVALUATE
+  __DS0Core
+ORDER BY
+  [Store Sales] DESC

@@ -1,0 +1,11 @@
+DEFINE
+  MEASURE 'Sales'[YTD Units] = TOTALYTD([Unit Sales], 'Time'[Year])
+EVALUATE
+  SUMMARIZECOLUMNS(
+    'Time'[Year],
+    'Time'[Quarter],
+    "YTD Units", [YTD Units]
+  )
+ORDER BY
+  'Time'[Year] ASC,
+  'Time'[Quarter] ASC

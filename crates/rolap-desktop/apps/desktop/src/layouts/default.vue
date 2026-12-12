@@ -9,6 +9,7 @@ import Sidebar from '@/components/ui/sidebar.vue'
 import CommandMenuPanel from '@/components/command-menu-panel.vue'
 import ConnectionSelect from '@/components/connection-select.vue'
 import LogViewer from '@/components/LogViewer.vue'
+import HeaderServerStatus from '@/components/HeaderServerStatus.vue'
 import ToggleTheme from '@/components/toggle-theme.vue'
 import ThemePopover from '@/components/theme-popover.vue'
 import Breadcrumbs from '@/components/Breadcrumbs.vue'
@@ -69,6 +70,7 @@ useShortcuts({
           <CommandMenuPanel ref="commandMenu" />
           <div class="mx-1 h-5 w-px bg-border" />
           <LogViewer />
+          <HeaderServerStatus />
           <ToggleTheme />
           <ThemePopover />
         </div>
@@ -82,7 +84,7 @@ useShortcuts({
             to="/plans"
             data-testid="shell-current-edition"
             class="hidden sm:inline-flex items-center gap-1 text-fg-secondary hover:text-foreground transition-colors"
-            title="Compare OlapAssist Community, Pro & Enterprise plans"
+            title="Compare OLAP Reaver Community, Pro & Enterprise plans"
           >
             <span>Edition:</span>
             <strong class="font-semibold text-foreground">{{ licenseStore.badgeLabel }}</strong>

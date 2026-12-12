@@ -1,6 +1,6 @@
 /**
  * Commercial packaging catalog, seat calculator, capability matrix filter, and
- * engine entitlement helpers for OlapAssist (`ADR-0025`).
+ * engine entitlement helpers for OLAP Reaver (`ADR-0025`).
  *
  * Kept dependency-free so `node --test` verifies it directly alongside Vite.
  * ClickHouse core integration (server + dashboard + XMLA/MDX + Browser Pivot)
@@ -399,7 +399,7 @@ export function editionBadgeLabel(snapshot: LicenseSnapshot): string {
 
 export function formatPurchaseUrl(plan: PlanSlug, cycle: BillingCycle, seats: number): string {
   const safeSeats = clampSeats(seats)
-  return `https://olapassist.dev/pricing?plan=${plan}&billing=${cycle}&seats=${safeSeats}`
+  return `https://olapreaver.dev/pricing?plan=${plan}&billing=${cycle}&seats=${safeSeats}`
 }
 
 export type PreviewLicenseParseResult =

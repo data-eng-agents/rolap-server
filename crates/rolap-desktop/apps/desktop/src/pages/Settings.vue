@@ -372,7 +372,7 @@ watch([version, backend], syncBreadcrumbs)
     <Card>
       <div class="p-4 border-b flex items-center gap-2">
         <Server class="h-5 w-5 text-primary" />
-        <h2 class="font-medium">OlapAssistServer</h2>
+        <h2 class="font-medium">OLAP Reaver Server</h2>
       </div>
       <div class="p-4 space-y-4">
         <div class="space-y-2">

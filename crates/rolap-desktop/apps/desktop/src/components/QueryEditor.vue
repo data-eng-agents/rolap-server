@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { monaco } from '@/monaco'
 import {
   formatMdx,
+  parseServerMdxErrors,
   registerMdxLanguage,
   validateMdxSyntax,
   type CubeMeta,
@@ -24,6 +25,8 @@ const props = defineProps<{
   theme?: string
   /** Semantic cubes used for MDX autocomplete, hover metadata, and live linting. */
   cubes?: CubeMeta[]
+  /** Latest backend XMLA / MDX execution error string to project onto Monaco markers. */
+  serverError?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -71,6 +74,19 @@ const currentTheme = () => {
   return dark ? 'vs-dark' : 'vs'
 }
 
+const toMonacoMarkers = (items: MdxDiagnostic[]) =>
+  items.map((d) => ({
+    severity:
+      d.severity === 'error'
+        ? (monaco.MarkerSeverity?.Error ?? 8)
+        : (monaco.MarkerSeverity?.Warning ?? 4),
+    message: d.message,
+    startLineNumber: d.startLine,
+    startColumn: d.startCol,
+    endLineNumber: d.endLine,
+    endColumn: Math.max(d.startCol + 1, d.endCol),
+  }))
+
 const runMdxDiagnostics = (immediate = false) => {
   if (lintTimer) clearTimeout(lintTimer)
   const execute = () => {
@@ -79,26 +95,17 @@ const runMdxDiagnostics = (immediate = false) => {
       emit('diagnostics', [])
       if (activeModel) {
         monaco.editor?.setModelMarkers?.(activeModel, 'mdx-lint', [])
+        monaco.editor?.setModelMarkers?.(activeModel, 'mdx-server', [])
       }
       return
     }
-    const items = validateMdxSyntax(activeModel.getValue(), props.cubes ?? [])
-    emit('diagnostics', items)
-    monaco.editor?.setModelMarkers?.(
-      activeModel,
-      'mdx-lint',
-      items.map((d) => ({
-        severity:
-          d.severity === 'error'
-            ? (monaco.MarkerSeverity?.Error ?? 8)
-            : (monaco.MarkerSeverity?.Warning ?? 4),
-        message: d.message,
-        startLineNumber: d.startLine,
-        startColumn: d.startCol,
-        endLineNumber: d.endLine,
-        endColumn: Math.max(d.startCol + 1, d.endCol),
-      })),
-    )
+    const text = activeModel.getValue()
+    const clientItems = validateMdxSyntax(text, props.cubes ?? [])
+    const serverItems = parseServerMdxErrors(props.serverError, text)
+    const combined = [...serverItems, ...clientItems]
+    emit('diagnostics', combined)
+    monaco.editor?.setModelMarkers?.(activeModel, 'mdx-lint', toMonacoMarkers(clientItems))
+    monaco.editor?.setModelMarkers?.(activeModel, 'mdx-server', toMonacoMarkers(serverItems))
   }
 
   if (immediate) execute()
@@ -297,7 +304,7 @@ watch(
 )
 
 watch(
-  () => props.cubes,
+  () => [props.cubes, props.serverError],
   () => {
     runMdxDiagnostics(true)
   },

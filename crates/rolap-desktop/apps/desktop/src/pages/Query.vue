@@ -51,6 +51,7 @@ const historyPageSize = 20
 const wrapSql = ref(true)
 const snippetsOpen = ref(false)
 const mdxDiagnostics = ref<MdxDiagnostic[]>([])
+const diagnosticsOpen = ref(false)
 const cursorState = ref({ line: 1, col: 1, hasSelection: false })
 const resultFilter = ref('')
 const showFilterBuilder = ref(false)
@@ -58,6 +59,13 @@ const appliedFilters = ref<Filter[]>([])
 const showExplain = ref(false)
 const explainLoading = ref(false)
 const explainData = ref<ExplainResult | null>(null)
+
+const mdxErrorCount = computed(
+  () => mdxDiagnostics.value.filter((d) => d.severity === 'error').length,
+)
+const mdxWarningCount = computed(
+  () => mdxDiagnostics.value.filter((d) => d.severity === 'warning').length,
+)
 
 const examples = [
   {
@@ -1103,7 +1111,7 @@ onUnmounted(() => {
         </RouterLink>
       </div>
 
-      <!-- Editor + Live Diagnostics Status Strip -->
+      <!-- Editor + Live Diagnostics Status Strip & Collapsible Problems Drawer -->
       <div class="flex min-h-48 flex-1 flex-col">
         <div class="min-h-0 flex-1">
           <Editor
@@ -1112,6 +1120,7 @@ onUnmounted(() => {
             :model-key="activeTab.id"
             :content="activeTab.mdx"
             :cubes="semanticCubes"
+            :server-error="activeTab.error"
             language="mdx"
             @update:content="onEditorChange"
             @diagnostics="mdxDiagnostics = $event"
@@ -1122,6 +1131,40 @@ onUnmounted(() => {
           </div>
         </div>
         <div
+          v-if="activeTab && diagnosticsOpen && mdxDiagnostics.length > 0"
+          class="max-h-32 shrink-0 overflow-y-auto border-t border-border bg-surface divide-y divide-border/60"
+          data-testid="mdx-diagnostics-drawer"
+        >
+          <button
+            v-for="(diag, di) in mdxDiagnostics"
+            :key="`${diag.startLine}-${diag.startCol}-${di}`"
+            type="button"
+            @click="jumpToDiagnostic(diag)"
+            class="flex w-full items-center justify-between gap-3 px-3 py-1 text-left text-[11px] transition-colors hover:bg-accent"
+          >
+            <span class="flex min-w-0 items-center gap-2">
+              <XCircle
+                v-if="diag.severity === 'error'"
+                class="h-3 w-3 shrink-0 text-destructive"
+              />
+              <AlertTriangle
+                v-else
+                class="h-3 w-3 shrink-0 text-warning"
+              />
+              <span
+                class="shrink-0 font-mono text-[10px] uppercase tracking-wider"
+                :class="diag.severity === 'error' ? 'text-destructive' : 'text-warning'"
+              >
+                {{ diag.source === 'server' ? 'Server' : diag.severity }}
+              </span>
+              <span class="truncate text-foreground">{{ diag.message }}</span>
+            </span>
+            <span class="shrink-0 font-mono text-[10px] tabular-nums text-fg-tertiary">
+              Ln {{ diag.startLine }}:{{ diag.startCol }}
+            </span>
+          </button>
+        </div>
+        <div
           v-if="activeTab"
           class="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface-2/40 px-3 text-[11px]"
           data-testid="mdx-editor-statusbar"
@@ -1130,21 +1173,34 @@ onUnmounted(() => {
             <template v-if="mdxDiagnostics.length > 0">
               <button
                 type="button"
+                @click="diagnosticsOpen = !diagnosticsOpen"
+                :aria-expanded="diagnosticsOpen"
+                data-testid="mdx-diagnostics-toggle"
+                class="inline-flex shrink-0 items-center gap-1.5 font-medium tabular-nums transition-colors hover:underline"
+                :class="mdxErrorCount > 0 ? 'text-destructive' : 'text-warning'"
+                title="Toggle MDX diagnostics list"
+              >
+                <XCircle v-if="mdxErrorCount > 0" class="h-3 w-3 shrink-0" />
+                <AlertTriangle v-else class="h-3 w-3 shrink-0" />
+                <span>
+                  <template v-if="mdxErrorCount > 0">{{ mdxErrorCount }} error{{ mdxErrorCount === 1 ? '' : 's' }}</template>
+                  <template v-if="mdxErrorCount > 0 && mdxWarningCount > 0"> · </template>
+                  <template v-if="mdxWarningCount > 0">{{ mdxWarningCount }} warning{{ mdxWarningCount === 1 ? '' : 's' }}</template>
+                </span>
+                <ChevronUp v-if="diagnosticsOpen" class="h-3 w-3 shrink-0" />
+                <ChevronDown v-else class="h-3 w-3 shrink-0" />
+              </button>
+              <button
+                type="button"
                 @click="jumpToDiagnostic(mdxDiagnostics[0])"
-                class="inline-flex min-w-0 items-center gap-1 truncate text-left transition-colors hover:underline"
-                :class="mdxDiagnostics[0].severity === 'error' ? 'text-destructive' : 'text-warning'"
+                class="min-w-0 truncate text-left text-fg-secondary transition-colors hover:text-foreground hover:underline"
                 :title="`Click to jump to line ${mdxDiagnostics[0].startLine}:${mdxDiagnostics[0].startCol}`"
               >
-                <AlertTriangle class="h-3 w-3 shrink-0" />
-                <span class="truncate">
-                  L{{ mdxDiagnostics[0].startLine }}:{{ mdxDiagnostics[0].startCol }} · {{ mdxDiagnostics[0].message }}
-                </span>
-                <span v-if="mdxDiagnostics.length > 1" class="shrink-0 tabular-nums text-fg-tertiary">
-                  (+{{ mdxDiagnostics.length - 1 }})
-                </span>
+                L{{ mdxDiagnostics[0].startLine }}:{{ mdxDiagnostics[0].startCol }} · {{ mdxDiagnostics[0].message }}
               </button>
             </template>
-            <span v-else class="text-fg-tertiary">
+            <span v-else class="inline-flex items-center gap-1.5 text-fg-tertiary">
+              <CheckCircle2 class="h-3 w-3 text-success" />
               MDX syntax valid · Ctrl+Enter Run · Ctrl+Shift+F Format
             </span>
           </div>

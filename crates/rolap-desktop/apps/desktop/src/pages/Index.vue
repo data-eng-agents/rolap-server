@@ -348,7 +348,7 @@ watch(() => serverInfo.value, syncBreadcrumbs, { deep: true })
               >
                 <Boxes class="h-4 w-4" />
               </div>
-              <span class="font-semibold text-foreground">OlapAssist Studio</span>
+              <span class="font-semibold text-foreground">OLAP Reaver</span>
               <span aria-hidden="true" class="text-fg-disabled">·</span>
               <span>Semantic OLAP &amp; Lakehouse Workbench</span>
             </div>

@@ -129,7 +129,7 @@ const displayError = computed(() => localError.value ?? licenseStore.lastError)
         <div class="flex min-w-0 items-center gap-2 text-xs">
           <Shield class="h-4 w-4 shrink-0 text-fg-secondary" />
           <span class="font-semibold text-foreground">
-            OlapAssist {{ snap.edition_label }}
+            OLAP Reaver {{ snap.edition_label }}
           </span>
           <span class="text-fg-tertiary">·</span>
           <span class="truncate text-fg-secondary">
@@ -294,7 +294,7 @@ const displayError = computed(() => localError.value ?? licenseStore.lastError)
         <div>
           <p class="text-xs font-semibold text-foreground">Don&apos;t have a license key yet?</p>
           <p class="mt-0.5 text-[11px] leading-relaxed text-fg-secondary">
-            Compare Community (ClickHouse free forever), Pro, and Enterprise side-by-side, or receive a team license at <code class="font-mono">olapassist.dev</code>.
+            Compare Community (ClickHouse free forever), Pro, and Enterprise side-by-side, or receive a team license at <code class="font-mono">olapreaver.dev</code>.
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-3">
@@ -310,12 +310,12 @@ const displayError = computed(() => localError.value ?? licenseStore.lastError)
             <ArrowRight class="h-3.5 w-3.5" />
           </Button>
           <a
-            href="https://olapassist.dev/pricing"
+            href="https://olapreaver.dev/pricing"
             target="_blank"
             rel="noopener noreferrer"
             class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
           >
-            Pricing on olapassist.dev
+            Pricing on olapreaver.dev
             <ExternalLink class="h-3.5 w-3.5" />
           </a>
         </div>

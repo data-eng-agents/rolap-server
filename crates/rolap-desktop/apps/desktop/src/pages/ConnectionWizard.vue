@@ -183,6 +183,7 @@ const saveAndVerify = async (runVerify: boolean) => {
       showConfigStorageOptIn.value = true
     } else if (
       msg.toLowerCase().includes('requires olapassist') ||
+      msg.toLowerCase().includes('requires olap reaver') ||
       msg.toLowerCase().includes('license')
     ) {
       licenseStore.openLicenseModal(msg)
@@ -351,7 +352,7 @@ onMounted(() => {
           <Lock class="mt-0.5 h-4 w-4 shrink-0 text-primary" />
           <div>
             <p class="font-semibold text-foreground">
-              {{ currentGuide.label }} requires OlapAssist
+              {{ currentGuide.label }} requires OLAP Reaver
               {{ selectedRequiredTier === 'enterprise' ? 'Enterprise' : 'Pro' }}
               (ClickHouse remains free forever)
             </p>

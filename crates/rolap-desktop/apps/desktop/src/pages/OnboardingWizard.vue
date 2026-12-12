@@ -221,7 +221,7 @@ onMounted(() => {
     <section class="rounded-xl border bg-surface p-5 shadow-panel space-y-3">
       <div>
         <h2 class="text-xs font-semibold uppercase tracking-[0.12em] text-fg-tertiary">
-          How OlapAssist Works (60-Second Cheat Sheet)
+          How OLAP Reaver Works (60-Second Cheat Sheet)
         </h2>
       </div>
       <div class="grid grid-cols-1 gap-4 md:grid-cols-3 text-xs">

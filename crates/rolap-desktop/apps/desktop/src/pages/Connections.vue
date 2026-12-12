@@ -124,6 +124,7 @@ const submitForm = async () => {
       showConfigStorageOptIn.value = true
     } else if (
       msg.toLowerCase().includes('requires olapassist') ||
+      msg.toLowerCase().includes('requires olap reaver') ||
       msg.toLowerCase().includes('license')
     ) {
       licenseStore.openLicenseModal(msg)

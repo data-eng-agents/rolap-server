@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
-import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check, Wand2, Download, FileSpreadsheet, Code2 } from '@lucide/vue'
+import { useRoute } from 'vue-router'
+import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check, Wand2, Download, FileSpreadsheet, Code2, FolderTree } from '@lucide/vue'
 import Select from '@/components/ui/select.vue'
 import Button from '@/components/ui/button.vue'
 import DiscoverPanel from '@/components/xmla/DiscoverPanel.vue'
 import CubeGraphPanel from '@/components/xmla/CubeGraphPanel.vue'
+import XmlaExplorer from '@/components/xmla/XmlaExplorer.vue'
 import { useSchemaStore } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import { invoke } from '@/lib/tauri'
@@ -16,10 +18,19 @@ import {
   buildPowerQueryMDocument,
 } from '@/lib/pivotMatrix'
 
-type Tab = 'discover' | 'schema' | 'graph' | 'connections'
+type Tab = 'discover' | 'explorer' | 'schema' | 'graph' | 'connections'
 
+const route = useRoute()
 const store = useSchemaStore()
-const tab = ref<Tab>('discover')
+const requestedTab = typeof route.query.tab === 'string' ? route.query.tab.trim().toLowerCase() : ''
+const initialTab: Tab =
+  requestedTab === 'explorer' ||
+  requestedTab === 'schema' ||
+  requestedTab === 'graph' ||
+  requestedTab === 'connections'
+    ? requestedTab
+    : 'discover'
+const tab = ref<Tab>(initialTab)
 const serverUrl = ref('http://127.0.0.1:8081')
 const copiedKey = ref<string | null>(null)
 const pbidsProtocol = ref<'postgresql' | 'flightsql'>('flightsql')
@@ -91,6 +102,7 @@ ROLAP_FLIGHT_BIND=127.0.0.1:8815 ROLAP_XMLA_TABULAR=true rolap-server run`
 
 const tabs: Array<{ id: Tab; label: string; icon: typeof Server }> = [
   { id: 'discover', label: 'Discover', icon: Server },
+  { id: 'explorer', label: 'XMLA Explorer', icon: FolderTree },
   { id: 'schema', label: 'Schema', icon: FileCode },
   { id: 'graph', label: 'Cube Graph', icon: Network },
   { id: 'connections', label: 'BI & Protocol Endpoints', icon: Terminal },
@@ -290,6 +302,8 @@ onMounted(async () => {
     </div>
 
     <DiscoverPanel v-if="tab === 'discover'" />
+
+    <XmlaExplorer v-else-if="tab === 'explorer'" :active-schema-path="activePath" />
 
     <div v-else-if="tab === 'schema'" class="py-2">
       <div class="rounded-lg border bg-muted/30 p-8 text-center space-y-3">

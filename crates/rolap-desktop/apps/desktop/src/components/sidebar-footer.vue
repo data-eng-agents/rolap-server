@@ -35,10 +35,10 @@ const navigate = (path: string) => {
       <DropdownMenuTrigger as-child>
         <button class="flex w-full items-center gap-2.5 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-sidebar-accent">
           <div class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
-            OA
+            OR
           </div>
           <div class="min-w-0 flex-1 leading-tight">
-            <div class="truncate text-xs font-medium">OlapAssist</div>
+            <div class="truncate text-xs font-medium">OLAP Reaver</div>
             <div class="text-[10px] text-fg-tertiary">v0.1.0 · local</div>
           </div>
           <ChevronsUpDown class="h-3.5 w-3.5 shrink-0 text-fg-tertiary" />
@@ -49,10 +49,10 @@ const navigate = (path: string) => {
           <DropdownMenuLabel>
             <div class="flex items-center gap-2 px-1 py-1">
               <div class="flex h-7 w-7 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
-                OA
+                OR
               </div>
               <div>
-                <div class="text-xs font-medium">OlapAssist</div>
+                <div class="text-xs font-medium">OLAP Reaver</div>
                 <div class="text-[10px] text-fg-tertiary">v0.1.0</div>
               </div>
             </div>

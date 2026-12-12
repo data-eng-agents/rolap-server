@@ -93,7 +93,7 @@ const isActive = (path: string) =>
         </svg>
       </div>
       <div v-if="!collapsed" class="min-w-0 flex-1 leading-tight">
-        <div class="truncate text-[13px] font-semibold tracking-tight text-foreground">OlapAssist</div>
+        <div class="truncate text-[13px] font-semibold tracking-tight text-foreground">OLAP Reaver</div>
         <div class="text-[9px] font-medium uppercase tracking-[0.16em] text-fg-tertiary">Studio</div>
       </div>
       <button

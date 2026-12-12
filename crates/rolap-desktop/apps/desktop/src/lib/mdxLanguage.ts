@@ -70,38 +70,78 @@ export interface CubeMeta {
   dimensions: CubeDimensionMeta[]
 }
 
-export const MDX_KEYWORDS = [
+export const MDX_CLAUSE_KEYWORDS = [
+  'WITH',
+  'MEMBER',
+  'SET',
   'SELECT',
   'DRILLTHROUGH',
   'MAXROWS',
   'FROM',
   'WHERE',
   'ON',
+  'AS',
+  'DIMENSION',
+  'CELL',
+  'PROPERTIES',
+  'HAVING',
+] as const
+
+export const MDX_AXIS_KEYWORDS = [
   'COLUMNS',
   'ROWS',
   'PAGES',
   'CHAPTERS',
   'SECTIONS',
+  'AXIS',
   'NON',
   'EMPTY',
-  'WITH',
-  'MEMBER',
-  'SET',
-  'AS',
-  'FORMAT_STRING',
-  'SOLVE_ORDER',
-  'DIMENSION',
-  'PROPERTIES',
-  'CELL',
   'ASC',
   'DESC',
   'BASC',
   'BDESC',
+  'FORMAT_STRING',
+  'SOLVE_ORDER',
+  'VISIBLE',
+  'INCLUDEEMPTY',
+] as const
+
+export const MDX_OPERATOR_KEYWORDS = [
   'AND',
   'OR',
   'NOT',
+  'XOR',
+  'IS',
   'NULL',
+  'TRUE',
+  'FALSE',
+  'CASE',
+  'WHEN',
+  'THEN',
+  'ELSE',
+  'END',
+  'CAST',
+  'MATCHES',
 ] as const
+
+export const MDX_KEYWORDS = [
+  ...MDX_CLAUSE_KEYWORDS,
+  ...MDX_AXIS_KEYWORDS,
+  ...MDX_OPERATOR_KEYWORDS,
+] as const
+
+export const MDX_VALID_AXIS_NAMES = new Set([
+  'COLUMNS',
+  'ROWS',
+  'PAGES',
+  'CHAPTERS',
+  'SECTIONS',
+  '0',
+  '1',
+  '2',
+  '3',
+  '4',
+])
 
 export const MDX_MEMBER_PROPERTIES = [
   'Members',
@@ -113,27 +153,66 @@ export const MDX_MEMBER_PROPERTIES = [
   'Parent',
   'FirstChild',
   'LastChild',
+  'FirstSibling',
+  'LastSibling',
   'DefaultMember',
+  'DataMember',
+  'Level',
+  'Hierarchy',
+  'Dimension',
+  'UniqueName',
+  'Name',
+  'Caption',
+  'Properties',
+  'MemberValue',
 ] as const
 
 export const MDX_FUNCTIONS = [
   { name: 'CrossJoin', snippet: 'CrossJoin(${1:set1}, ${2:set2})', detail: 'Cartesian product of two sets' },
+  { name: 'NonEmptyCrossJoin', snippet: 'NonEmptyCrossJoin(${1:set1}, ${2:set2})', detail: 'Cross join omitting empty cells' },
   { name: 'Filter', snippet: 'Filter(${1:set}, ${2:predicate})', detail: 'Filter set by comparison predicate' },
   { name: 'Order', snippet: 'Order(${1:set}, ${2:measure}, ${3:DESC})', detail: 'Sort tuples by measure' },
   { name: 'TopCount', snippet: 'TopCount(${1:set}, ${2:10}, ${3:measure})', detail: 'Return top N tuples by measure' },
   { name: 'BottomCount', snippet: 'BottomCount(${1:set}, ${2:10}, ${3:measure})', detail: 'Return bottom N tuples by measure' },
+  { name: 'TopPercent', snippet: 'TopPercent(${1:set}, ${2:80}, ${3:measure})', detail: 'Top elements contributing N percent of total' },
+  { name: 'BottomPercent', snippet: 'BottomPercent(${1:set}, ${2:20}, ${3:measure})', detail: 'Bottom elements contributing N percent of total' },
   { name: 'DrilldownLevel', snippet: 'DrilldownLevel(${1:set})', detail: 'Drill one level below each member' },
+  { name: 'DrilldownMember', snippet: 'DrilldownMember(${1:set1}, ${2:set2})', detail: 'Drill members present in second set' },
+  { name: 'DrillupLevel', snippet: 'DrillupLevel(${1:set})', detail: 'Drill up one level from members' },
   { name: 'Hierarchize', snippet: 'Hierarchize(${1:set})', detail: 'Order members hierarchically' },
   { name: 'AddCalculatedMembers', snippet: 'AddCalculatedMembers(${1:set})', detail: 'Include calculated members' },
+  { name: 'StripCalculatedMembers', snippet: 'StripCalculatedMembers(${1:set})', detail: 'Remove calculated members from a set' },
   { name: 'NonEmpty', snippet: 'NonEmpty(${1:set}, ${2:measure})', detail: 'Filter out empty cells' },
   { name: 'Ytd', snippet: 'Ytd(${1:[Time].[Calendar].CurrentMember})', detail: 'Year-to-date sibling member set' },
+  { name: 'Qtd', snippet: 'Qtd(${1:[Time].[Calendar].CurrentMember})', detail: 'Quarter-to-date sibling member set' },
+  { name: 'Mtd', snippet: 'Mtd(${1:[Time].[Calendar].CurrentMember})', detail: 'Month-to-date sibling member set' },
+  { name: 'Wtd', snippet: 'Wtd(${1:[Time].[Calendar].CurrentMember})', detail: 'Week-to-date sibling member set' },
+  { name: 'PeriodsToDate', snippet: 'PeriodsToDate(${1:[Time].[Calendar].[Year]}, ${2:[Time].[Calendar].CurrentMember})', detail: 'Periods from start of level to member' },
   { name: 'ParallelPeriod', snippet: 'ParallelPeriod(${1:[Time].[Calendar].[Year]}, ${2:1}, ${3:[Time].[Calendar].CurrentMember})', detail: 'Prior period member at same relative position' },
+  { name: 'LastPeriods', snippet: 'LastPeriods(${1:12}, ${2:[Time].[Calendar].CurrentMember})', detail: 'Set of N consecutive periods ending at member' },
+  { name: 'OpeningPeriod', snippet: 'OpeningPeriod(${1:level}, ${2:member})', detail: 'First descendant member at level' },
+  { name: 'ClosingPeriod', snippet: 'ClosingPeriod(${1:level}, ${2:member})', detail: 'Last descendant member at level' },
   { name: 'Descendants', snippet: 'Descendants(${1:member}, ${2:level})', detail: 'Descendants at a target level' },
+  { name: 'Ancestors', snippet: 'Ancestors(${1:member}, ${2:level})', detail: 'Ancestors of a member at a level' },
   { name: 'Union', snippet: 'Union(${1:set1}, ${2:set2})', detail: 'Union of two MDX sets' },
   { name: 'Except', snippet: 'Except(${1:set1}, ${2:set2})', detail: 'Set difference (set1 minus set2)' },
   { name: 'Intersect', snippet: 'Intersect(${1:set1}, ${2:set2})', detail: 'Intersection of two MDX sets' },
+  { name: 'Generate', snippet: 'Generate(${1:set1}, ${2:set_expr})', detail: 'Evaluate a set expression for each tuple in a set' },
+  { name: 'Subset', snippet: 'Subset(${1:set}, ${2:0}, ${3:25})', detail: 'Return a slice of tuples from a set' },
   { name: 'Head', snippet: 'Head(${1:set}, ${2:10})', detail: 'First N tuples from a set' },
   { name: 'Tail', snippet: 'Tail(${1:set}, ${2:10})', detail: 'Last N tuples from a set' },
+  { name: 'Aggregate', snippet: 'Aggregate(${1:set}, ${2:measure})', detail: 'Aggregate numeric expression over a set' },
+  { name: 'Sum', snippet: 'Sum(${1:set}, ${2:numeric_expr})', detail: 'Sum numeric expression over a set' },
+  { name: 'Avg', snippet: 'Avg(${1:set}, ${2:numeric_expr})', detail: 'Average numeric expression over a set' },
+  { name: 'Min', snippet: 'Min(${1:set}, ${2:numeric_expr})', detail: 'Minimum numeric expression over a set' },
+  { name: 'Max', snippet: 'Max(${1:set}, ${2:numeric_expr})', detail: 'Maximum numeric expression over a set' },
+  { name: 'Count', snippet: 'Count(${1:set})', detail: 'Number of tuples or cells in a set' },
+  { name: 'DistinctCount', snippet: 'DistinctCount(${1:set})', detail: 'Distinct count over a set' },
+  { name: 'Rank', snippet: 'Rank(${1:tuple}, ${2:set}, ${3:numeric_expr})', detail: '1-based rank of a tuple inside a set' },
+  { name: 'Exists', snippet: 'Exists(${1:set1}, ${2:set2})', detail: 'Tuples in set1 matching coordinates in set2' },
+  { name: 'Existing', snippet: 'Existing ${1:set}', detail: 'Evaluate set within current evaluation context' },
+  { name: 'StrToMember', snippet: 'StrToMember(${1:"[Product].[All]"})', detail: 'Convert MDX unique name string to member' },
+  { name: 'StrToSet', snippet: 'StrToSet(${1:"{[Product].[Brand].Members}"})', detail: 'Convert MDX set string to set' },
   { name: 'IIf', snippet: 'IIf(${1:condition}, ${2:true_expr}, ${3:false_expr})', detail: 'Conditional scalar expression' },
   { name: 'IsEmpty', snippet: 'IsEmpty(${1:expr})', detail: 'True when tuple cell value is null' },
   { name: 'CoalesceEmpty', snippet: 'CoalesceEmpty(${1:expr}, ${2:0})', detail: 'Replace empty numeric cell with fallback' },
@@ -193,6 +272,8 @@ export interface MdxDiagnostic {
   startCol: number
   endLine: number
   endCol: number
+  source?: 'syntax' | 'semantic' | 'server'
+  code?: string
 }
 
 export function escapeMdxBracket(raw: string): string {
@@ -336,6 +417,103 @@ export function buildSemanticCompletionItems(
   return items
 }
 
+/**
+ * Context-aware MDX completions driven by cursor line prefix:
+ * - After `[Measures].` -> prioritize measure names
+ * - After `[Dimension].` -> prioritize that dimension's hierarchies/levels + properties
+ * - After `FROM ` -> prioritize cube names
+ * - After `ON ` -> prioritize axis names (`COLUMNS`, `ROWS`, `PAGES`, `CHAPTERS`, `SECTIONS`)
+ */
+export function buildContextualCompletionItems(
+  cubes: CubeMeta[],
+  linePrefix: string,
+  options: { includeHidden?: boolean } = {},
+): SemanticCompletionItem[] {
+  const includeHidden = options.includeHidden === true
+  const trimmed = linePrefix.trimEnd()
+
+  // Context 1: `[Measures].`
+  if (/\[Measures\]\.\s*(?:\[[^\]]*)?$/i.test(trimmed)) {
+    const out: SemanticCompletionItem[] = []
+    const seen = new Set<string>()
+    for (const cube of cubes) {
+      for (const m of cube.measures ?? []) {
+        if (m.hidden && !includeHidden) continue
+        const bracket = escapeMdxBracket(m.name)
+        if (seen.has(bracket)) continue
+        seen.add(bracket)
+        out.push({
+          label: `[Measures].${bracket}`,
+          insertText: bracket,
+          detail: `${cube.name} · ${m.aggregation ?? 'measure'}${m.column ? ` (${m.column})` : ''}`,
+          kind: 'measure',
+        })
+      }
+    }
+    if (out.length > 0) return out
+  }
+
+  // Context 2: `[Dimension].` or `[Dimension].[Hierarchy].`
+  const dimMatch = trimmed.match(/\[((?:[^\]]|\]\])+)\]\.\s*(?:\[[^\]]*)?$/)
+  if (dimMatch) {
+    const dimRaw = dimMatch[1].replace(/\]\]/g, ']').toLowerCase()
+    const out: SemanticCompletionItem[] = []
+    const seen = new Set<string>()
+    for (const cube of cubes) {
+      const dim = cube.dimensions.find((d) => d.name.toLowerCase() === dimRaw)
+      if (!dim) continue
+      for (const hier of dim.hierarchies ?? []) {
+        for (const lvl of hier.levels ?? []) {
+          const isSameHier = hier.name.toLowerCase() === dim.name.toLowerCase()
+          const tail = isSameHier
+            ? `${escapeMdxBracket(lvl.name)}.Members`
+            : `${escapeMdxBracket(hier.name)}.${escapeMdxBracket(lvl.name)}.Members`
+          if (seen.has(tail)) continue
+          seen.add(tail)
+          out.push({
+            label: `[${dim.name}].${tail}`,
+            insertText: tail,
+            detail: `${cube.name} · ${hier.name}${lvl.column ? ` (${lvl.column})` : ''}`,
+            kind: 'level',
+          })
+        }
+      }
+    }
+    for (const prop of MDX_MEMBER_PROPERTIES) {
+      out.push({
+        label: prop,
+        insertText: prop,
+        detail: 'MDX member / set property',
+        kind: 'keyword',
+      })
+    }
+    if (out.length > 0) return out
+  }
+
+  // Context 3: after `FROM`
+  if (/\bFROM\s+\[?[^\s\]]*$/i.test(linePrefix)) {
+    const cubeItems: SemanticCompletionItem[] = cubes.map((cube) => ({
+      label: formatCubeMdx(cube.name),
+      insertText: formatCubeMdx(cube.name),
+      detail: cube.fact_table ? `Cube · ${cube.fact_table}` : 'Cube',
+      kind: 'cube',
+    }))
+    if (cubeItems.length > 0) return cubeItems
+  }
+
+  // Context 4: after `ON`
+  if (/\bON\s+[a-zA-Z]*$/i.test(linePrefix)) {
+    return (['COLUMNS', 'ROWS', 'PAGES', 'CHAPTERS', 'SECTIONS'] as const).map((axis) => ({
+      label: axis,
+      insertText: axis,
+      detail: 'MDX query axis target',
+      kind: 'keyword',
+    }))
+  }
+
+  return buildSemanticCompletionItems(cubes, options)
+}
+
 interface MdxLexToken {
   type: 'comment' | 'bracket' | 'string' | 'word' | 'number' | 'punct' | 'op' | 'ws'
   value: string
@@ -348,6 +526,10 @@ const KEYWORD_SET = new Set<string>(MDX_KEYWORDS)
 const FUNCTION_CASE_MAP = new Map<string, string>(
   MDX_FUNCTIONS.map((f) => [f.name.toUpperCase(), f.name]),
 )
+
+function unquoteBracket(raw: string): string {
+  return raw.slice(1, -1).replace(/\]\]/g, ']')
+}
 
 function lexMdx(input: string): {
   tokens: MdxLexToken[]
@@ -424,6 +606,8 @@ function lexMdx(input: string): {
       if (!closed) {
         diagnostics.push({
           severity: 'error',
+          source: 'syntax',
+          code: 'UNCLOSED_COMMENT',
           message: 'Unclosed block comment /* ... */',
           startLine,
           startCol,
@@ -466,7 +650,20 @@ function lexMdx(input: string): {
       if (!closed) {
         diagnostics.push({
           severity: 'error',
+          source: 'syntax',
+          code: 'UNCLOSED_BRACKET',
           message: `Unclosed MDX bracket identifier starting at line ${startLine}:${startCol}`,
+          startLine,
+          startCol,
+          endLine: line,
+          endCol: col,
+        })
+      } else if (text === '[]') {
+        diagnostics.push({
+          severity: 'error',
+          source: 'syntax',
+          code: 'EMPTY_BRACKET',
+          message: 'Empty bracket identifier [] is not valid MDX',
           startLine,
           startCol,
           endLine: line,
@@ -485,6 +682,8 @@ function lexMdx(input: string): {
       i += 1
       diagnostics.push({
         severity: 'error',
+        source: 'syntax',
+        code: 'STRAY_BRACKET',
         message: 'Unexpected closing bracket ]',
         startLine,
         startCol,
@@ -524,6 +723,8 @@ function lexMdx(input: string): {
       if (!closed) {
         diagnostics.push({
           severity: 'error',
+          source: 'syntax',
+          code: 'UNCLOSED_STRING',
           message: `Unclosed string literal (${quote})`,
           startLine,
           startCol,
@@ -535,7 +736,7 @@ function lexMdx(input: string): {
       continue
     }
 
-    // Numeric literal
+    // Numeric literal (supports scientific notation 1.5e-3)
     if (/\d/.test(ch)) {
       const startLine = line
       const startCol = col
@@ -544,6 +745,21 @@ function lexMdx(input: string): {
         num += input[i]
         advance(input[i])
         i += 1
+      }
+      if (i < input.length && (input[i] === 'e' || input[i] === 'E')) {
+        num += input[i]
+        advance(input[i])
+        i += 1
+        if (i < input.length && (input[i] === '+' || input[i] === '-')) {
+          num += input[i]
+          advance(input[i])
+          i += 1
+        }
+        while (i < input.length && /\d/.test(input[i])) {
+          num += input[i]
+          advance(input[i])
+          i += 1
+        }
       }
       tokens.push({ type: 'number', value: num, upper: num, line: startLine, col: startCol })
       continue
@@ -563,8 +779,12 @@ function lexMdx(input: string): {
       continue
     }
 
-    // Multi-char operators
-    if ((ch === '<' && (next === '>' || next === '=')) || (ch === '>' && next === '=')) {
+    // Multi-char operators: <>, <=, >=, :=, ::
+    if (
+      (ch === '<' && (next === '>' || next === '=')) ||
+      (ch === '>' && next === '=') ||
+      (ch === ':' && (next === '=' || next === ':'))
+    ) {
       const startLine = line
       const startCol = col
       const op = ch + next
@@ -750,8 +970,8 @@ export function formatMdx(mdx: string): string {
 }
 
 /**
- * Lightweight client-side syntax and semantic pre-flight checker for MDX
- * statements, producing Monaco markers + diagnostics list items.
+ * Client-side syntax and semantic pre-flight checker for MDX statements,
+ * producing Monaco markers + diagnostics list items.
  */
 export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagnostic[] {
   if (!mdx.trim()) return []
@@ -759,11 +979,46 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
   const sig = tokens.filter((t) => t.type !== 'ws' && t.type !== 'comment')
   if (sig.length === 0) return diagnostics
 
-  // 1. Delimiter matching for {} and ()
+  // 1. Delimiter matching for {} and () + empty set / trailing comma checks
   const stack: Array<{ ch: '{' | '('; line: number; col: number }> = []
-  for (const t of sig) {
+  for (let i = 0; i < sig.length; i++) {
+    const t = sig[i]
+    const next = sig[i + 1]
     if (t.type !== 'punct') continue
+
+    if (t.value === ',' && next) {
+      if (
+        next.value === '}' ||
+        next.value === ')' ||
+        (next.type === 'word' &&
+          (next.upper === 'FROM' || next.upper === 'WHERE' || next.upper === 'ON'))
+      ) {
+        diagnostics.push({
+          severity: 'error',
+          source: 'syntax',
+          code: 'TRAILING_COMMA',
+          message: `Trailing comma before '${next.value}'`,
+          startLine: t.line,
+          startCol: t.col,
+          endLine: t.line,
+          endCol: t.col + 1,
+        })
+      }
+    }
+
     if (t.value === '{' || t.value === '(') {
+      if (t.value === '{' && next?.value === '}') {
+        diagnostics.push({
+          severity: 'warning',
+          source: 'syntax',
+          code: 'EMPTY_SET',
+          message: 'Empty set `{}` contains no tuples or members',
+          startLine: t.line,
+          startCol: t.col,
+          endLine: next.line,
+          endCol: next.col + 1,
+        })
+      }
       stack.push({ ch: t.value, line: t.line, col: t.col })
     } else if (t.value === '}' || t.value === ')') {
       const expected = t.value === '}' ? '{' : '('
@@ -771,6 +1026,8 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
       if (!top || top.ch !== expected) {
         diagnostics.push({
           severity: 'error',
+          source: 'syntax',
+          code: 'UNEXPECTED_DELIMITER',
           message: `Unexpected closing delimiter '${t.value}'`,
           startLine: t.line,
           startCol: t.col,
@@ -785,6 +1042,8 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
   for (const unclosed of stack) {
     diagnostics.push({
       severity: 'error',
+      source: 'syntax',
+      code: 'UNCLOSED_DELIMITER',
       message: `Unclosed '${unclosed.ch}' opened at line ${unclosed.line}:${unclosed.col}`,
       startLine: unclosed.line,
       startCol: unclosed.col,
@@ -801,6 +1060,8 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
   ) {
     diagnostics.push({
       severity: 'error',
+      source: 'syntax',
+      code: 'INVALID_START',
       message: `MDX statements must start with WITH, SELECT, or DRILLTHROUGH (found '${first.value}')`,
       startLine: first.line,
       startCol: first.col,
@@ -814,6 +1075,7 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
   let fromToken: MdxLexToken | null = null
   const axesSeen = new Map<string, MdxLexToken>()
   const withDeclaredMeasures = new Set<string>()
+  const withDeclaredSets = new Set<string>()
 
   for (let i = 0; i < sig.length; i++) {
     const t = sig[i]
@@ -821,32 +1083,128 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
     if (t.type === 'punct' && (t.value === ')' || t.value === '}')) depth = Math.max(0, depth - 1)
 
     if (depth === 0 && t.type === 'word') {
-      if (t.upper === 'SELECT') hasSelect = true
-      if (t.upper === 'FROM' && !fromToken) fromToken = t
-      if (t.upper === 'MEMBER' && sig[i + 1]?.type === 'bracket' && sig[i + 1].upper === '[MEASURES]') {
-        if (sig[i + 2]?.value === '.' && sig[i + 3]?.type === 'bracket') {
-          withDeclaredMeasures.add(sig[i + 3].value.slice(1, -1).replace(/\]\]/g, ']').toLowerCase())
-        }
-      }
-      if (t.upper === 'ON' && sig[i + 1]?.type === 'word') {
-        const axisTok = sig[i + 1]
-        const axisName =
-          axisTok.upper === '0'
-            ? 'COLUMNS'
-            : axisTok.upper === '1'
-              ? 'ROWS'
-              : axisTok.upper
-        if (axesSeen.has(axisName)) {
+      if (t.upper === 'DRILLTHROUGH' && sig[i + 1]?.type === 'word' && sig[i + 1].upper === 'MAXROWS') {
+        const limitTok = sig[i + 2]
+        const n = limitTok ? Number(limitTok.value) : NaN
+        if (!limitTok || limitTok.type !== 'number' || !Number.isInteger(n) || n <= 0) {
           diagnostics.push({
             severity: 'error',
-            message: `Duplicate axis binding ON ${axisName}`,
+            source: 'syntax',
+            code: 'INVALID_MAXROWS',
+            message: 'DRILLTHROUGH MAXROWS requires a positive integer row cap',
+            startLine: sig[i + 1].line,
+            startCol: sig[i + 1].col,
+            endLine: sig[i + 1].line,
+            endCol: sig[i + 1].col + sig[i + 1].value.length,
+          })
+        }
+      }
+
+      if (t.upper === 'SELECT') hasSelect = true
+      if (t.upper === 'FROM' && !fromToken) fromToken = t
+
+      // Validate WITH MEMBER / WITH SET definitions & collect declared names
+      if (t.upper === 'MEMBER' || t.upper === 'SET') {
+        const kind = t.upper
+        let cursor = i + 1
+        const nameParts: string[] = []
+        while (cursor < sig.length) {
+          const cur = sig[cursor]
+          if (cur.type === 'word' && (cur.upper === 'AS' || cur.upper === 'SELECT' || cur.upper === 'MEMBER' || cur.upper === 'SET')) {
+            break
+          }
+          if (cur.type === 'bracket' || cur.type === 'word') {
+            nameParts.push(cur.type === 'bracket' ? unquoteBracket(cur.value) : cur.value)
+          } else if (cur.value !== '.') {
+            break
+          }
+          cursor += 1
+        }
+        const asTok = sig[cursor]
+        if (!asTok || asTok.type !== 'word' || asTok.upper !== 'AS') {
+          diagnostics.push({
+            severity: 'error',
+            source: 'syntax',
+            code: 'MISSING_WITH_AS',
+            message: `Expected 'AS' after WITH ${kind} declaration`,
+            startLine: t.line,
+            startCol: t.col,
+            endLine: t.line,
+            endCol: t.col + t.value.length,
+          })
+        }
+        if (nameParts.length === 0) {
+          diagnostics.push({
+            severity: 'error',
+            source: 'syntax',
+            code: 'MISSING_WITH_NAME',
+            message: `WITH ${kind} is missing a target name`,
+            startLine: t.line,
+            startCol: t.col,
+            endLine: t.line,
+            endCol: t.col + t.value.length,
+          })
+        } else if (kind === 'MEMBER' && nameParts[0].toLowerCase() === 'measures' && nameParts[1]) {
+          const mLower = nameParts[1].toLowerCase()
+          if (withDeclaredMeasures.has(mLower)) {
+            diagnostics.push({
+              severity: 'warning',
+              source: 'syntax',
+              code: 'DUPLICATE_WITH_MEMBER',
+              message: `Duplicate WITH MEMBER '[Measures].[${nameParts[1]}]'`,
+              startLine: t.line,
+              startCol: t.col,
+              endLine: t.line,
+              endCol: t.col + t.value.length,
+            })
+          }
+          withDeclaredMeasures.add(mLower)
+        } else if (kind === 'SET') {
+          withDeclaredSets.add(nameParts[nameParts.length - 1].toLowerCase())
+        }
+      }
+
+      if (t.upper === 'ON' && sig[i + 1]) {
+        const axisTok = sig[i + 1]
+        const rawAxis = axisTok.upper
+        if (rawAxis !== 'AXIS' && !MDX_VALID_AXIS_NAMES.has(rawAxis)) {
+          diagnostics.push({
+            severity: 'error',
+            source: 'syntax',
+            code: 'INVALID_AXIS',
+            message: `Invalid axis target '${axisTok.value}' (expected COLUMNS, ROWS, PAGES, CHAPTERS, SECTIONS, or 0–4)`,
             startLine: axisTok.line,
             startCol: axisTok.col,
             endLine: axisTok.line,
             endCol: axisTok.col + axisTok.value.length,
           })
         } else {
-          axesSeen.set(axisName, axisTok)
+          const axisName =
+            rawAxis === '0'
+              ? 'COLUMNS'
+              : rawAxis === '1'
+                ? 'ROWS'
+                : rawAxis === '2'
+                  ? 'PAGES'
+                  : rawAxis === '3'
+                    ? 'CHAPTERS'
+                    : rawAxis === '4'
+                      ? 'SECTIONS'
+                      : rawAxis
+          if (axesSeen.has(axisName)) {
+            diagnostics.push({
+              severity: 'error',
+              source: 'syntax',
+              code: 'DUPLICATE_AXIS',
+              message: `Duplicate axis binding ON ${axisName}`,
+              startLine: axisTok.line,
+              startCol: axisTok.col,
+              endLine: axisTok.line,
+              endCol: axisTok.col + axisTok.value.length,
+            })
+          } else {
+            axesSeen.set(axisName, axisTok)
+          }
         }
       }
     }
@@ -855,18 +1213,37 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
   if (hasSelect && !fromToken) {
     diagnostics.push({
       severity: 'error',
+      source: 'syntax',
+      code: 'MISSING_FROM',
       message: 'SELECT query is missing a FROM [Cube] clause',
       startLine: first.line,
       startCol: first.col,
       endLine: first.line,
       endCol: first.col + first.value.length,
     })
+  } else if (fromToken) {
+    const fromIdx = sig.indexOf(fromToken)
+    const cubeTok = sig[fromIdx + 1]
+    if (!cubeTok || (cubeTok.type !== 'bracket' && cubeTok.type !== 'word')) {
+      diagnostics.push({
+        severity: 'error',
+        source: 'syntax',
+        code: 'MISSING_CUBE_AFTER_FROM',
+        message: 'FROM clause is missing a target [Cube] identifier',
+        startLine: fromToken.line,
+        startCol: fromToken.col,
+        endLine: fromToken.line,
+        endCol: fromToken.col + fromToken.value.length,
+      })
+    }
   }
 
   if (axesSeen.has('ROWS') && !axesSeen.has('COLUMNS')) {
     const rowTok = axesSeen.get('ROWS')!
     diagnostics.push({
       severity: 'error',
+      source: 'syntax',
+      code: 'ROWS_WITHOUT_COLUMNS',
       message: 'ON ROWS cannot be used without ON COLUMNS in MDX queries',
       startLine: rowTok.line,
       startCol: rowTok.col,
@@ -875,20 +1252,20 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
     })
   }
 
-  // 3. Semantic cube & measure verification when schema metadata is loaded
+  // 3. Semantic cube, measure, dimension & level verification when schema metadata is loaded
   if (cubes.length > 0 && fromToken) {
     const fromIdx = sig.indexOf(fromToken)
     const cubeTok = sig[fromIdx + 1]
     let targetCube: CubeMeta | undefined
-    if (cubeTok) {
+    if (cubeTok && (cubeTok.type === 'bracket' || cubeTok.type === 'word')) {
       const rawCubeName =
-        cubeTok.type === 'bracket'
-          ? cubeTok.value.slice(1, -1).replace(/\]\]/g, ']')
-          : cubeTok.value
+        cubeTok.type === 'bracket' ? unquoteBracket(cubeTok.value) : cubeTok.value
       targetCube = cubes.find((c) => c.name.toLowerCase() === rawCubeName.toLowerCase())
       if (!targetCube) {
         diagnostics.push({
           severity: 'warning',
+          source: 'semantic',
+          code: 'UNKNOWN_CUBE',
           message: `Cube '${rawCubeName}' is not in currently loaded schemas (${cubes.map((c) => c.name).join(', ')})`,
           startLine: cubeTok.line,
           startCol: cubeTok.col,
@@ -900,32 +1277,227 @@ export function validateMdxSyntax(mdx: string, cubes: CubeMeta[] = []): MdxDiagn
 
     if (targetCube) {
       const knownMeasures = new Set(targetCube.measures.map((m) => m.name.toLowerCase()))
-      for (let i = 0; i < sig.length - 2; i++) {
-        if (
-          sig[i].type === 'bracket' &&
-          sig[i].upper === '[MEASURES]' &&
-          sig[i + 1]?.value === '.' &&
-          sig[i + 2]?.type === 'bracket'
-        ) {
-          const mTok = sig[i + 2]
-          const measureName = mTok.value.slice(1, -1).replace(/\]\]/g, ']')
-          const lower = measureName.toLowerCase()
-          if (!knownMeasures.has(lower) && !withDeclaredMeasures.has(lower)) {
-            diagnostics.push({
-              severity: 'warning',
-              message: `Unknown measure '[Measures].[${measureName}]' on cube '${targetCube.name}'`,
-              startLine: mTok.line,
-              startCol: mTok.col,
-              endLine: mTok.line,
-              endCol: mTok.col + mTok.value.length,
-            })
-          }
+      const dimMap = new Map(targetCube.dimensions.map((d) => [d.name.toLowerCase(), d]))
+
+      // Scan bracket chains `[A].[B]...` across the statement (skipping the cube name after FROM)
+      let i = 0
+      while (i < sig.length) {
+        if (sig[i] === cubeTok) {
+          i += 1
+          continue
         }
+        if (sig[i].type === 'bracket') {
+          const chain: MdxLexToken[] = [sig[i]]
+          let j = i
+          while (j + 2 < sig.length && sig[j + 1].value === '.' && sig[j + 2].type === 'bracket') {
+            chain.push(sig[j + 2])
+            j += 2
+          }
+
+          const head = unquoteBracket(chain[0].value)
+          const headLower = head.toLowerCase()
+
+          if (headLower === 'measures') {
+            if (chain.length >= 2) {
+              const mTok = chain[1]
+              const measureName = unquoteBracket(mTok.value)
+              const mLower = measureName.toLowerCase()
+              if (
+                mLower !== 'measureslevel' &&
+                !knownMeasures.has(mLower) &&
+                !withDeclaredMeasures.has(mLower)
+              ) {
+                diagnostics.push({
+                  severity: 'warning',
+                  source: 'semantic',
+                  code: 'UNKNOWN_MEASURE',
+                  message: `Unknown measure '[Measures].[${measureName}]' on cube '${targetCube.name}'`,
+                  startLine: mTok.line,
+                  startCol: mTok.col,
+                  endLine: mTok.line,
+                  endCol: mTok.col + mTok.value.length,
+                })
+              }
+            }
+          } else if (chain.length === 1 && withDeclaredSets.has(headLower)) {
+            // Query-scoped WITH SET alias: valid
+          } else if (chain.length >= 2 || (chain.length === 1 && dimMap.size > 0 && !headLower.startsWith('all'))) {
+            const dim = dimMap.get(headLower)
+            if (!dim) {
+              // Single bracket outside FROM may be a WITH SET alias or member literal; only warn on multi-segment chains or unknown non-set roots
+              if (chain.length >= 2) {
+                diagnostics.push({
+                  severity: 'warning',
+                  source: 'semantic',
+                  code: 'UNKNOWN_DIMENSION',
+                  message: `Unknown dimension '[${head}]' on cube '${targetCube.name}'`,
+                  startLine: chain[0].line,
+                  startCol: chain[0].col,
+                  endLine: chain[0].line,
+                  endCol: chain[0].col + chain[0].value.length,
+                })
+              }
+            } else if (chain.length >= 2) {
+              const second = unquoteBracket(chain[1].value)
+              const secondLower = second.toLowerCase()
+              const hiers = dim.hierarchies ?? []
+              const matchedHier = hiers.find((h) => h.name.toLowerCase() === secondLower)
+
+              if (chain.length === 2) {
+                // Can be `[Dim].[Level]`, `[Dim].[Hierarchy]` (followed by `.Members`), or `[Dim].[All Dim]`
+                const matchesLevel = hiers.some((h) =>
+                  h.levels.some((l) => l.name.toLowerCase() === secondLower),
+                )
+                const isAllMember = secondLower.startsWith('all') || secondLower === '(all)'
+                const propWord =
+                  sig[j + 1]?.value === '.' && sig[j + 2]?.type === 'word' ? sig[j + 2].upper : null
+                const isMemberValueProp =
+                  propWord !== null && propWord !== 'MEMBERS' && propWord !== 'ALLMEMBERS'
+                if (!matchesLevel && !matchedHier && !isAllMember && !isMemberValueProp) {
+                  diagnostics.push({
+                    severity: 'warning',
+                    source: 'semantic',
+                    code: 'UNKNOWN_LEVEL',
+                    message: `Unknown level or hierarchy '[${dim.name}].[${second}]' on cube '${targetCube.name}'`,
+                    startLine: chain[1].line,
+                    startCol: chain[1].col,
+                    endLine: chain[1].line,
+                    endCol: chain[1].col + chain[1].value.length,
+                  })
+                }
+              } else if (chain.length >= 3) {
+                const third = unquoteBracket(chain[2].value)
+                const thirdLower = third.toLowerCase()
+                if (matchedHier) {
+                  const hasLvl = matchedHier.levels.some((l) => l.name.toLowerCase() === thirdLower)
+                  const isAll = thirdLower.startsWith('all') || thirdLower === '(all)'
+                  // Also allow member value lookup when 2nd segment is a level name (e.g. `[Time].[Year].[2025]`)
+                  const secondIsLevel = matchedHier.levels.some(
+                    (l) => l.name.toLowerCase() === secondLower,
+                  )
+                  if (!hasLvl && !isAll && !secondIsLevel) {
+                    diagnostics.push({
+                      severity: 'warning',
+                      source: 'semantic',
+                      code: 'UNKNOWN_HIERARCHY_LEVEL',
+                      message: `Unknown level '[${third}]' in hierarchy '[${dim.name}].[${matchedHier.name}]'`,
+                      startLine: chain[2].line,
+                      startCol: chain[2].col,
+                      endLine: chain[2].line,
+                      endCol: chain[2].col + chain[2].value.length,
+                    })
+                  }
+                }
+              }
+            }
+          }
+
+          i = j + 1
+          continue
+        }
+        i += 1
       }
     }
   }
 
   return diagnostics
+}
+
+/**
+ * Parse backend XMLA / MDX execution error strings into editor diagnostics so
+ * runtime parser/governor errors highlight directly in Monaco and the console.
+ */
+export function parseServerMdxErrors(errorText: string | null | undefined, mdx: string): MdxDiagnostic[] {
+  const msg = (errorText ?? '').trim()
+  if (!msg || !mdx.trim()) return []
+
+  const lines = mdx.split(/\r?\n/)
+  const clampLine = (n: number) => Math.max(1, Math.min(lines.length, n))
+  const clampCol = (ln: number, c: number) => {
+    const lineLen = (lines[ln - 1] ?? '').length
+    return Math.max(1, Math.min(lineLen + 1, c))
+  }
+
+  // 1. Explicit `line X, col(umn) Y` or `line X:Y` or `@ X:Y`
+  const lineColMatch =
+    msg.match(/\bline\s+(\d+)\s*[,:\s]\s*(?:col(?:umn)?\s*)?(\d+)/i) ||
+    msg.match(/@\s*(\d+):(\d+)/)
+  if (lineColMatch) {
+    const ln = clampLine(Number(lineColMatch[1]))
+    const col = clampCol(ln, Number(lineColMatch[2]))
+    const lineLen = Math.max(col + 1, (lines[ln - 1] ?? '').length + 1)
+    return [
+      {
+        severity: 'error',
+        source: 'server',
+        code: 'SERVER_MDX_ERROR',
+        message: msg,
+        startLine: ln,
+        startCol: col,
+        endLine: ln,
+        endCol: Math.min(lineLen, col + 16),
+      },
+    ]
+  }
+
+  // 2. Explicit `line X` without column
+  const lineOnlyMatch = msg.match(/\bline\s+(\d+)\b/i)
+  if (lineOnlyMatch) {
+    const ln = clampLine(Number(lineOnlyMatch[1]))
+    const text = lines[ln - 1] ?? ''
+    const firstNonSpace = Math.max(1, text.search(/\S/) + 1)
+    return [
+      {
+        severity: 'error',
+        source: 'server',
+        code: 'SERVER_MDX_ERROR',
+        message: msg,
+        startLine: ln,
+        startCol: firstNonSpace,
+        endLine: ln,
+        endCol: Math.max(firstNonSpace + 1, text.length + 1),
+      },
+    ]
+  }
+
+  // 3. Locate quoted/bracketed identifier mentioned in error message inside the MDX text
+  const refMatches = Array.from(msg.matchAll(/\[[^\]]+\](?:\.\[[^\]]+\])*|'([^']+)'|"([^"]+)"/g))
+  for (const m of refMatches) {
+    const needle = m[1] || m[2] || m[0]
+    if (!needle || needle.length < 2) continue
+    for (let idx = 0; idx < lines.length; idx++) {
+      const pos = lines[idx].toLowerCase().indexOf(needle.toLowerCase())
+      if (pos !== -1) {
+        return [
+          {
+            severity: 'error',
+            source: 'server',
+            code: 'SERVER_MDX_ERROR',
+            message: msg,
+            startLine: idx + 1,
+            startCol: pos + 1,
+            endLine: idx + 1,
+            endCol: pos + 1 + needle.length,
+          },
+        ]
+      }
+    }
+  }
+
+  // Fallback: attach to line 1 of statement
+  const firstLineLen = Math.max(2, (lines[0] ?? '').length + 1)
+  return [
+    {
+      severity: 'error',
+      source: 'server',
+      code: 'SERVER_MDX_ERROR',
+      message: msg,
+      startLine: 1,
+      startCol: 1,
+      endLine: 1,
+      endCol: firstLineLen,
+    },
+  ]
 }
 
 /**
@@ -1026,7 +1598,7 @@ let cubesProvider: () => CubeMeta[] = () => []
 
 /**
  * Register the `mdx` Monarch grammar, bracket configuration, semantic themes,
- * autocompletion, and hover tooltips once per Monaco runtime.
+ * contextual autocompletion, and hover tooltips once per Monaco runtime.
  */
 export function registerMdxLanguage(
   monacoApi: typeof import('monaco-editor/editor/editor.api'),
@@ -1041,10 +1613,15 @@ export function registerMdxLanguage(
     base: 'vs',
     inherit: true,
     rules: [
+      { token: 'keyword.clause', foreground: '1D4ED8', fontStyle: 'bold' },
+      { token: 'keyword.axis', foreground: '4338CA', fontStyle: 'bold' },
+      { token: 'keyword.operator', foreground: '6D28D9', fontStyle: 'bold' },
       { token: 'keyword', foreground: '1D4ED8', fontStyle: 'bold' },
       { token: 'predefined', foreground: '0F766E', fontStyle: 'bold' },
+      { token: 'variable.other.measure', foreground: '9A3412', fontStyle: 'bold' },
       { token: 'type.identifier', foreground: '7C2D12' },
       { token: 'attribute.name', foreground: '0369A1' },
+      { token: 'number.float', foreground: 'B45309' },
       { token: 'number', foreground: 'B45309' },
       { token: 'string', foreground: '15803D' },
       { token: 'comment', foreground: '64748B', fontStyle: 'italic' },
@@ -1057,10 +1634,15 @@ export function registerMdxLanguage(
     base: 'vs-dark',
     inherit: true,
     rules: [
+      { token: 'keyword.clause', foreground: '60A5FA', fontStyle: 'bold' },
+      { token: 'keyword.axis', foreground: '818CF8', fontStyle: 'bold' },
+      { token: 'keyword.operator', foreground: 'C084FC', fontStyle: 'bold' },
       { token: 'keyword', foreground: '60A5FA', fontStyle: 'bold' },
       { token: 'predefined', foreground: '2DD4BF', fontStyle: 'bold' },
+      { token: 'variable.other.measure', foreground: 'FB923C', fontStyle: 'bold' },
       { token: 'type.identifier', foreground: 'FDBA74' },
       { token: 'attribute.name', foreground: '38BDF8' },
+      { token: 'number.float', foreground: 'FCD34D' },
       { token: 'number', foreground: 'FCD34D' },
       { token: 'string', foreground: '4ADE80' },
       { token: 'comment', foreground: '94A3B8', fontStyle: 'italic' },
@@ -1099,7 +1681,9 @@ export function registerMdxLanguage(
 
   monacoApi.languages?.setMonarchTokensProvider?.('mdx', {
     ignoreCase: true,
-    keywords: [...MDX_KEYWORDS],
+    clauseKeywords: [...MDX_CLAUSE_KEYWORDS],
+    axisKeywords: [...MDX_AXIS_KEYWORDS],
+    operatorKeywords: [...MDX_OPERATOR_KEYWORDS],
     functions: MDX_FUNCTIONS.map((f) => f.name.toUpperCase()),
     properties: MDX_MEMBER_PROPERTIES.map((p) => p.toUpperCase()),
     tokenizer: {
@@ -1107,23 +1691,28 @@ export function registerMdxLanguage(
         [/--.*$/, 'comment'],
         [/\/\/.*$/, 'comment'],
         [/\/\*/, 'comment', '@comment'],
+        [/\[Measures\]\s*\.\s*\[(?:[^\]]|\]\])*\]/, 'variable.other.measure'],
+        [/\[Measures\]/, 'variable.other.measure'],
         [/\[(?:[^\]]|\]\])*\]/, 'type.identifier'],
         [/'([^']|'')*'/, 'string'],
         [/"([^"]|"")*"/, 'string'],
-        [/\d+(\.\d+)?/, 'number'],
+        [/\d+\.\d+(?:[eE][+-]?\d+)?/, 'number.float'],
+        [/\d+(?:[eE][+-]?\d+)?/, 'number'],
         [/\.[a-zA-Z_][\w]*/, 'attribute.name'],
         [
           /[a-zA-Z_][\w]*/,
           {
             cases: {
-              '@keywords': 'keyword',
+              '@clauseKeywords': 'keyword.clause',
+              '@axisKeywords': 'keyword.axis',
+              '@operatorKeywords': 'keyword.operator',
               '@functions': 'predefined',
               '@default': 'identifier',
             },
           },
         ],
         [/[{}()]/, '@brackets'],
-        [/[<>]=?|<>|[=+\-*/,]/, 'operator'],
+        [/<>|[<>]=?|:=|::|[=+\-*/,.:]/, 'operator'],
       ],
       comment: [
         [/[^/*]+/, 'comment'],
@@ -1152,7 +1741,7 @@ export function registerMdxLanguage(
         endColumn: position.column,
       }
 
-      const specs = buildSemanticCompletionItems(cubesProvider())
+      const specs = buildContextualCompletionItems(cubesProvider(), linePrefix)
       const suggestions = specs.map((spec) => {
         const isBracketed = spec.insertText.startsWith('[')
         const kind =

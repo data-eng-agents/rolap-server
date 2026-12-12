@@ -1,6 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { statusTone, type ServerStatus } from './serverStatus.ts'
+import {
+  formatCheckedTime,
+  statusTone,
+  summarizeHeaderServerStatus,
+  type ServerStatus,
+} from './serverStatus.ts'
 
 /**
  * The status bar's severity decision, kept here so a component change and a
@@ -53,4 +58,44 @@ test('an unconfigured profile is neutral rather than broken', () => {
 test('an unknown state never renders as success', () => {
   // A future state must fail closed rather than look healthy.
   assert.notEqual(statusTone(undefined as unknown as ServerStatus['state']), 'ok')
+})
+
+test('summarizeHeaderServerStatus formats live connected, offline, degraded, and browser preview states', () => {
+  const connected = summarizeHeaderServerStatus(verdict('connected'), {
+    version: '0.1.0',
+    backend: 'ClickHouse',
+    cube_count: 3,
+    active_queries: 1,
+  })
+  assert.equal(connected.tone, 'ok')
+  assert.equal(connected.stateLabel, 'Online')
+  assert.equal(connected.detailLabel, 'ClickHouse · v0.1.0')
+  assert.match(connected.ariaLabel, /Main OLAP server: Online/)
+
+  const failed = summarizeHeaderServerStatus(verdict('failed'))
+  assert.equal(failed.tone, 'error')
+  assert.equal(failed.stateLabel, 'Offline')
+
+  const degraded = summarizeHeaderServerStatus(verdict('degraded'))
+  assert.equal(degraded.tone, 'warn')
+  assert.equal(degraded.stateLabel, 'Degraded')
+
+  const preview = summarizeHeaderServerStatus({
+    ...verdict('unconfigured'),
+    profile: 'browser',
+    version: '',
+    label: 'browser preview · desktop IPC unavailable',
+  })
+  assert.equal(preview.tone, 'idle')
+  assert.equal(preview.stateLabel, 'Preview')
+  assert.equal(preview.detailLabel, 'Desktop IPC inactive')
+
+  const checking = summarizeHeaderServerStatus(null, null, true)
+  assert.equal(checking.stateLabel, 'Checking')
+})
+
+test('formatCheckedTime formats timestamps cleanly and handles empty input', () => {
+  assert.equal(formatCheckedTime(0), '—')
+  assert.equal(formatCheckedTime(null), '—')
+  assert.match(formatCheckedTime(1734000000), /^\d{2}:\d{2}:\d{2}$/)
 })

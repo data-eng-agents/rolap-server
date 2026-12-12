@@ -15,10 +15,10 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { invoke, isTauriRuntime } from '@/lib/tauri'
-import type { ServerStatus } from '@/lib/serverStatus'
+import type { BackendServerInfo, ServerStatus } from '@/lib/serverStatus'
 
-export type { ServerStatus, ServerFault } from '@/lib/serverStatus'
-export { statusTone } from '@/lib/serverStatus'
+export type { BackendServerInfo, ServerStatus, ServerFault } from '@/lib/serverStatus'
+export { formatCheckedTime, statusTone, summarizeHeaderServerStatus } from '@/lib/serverStatus'
 
 function browserPreviewStatus(): ServerStatus {
   return {
@@ -36,6 +36,7 @@ function browserPreviewStatus(): ServerStatus {
 
 export const useServerStatusStore = defineStore('serverStatus', () => {
   const status = ref<ServerStatus | null>(null)
+  const liveInfo = ref<BackendServerInfo | null>(null)
   const loading = ref(false)
   let inflight: Promise<ServerStatus> | null = null
 
@@ -46,19 +47,39 @@ export const useServerStatusStore = defineStore('serverStatus', () => {
     return await refresh()
   }
 
+  async function fetchLiveInfo() {
+    if (!isTauriRuntime()) return null
+    if (status.value && status.value.state !== 'connected' && status.value.state !== 'degraded') {
+      liveInfo.value = null
+      return null
+    }
+    try {
+      const info = await invoke<BackendServerInfo>('get_server_info')
+      liveInfo.value = info
+      return info
+    } catch {
+      return null
+    }
+  }
+
   async function refresh() {
     if (inflight) return await inflight
     if (!isTauriRuntime()) {
       status.value = browserPreviewStatus()
+      liveInfo.value = null
       return status.value
     }
     loading.value = true
     inflight = (async () => {
       try {
         status.value = await invoke<ServerStatus>('server_status', { refresh: true })
+        if (status.value.state === 'failed' || status.value.state === 'unconfigured') {
+          liveInfo.value = null
+        }
         return status.value
       } catch (err) {
         const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
+        liveInfo.value = null
         status.value = {
           state: 'failed',
           profile: 'default',
@@ -83,5 +104,5 @@ export const useServerStatusStore = defineStore('serverStatus', () => {
     return await inflight
   }
 
-  return { status, loading, ensure, refresh }
+  return { status, liveInfo, loading, ensure, refresh, fetchLiveInfo }
 })

@@ -345,6 +345,8 @@ pub struct ControlState {
     pub auth: AuthConfig,
     /// Commercial entitlement store with persistent 14-day trial anti-reuse lock (ADR-0025).
     pub license: LicenseStore,
+    /// Arrow Flight SQL stream latency & throughput telemetry store.
+    pub flight: Arc<rolap_flight::FlightMetrics>,
 }
 
 /// Build the authenticated control router.
@@ -390,6 +392,8 @@ pub fn router(state: ControlState) -> Router {
         .route("/license/activate", post(activate_license))
         .route("/license/trial", post(start_license_trial))
         .route("/license/deactivate", post(deactivate_license))
+        .route("/flight/diagnostics", get(flight_diagnostics))
+        .route("/flight/probe", post(flight_probe))
         .route("/mcp", post(mcp_rpc))
         .with_state(state)
 }
@@ -681,6 +685,7 @@ pub const CAPABILITIES: &[&str] = &[
     "mcp.tools",
     "pgwire.sql",
     "flight.sql",
+    "flight.diagnostics",
     "auth.oidc",
     "xmla.tabular",
     "license.manage",
@@ -4513,6 +4518,85 @@ async fn deactivate_license(
     }
 }
 
+/// `GET /flight/diagnostics` — Arrow Flight SQL listener, percentile latency, stage breakdown & stream history.
+async fn flight_diagnostics(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    if let Err(r) = gate_state(&state, &headers) {
+        return *r;
+    }
+    Json(state.flight.snapshot()).into_response()
+}
+
+/// `POST /flight/probe` — Execute an instrumented DirectQuery Arrow IPC stream probe and return fresh diagnostics.
+async fn flight_probe(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    principal_ext: Option<axum::Extension<UserPrincipal>>,
+    body: String,
+) -> Response {
+    let principal = match gate_principal(&state, &headers, principal_ext) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let parsed: Value = if body.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => return bad_request(format!("malformed request body: {e}")),
+        }
+    };
+    let sql = parsed
+        .get("sql")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let catalog = parsed
+        .get("catalog")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cube = parsed
+        .get("cube")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let sample = rolap_flight::run_flight_probe(
+        &state.app,
+        &state.flight,
+        sql,
+        catalog,
+        cube,
+        &principal,
+    )
+    .await;
+
+    let ev_status = if sample.status == "ok" {
+        EventStatus::Ok
+    } else {
+        EventStatus::Error
+    };
+    state
+        .dispatcher
+        .dispatch_and_persist(
+            SystemEvent::new(EventType::PgWireQueryExecuted, ev_status)
+                .actor(format!("flight_probe:{}", principal.username))
+                .target(format!("{}.{}", sample.catalog, sample.cube))
+                .detail(format!(
+                    "protocol=flight_sql_probe status={} total_ms={} ipc_bytes={} rows={}",
+                    sample.status, sample.total_ms, sample.ipc_bytes, sample.rows
+                )),
+        )
+        .await;
+
+    Json(json!({
+        "ok": sample.status == "ok",
+        "sample": sample,
+        "diagnostics": state.flight.snapshot(),
+    }))
+    .into_response()
+}
+
 /// A 400 whose body names the problem.
 fn bad_request(message: String) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
@@ -4794,6 +4878,7 @@ mod tests {
                 "mcp.tools",
                 "pgwire.sql",
                 "flight.sql",
+                "flight.diagnostics",
                 "auth.oidc",
                 "xmla.tabular",
                 "license.manage",
@@ -5004,6 +5089,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
         let app_router = router(state);
 
@@ -5058,6 +5144,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
         let admin = UserPrincipal::admin("test");
 
@@ -5181,6 +5268,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
 
         let body = json!({
@@ -5234,6 +5322,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
 
         let payload = json!({
@@ -5349,6 +5438,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
 
         let body = json!({
@@ -5517,6 +5607,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth,
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
         let app_router = router(state);
 
@@ -5611,6 +5702,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth: AuthConfig::default(),
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
 
         let resp = execute_explain_mdx(
@@ -5679,6 +5771,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth,
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
         let app_router = router(state);
 
@@ -5897,6 +5990,7 @@ mod tests {
             shared_reports: SharedReportStore::default(),
             auth,
             license: LicenseStore::default(),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
         let app_router = router(state);
 
@@ -6035,6 +6129,7 @@ mod tests {
                 rolap_license::LicenseEvaluation::default(),
                 turso,
             ),
+            flight: Arc::new(rolap_flight::FlightMetrics::default()),
         };
         let app_router = router(state);
 
@@ -6214,6 +6309,106 @@ mod tests {
         assert_eq!(viewer_ds.status(), StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flight_diagnostics_and_probe_endpoints_require_auth_and_record_latency() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("examples")
+            .join("foodmart_cube.yaml");
+        let model = crate::pipeline::load_model_from(&schema_path).unwrap();
+        let conn: Arc<dyn rolap_connector::DatabaseConnector + Send + Sync> =
+            Arc::new(StubConnector("clickhouse"));
+        let audit = Arc::new(CentralAuditManager::noop());
+        let dispatcher = EventDispatcher::new(audit.clone());
+        let app = AppState::new(Arc::new(model), conn).with_query_log(audit.clone());
+        let auth = AuthConfig {
+            users: vec![crate::auth::AuthUser {
+                principal: UserPrincipal::admin("test"),
+                secret: crate::auth::StoredSecret::Plain("test".to_string()),
+            }],
+            jwt_hs256_secret: None,
+            ..Default::default()
+        };
+        let flight = Arc::new(rolap_flight::FlightMetrics::new(
+            Some("127.0.0.1:8815".to_string()),
+            false,
+            true,
+        ));
+        flight.set_listener_active(true);
+
+        let state = ControlState {
+            catalog: catalog_for(&app),
+            app,
+            log_dir: std::env::temp_dir(),
+            audit,
+            dispatcher,
+            cache: Arc::new(CacheManager::default()),
+            shared_reports: SharedReportStore::default(),
+            auth,
+            license: LicenseStore::default(),
+            flight,
+        };
+        let app_router = router(state);
+
+        let unauth = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/flight/diagnostics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let probe_resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/flight/probe")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "sql": "SELECT 1" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_resp.status(), StatusCode::OK);
+        let probe_bytes = probe_resp.into_body().collect().await.unwrap().to_bytes();
+        let probe_json: Value = serde_json::from_slice(&probe_bytes).unwrap();
+        assert_eq!(probe_json["ok"], true);
+        assert!(probe_json["sample"]["ipc_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(probe_json["diagnostics"]["total_streams"], 1);
+
+        let diag_resp = app_router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/flight/diagnostics")
+                    .header(header::AUTHORIZATION, "Basic dGVzdDp0ZXN0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diag_resp.status(), StatusCode::OK);
+        let diag_bytes = diag_resp.into_body().collect().await.unwrap().to_bytes();
+        let diag_json: Value = serde_json::from_slice(&diag_bytes).unwrap();
+        assert_eq!(diag_json["listener_active"], true);
+        assert_eq!(diag_json["endpoint_uri"], "grpc://127.0.0.1:8815");
+        assert_eq!(diag_json["recent_streams"].as_array().unwrap().len(), 1);
     }
 }
 

@@ -132,6 +132,8 @@ pub fn run() {
             commands::audit::activate_license_key,
             commands::audit::start_trial_license,
             commands::audit::deactivate_license,
+            commands::audit::get_flight_diagnostics,
+            commands::audit::run_flight_stream_probe,
             commands::server_logs::list_server_log_files,
             commands::server_logs::read_server_logs,
         ])

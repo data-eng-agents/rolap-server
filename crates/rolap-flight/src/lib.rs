@@ -7,10 +7,12 @@
 //! into `rolap-ir` + `QueryRunner`, enforcing `ADR-0001` row-level security,
 //! `rolap-governor` guardrails, and `query_log` auditing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use arrow::array::{BooleanArray, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -26,6 +28,7 @@ use arrow_flight::sql::{
 use arrow_flight::{
     FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, Ticket,
 };
+use chrono::Utc;
 use futures_util::{stream, Stream, StreamExt};
 use prost::bytes::Bytes;
 use prost::Message;
@@ -37,6 +40,7 @@ use rolap_semantic::rbac::UserPrincipal;
 use rolap_xmla::execute::{self, ExecuteError};
 use rolap_xmla::routes::AppState;
 use rolap_xmla::runner::{QueryRequest, QueryRunner};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
@@ -45,6 +49,298 @@ use uuid::Uuid;
 
 const MAX_SESSION_TOKENS: usize = 4096;
 const MAX_STATEMENT_HANDLES: usize = 4096;
+const MAX_RECENT_SAMPLES: usize = 128;
+
+/// Single instrumented Arrow Flight SQL stream / operation timing sample.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlightStreamSample {
+    pub id: String,
+    pub operation: String,
+    pub protocol: String,
+    pub request_id: Option<String>,
+    pub actor: String,
+    pub catalog: String,
+    pub cube: String,
+    pub sql_preview: String,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub started_at: String,
+    pub auth_ms: f64,
+    pub plan_ms: f64,
+    pub exec_ms: f64,
+    pub encode_ms: f64,
+    pub ttfb_ms: f64,
+    pub total_ms: f64,
+    pub rows: usize,
+    pub batches: usize,
+    pub ipc_bytes: u64,
+    pub throughput_mb_s: f64,
+}
+
+/// Average per-stage durations across recorded streams.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlightStageAverages {
+    pub auth_ms: f64,
+    pub plan_ms: f64,
+    pub exec_ms: f64,
+    pub encode_ms: f64,
+}
+
+/// Aggregated Arrow Flight SQL telemetry snapshot served over `/flight/diagnostics`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlightDiagnosticsSnapshot {
+    pub enabled: bool,
+    pub listener_active: bool,
+    pub bind: Option<String>,
+    pub endpoint_uri: Option<String>,
+    pub tls_enabled: bool,
+    pub active_sessions: usize,
+    pub statement_handles: usize,
+    pub total_streams: u64,
+    pub error_streams: u64,
+    pub total_handshakes: u64,
+    pub total_rows: u64,
+    pub total_ipc_bytes: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub avg_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+    pub avg_ttfb_ms: f64,
+    pub avg_throughput_mb_s: f64,
+    pub stage_averages: FlightStageAverages,
+    pub recent_streams: Vec<FlightStreamSample>,
+}
+
+/// Thread-safe Arrow Flight SQL stream latency & throughput telemetry store.
+#[derive(Debug)]
+pub struct FlightMetrics {
+    enabled: AtomicBool,
+    listener_active: AtomicBool,
+    tls_enabled: AtomicBool,
+    bind: RwLock<Option<String>>,
+    active_sessions: AtomicUsize,
+    statement_handles: AtomicUsize,
+    total_streams: AtomicU64,
+    error_streams: AtomicU64,
+    total_handshakes: AtomicU64,
+    total_rows: AtomicU64,
+    total_ipc_bytes: AtomicU64,
+    recent: RwLock<VecDeque<FlightStreamSample>>,
+}
+
+impl Default for FlightMetrics {
+    fn default() -> Self {
+        Self::new(None, false, false)
+    }
+}
+
+impl FlightMetrics {
+    pub fn new(bind: Option<String>, tls_enabled: bool, enabled: bool) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            listener_active: AtomicBool::new(false),
+            tls_enabled: AtomicBool::new(tls_enabled),
+            bind: RwLock::new(bind),
+            active_sessions: AtomicUsize::new(0),
+            statement_handles: AtomicUsize::new(0),
+            total_streams: AtomicU64::new(0),
+            error_streams: AtomicU64::new(0),
+            total_handshakes: AtomicU64::new(0),
+            total_rows: AtomicU64::new(0),
+            total_ipc_bytes: AtomicU64::new(0),
+            recent: RwLock::new(VecDeque::with_capacity(MAX_RECENT_SAMPLES)),
+        }
+    }
+
+    pub fn set_listener_active(&self, active: bool) {
+        self.listener_active.store(active, Ordering::Relaxed);
+        if active {
+            self.enabled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_bind(&self, bind: Option<String>, tls_enabled: bool) {
+        self.tls_enabled.store(tls_enabled, Ordering::Relaxed);
+        self.enabled.store(bind.is_some(), Ordering::Relaxed);
+        let mut guard = self.bind.write().unwrap_or_else(|p| p.into_inner());
+        *guard = bind;
+    }
+
+    pub fn set_session_count(&self, count: usize) {
+        self.active_sessions.store(count, Ordering::Relaxed);
+    }
+
+    pub fn set_handle_count(&self, count: usize) {
+        self.statement_handles.store(count, Ordering::Relaxed);
+    }
+
+    pub fn record_handshake(&self) {
+        self.total_handshakes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_sample(&self, sample: FlightStreamSample) {
+        self.total_streams.fetch_add(1, Ordering::Relaxed);
+        if sample.status != "ok" {
+            self.error_streams.fetch_add(1, Ordering::Relaxed);
+        }
+        self.total_rows
+            .fetch_add(sample.rows as u64, Ordering::Relaxed);
+        self.total_ipc_bytes
+            .fetch_add(sample.ipc_bytes, Ordering::Relaxed);
+        let mut guard = self.recent.write().unwrap_or_else(|p| p.into_inner());
+        guard.push_front(sample);
+        while guard.len() > MAX_RECENT_SAMPLES {
+            guard.pop_back();
+        }
+    }
+
+    pub fn snapshot(&self) -> FlightDiagnosticsSnapshot {
+        let bind = self.bind.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let tls_enabled = self.tls_enabled.load(Ordering::Relaxed);
+        let endpoint_uri = bind.as_ref().map(|addr| {
+            let scheme = if tls_enabled { "grpc+tls" } else { "grpc" };
+            format!("{scheme}://{addr}")
+        });
+        let recent_streams: Vec<FlightStreamSample> = self
+            .recent
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+
+        let metric_pool: Vec<&FlightStreamSample> = {
+            let ok_only: Vec<&FlightStreamSample> =
+                recent_streams.iter().filter(|s| s.status == "ok").collect();
+            if ok_only.is_empty() {
+                recent_streams.iter().collect()
+            } else {
+                ok_only
+            }
+        };
+
+        let mut totals: Vec<f64> = metric_pool
+            .iter()
+            .map(|s| s.total_ms.max(0.0))
+            .collect();
+        totals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+        let n = totals.len();
+        let (p50_ms, p95_ms, p99_ms, avg_ms, min_ms, max_ms) = if n == 0 {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        } else {
+            let sum: f64 = totals.iter().sum();
+            (
+                percentile_nearest(&totals, 50.0),
+                percentile_nearest(&totals, 95.0),
+                percentile_nearest(&totals, 99.0),
+                round3(sum / n as f64),
+                round3(totals[0]),
+                round3(totals[n - 1]),
+            )
+        };
+
+        let (avg_ttfb_ms, avg_throughput_mb_s, stage_averages) = if metric_pool.is_empty() {
+            (0.0, 0.0, FlightStageAverages::default())
+        } else {
+            let len = metric_pool.len() as f64;
+            let ttfb_sum: f64 = metric_pool.iter().map(|s| s.ttfb_ms).sum();
+            let tp_items: Vec<f64> = metric_pool
+                .iter()
+                .filter(|s| s.throughput_mb_s > 0.0)
+                .map(|s| s.throughput_mb_s)
+                .collect();
+            let tp_avg = if tp_items.is_empty() {
+                0.0
+            } else {
+                round3(tp_items.iter().sum::<f64>() / tp_items.len() as f64)
+            };
+            let auth_sum: f64 = metric_pool.iter().map(|s| s.auth_ms).sum();
+            let plan_sum: f64 = metric_pool.iter().map(|s| s.plan_ms).sum();
+            let exec_sum: f64 = metric_pool.iter().map(|s| s.exec_ms).sum();
+            let enc_sum: f64 = metric_pool.iter().map(|s| s.encode_ms).sum();
+            (
+                round3(ttfb_sum / len),
+                tp_avg,
+                FlightStageAverages {
+                    auth_ms: round3(auth_sum / len),
+                    plan_ms: round3(plan_sum / len),
+                    exec_ms: round3(exec_sum / len),
+                    encode_ms: round3(enc_sum / len),
+                },
+            )
+        };
+
+        FlightDiagnosticsSnapshot {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            listener_active: self.listener_active.load(Ordering::Relaxed),
+            bind,
+            endpoint_uri,
+            tls_enabled,
+            active_sessions: self.active_sessions.load(Ordering::Relaxed),
+            statement_handles: self.statement_handles.load(Ordering::Relaxed),
+            total_streams: self.total_streams.load(Ordering::Relaxed),
+            error_streams: self.error_streams.load(Ordering::Relaxed),
+            total_handshakes: self.total_handshakes.load(Ordering::Relaxed),
+            total_rows: self.total_rows.load(Ordering::Relaxed),
+            total_ipc_bytes: self.total_ipc_bytes.load(Ordering::Relaxed),
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            avg_ms,
+            min_ms,
+            max_ms,
+            avg_ttfb_ms,
+            avg_throughput_mb_s,
+            stage_averages,
+            recent_streams,
+        }
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    (v * 1000.0).round() / 1000.0
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    round3(started.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn calc_throughput_mb_s(bytes: u64, total_ms: f64) -> f64 {
+    if bytes == 0 || total_ms <= 0.0 {
+        return 0.0;
+    }
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    let secs = (total_ms / 1000.0).max(0.000_05);
+    round3(mib / secs)
+}
+
+fn percentile_nearest(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((pct / 100.0) * (sorted.len() as f64))
+        .ceil()
+        .saturating_sub(1.0)
+        .min((sorted.len() - 1) as f64) as usize;
+    round3(sorted[idx])
+}
+
+fn sql_preview_text(sql: &str) -> String {
+    let compact: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() > 160 {
+        let mut s: String = compact.chars().take(157).collect();
+        s.push_str("...");
+        s
+    } else {
+        compact
+    }
+}
 
 /// Transport-neutral authentication hook implemented by `rolap-server`
 /// (supports `ROLAP_USERS_JSON` / `[[users]]` Basic credentials + OIDC/HS256 JWTs).
@@ -61,6 +357,7 @@ pub struct RolapFlightSqlService {
     dispatcher: Option<Arc<EventDispatcher>>,
     sessions: Arc<RwLock<HashMap<String, UserPrincipal>>>,
     handles: Arc<RwLock<HashMap<String, String>>>,
+    metrics: Arc<FlightMetrics>,
 }
 
 impl RolapFlightSqlService {
@@ -69,13 +366,27 @@ impl RolapFlightSqlService {
         auth: Arc<dyn FlightAuthenticator>,
         dispatcher: Option<Arc<EventDispatcher>>,
     ) -> Self {
+        Self::with_metrics(app, auth, dispatcher, Arc::new(FlightMetrics::default()))
+    }
+
+    pub fn with_metrics(
+        app: AppState,
+        auth: Arc<dyn FlightAuthenticator>,
+        dispatcher: Option<Arc<EventDispatcher>>,
+        metrics: Arc<FlightMetrics>,
+    ) -> Self {
         Self {
             app,
             auth,
             dispatcher,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             handles: Arc::new(RwLock::new(HashMap::new())),
+            metrics,
         }
+    }
+
+    pub fn metrics(&self) -> Arc<FlightMetrics> {
+        self.metrics.clone()
     }
 
     pub fn into_flight_server(self) -> FlightServiceServer<Self> {
@@ -84,25 +395,33 @@ impl RolapFlightSqlService {
 
     fn issue_session_token(&self, principal: UserPrincipal) -> String {
         let token = format!("rfs_{}", Uuid::new_v4().simple());
-        let mut guard = self.sessions.write().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= MAX_SESSION_TOKENS {
-            if let Some(oldest_key) = guard.keys().next().cloned() {
-                guard.remove(&oldest_key);
+        let len = {
+            let mut guard = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+            if guard.len() >= MAX_SESSION_TOKENS {
+                if let Some(oldest_key) = guard.keys().next().cloned() {
+                    guard.remove(&oldest_key);
+                }
             }
-        }
-        guard.insert(token.clone(), principal);
+            guard.insert(token.clone(), principal);
+            guard.len()
+        };
+        self.metrics.set_session_count(len);
         token
     }
 
     fn store_statement_handle(&self, sql: &str) -> String {
         let handle = format!("stmt_{}", Uuid::new_v4().simple());
-        let mut guard = self.handles.write().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= MAX_STATEMENT_HANDLES {
-            if let Some(oldest_key) = guard.keys().next().cloned() {
-                guard.remove(&oldest_key);
+        let len = {
+            let mut guard = self.handles.write().unwrap_or_else(|p| p.into_inner());
+            if guard.len() >= MAX_STATEMENT_HANDLES {
+                if let Some(oldest_key) = guard.keys().next().cloned() {
+                    guard.remove(&oldest_key);
+                }
             }
-        }
-        guard.insert(handle.clone(), sql.to_string());
+            guard.insert(handle.clone(), sql.to_string());
+            guard.len()
+        };
+        self.metrics.set_handle_count(len);
         handle
     }
 
@@ -225,18 +544,444 @@ pub async fn serve(
     dispatcher: Option<Arc<EventDispatcher>>,
     tls_pem: Option<(Vec<u8>, Vec<u8>)>,
 ) -> anyhow::Result<()> {
-    let service = RolapFlightSqlService::new(app, auth, dispatcher);
+    let metrics = Arc::new(FlightMetrics::new(
+        Some(addr.to_string()),
+        tls_pem.is_some(),
+        true,
+    ));
+    serve_with_metrics(addr, app, auth, dispatcher, tls_pem, metrics).await
+}
+
+/// Start an Arrow Flight SQL DirectQuery gRPC server publishing live telemetry into `metrics`.
+pub async fn serve_with_metrics(
+    addr: SocketAddr,
+    app: AppState,
+    auth: Arc<dyn FlightAuthenticator>,
+    dispatcher: Option<Arc<EventDispatcher>>,
+    tls_pem: Option<(Vec<u8>, Vec<u8>)>,
+    metrics: Arc<FlightMetrics>,
+) -> anyhow::Result<()> {
+    metrics.set_bind(Some(addr.to_string()), tls_pem.is_some());
+    metrics.set_listener_active(true);
+    let service = RolapFlightSqlService::with_metrics(app, auth, dispatcher, metrics.clone());
     let mut builder = Server::builder();
     if let Some((cert, key)) = tls_pem {
         let tls = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
         builder = builder.tls_config(tls)?;
     }
     tracing::info!(target: "flight", bind = %addr, "Arrow Flight SQL DirectQuery server listening");
-    builder
+    let res = builder
         .add_service(FlightServiceServer::new(service))
         .serve(addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("Arrow Flight SQL server stopped: {e}"))
+        .await;
+    metrics.set_listener_active(false);
+    res.map_err(|e| anyhow::anyhow!("Arrow Flight SQL server stopped: {e}"))
+}
+
+/// Build a default read-only DirectQuery probe SQL statement targeting the first cube.
+pub fn default_probe_sql(app: &AppState, catalog: Option<&str>, cube_hint: Option<&str>) -> String {
+    let resolved_cat = catalog
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| app.primary_catalog_name());
+    if let Some(model) = app.model_for_catalog(Some(&resolved_cat)) {
+        let target_cube = cube_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| model.cubes().iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+            .or_else(|| model.cubes().first());
+        if let Some(cube) = target_cube {
+            let dim_col = cube
+                .dimensions
+                .first()
+                .and_then(|d| d.hierarchies.first())
+                .and_then(|h| h.levels.first())
+                .map(|l| l.name.clone());
+            let measure_col = cube.measures.first().map(|m| m.name.clone());
+            match (dim_col, measure_col) {
+                (Some(dim), Some(meas)) => {
+                    return format!(
+                        "SELECT \"{dim}\", \"{meas}\" FROM \"{}\" LIMIT 50",
+                        cube.name
+                    );
+                }
+                (None, Some(meas)) => {
+                    return format!("SELECT \"{meas}\" FROM \"{}\" LIMIT 50", cube.name);
+                }
+                _ => {}
+            }
+        }
+    }
+    "SELECT 1".to_string()
+}
+
+/// Execute an in-process Arrow Flight SQL pipeline probe (`SQL -> IR -> QueryRunner -> Arrow IPC`)
+/// and record exact stage timings and encoded IPC byte payload size into [`FlightMetrics`].
+pub async fn run_flight_probe(
+    app: &AppState,
+    metrics: &Arc<FlightMetrics>,
+    sql: Option<&str>,
+    catalog: Option<&str>,
+    cube_hint: Option<&str>,
+    principal: &UserPrincipal,
+) -> FlightStreamSample {
+    let t_total = Instant::now();
+    let started_at = Utc::now().to_rfc3339();
+    let effective_sql = sql
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_probe_sql(app, catalog, cube_hint));
+    let preview = sql_preview_text(&effective_sql);
+    let default_cat = catalog
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| app.primary_catalog_name());
+    let default_cube = cube_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-");
+
+    // Auth stage: verify principal identity & context creation
+    let t_auth = Instant::now();
+    let actor = format!("probe:{}", principal.username);
+    let auth_ms = elapsed_ms(t_auth);
+
+    // Plan stage: translate BI SQL -> MDX / OLAP-IR
+    let t_plan = Instant::now();
+    let plan = match translate_cube_sql(app, &effective_sql) {
+        Ok(p) => p,
+        Err(err) => {
+            let plan_ms = elapsed_ms(t_plan);
+            let total_ms = elapsed_ms(t_total);
+            let sample = FlightStreamSample {
+                id: Uuid::new_v4().to_string(),
+                operation: "stream_probe".to_string(),
+                protocol: "arrow_flight_sql".to_string(),
+                request_id: None,
+                actor,
+                catalog: default_cat,
+                cube: default_cube.to_string(),
+                sql_preview: preview,
+                status: "error".to_string(),
+                error_message: Some(err.to_string()),
+                started_at,
+                auth_ms,
+                plan_ms,
+                exec_ms: 0.0,
+                encode_ms: 0.0,
+                ttfb_ms: total_ms,
+                total_ms,
+                rows: 0,
+                batches: 0,
+                ipc_bytes: 0,
+                throughput_mb_s: 0.0,
+            };
+            metrics.record_sample(sample.clone());
+            return sample;
+        }
+    };
+    let plan_ms = elapsed_ms(t_plan);
+
+    match plan {
+        TranslatedPlan::Noop { .. } => {
+            let total_ms = elapsed_ms(t_total);
+            let sample = FlightStreamSample {
+                id: Uuid::new_v4().to_string(),
+                operation: "stream_probe".to_string(),
+                protocol: "arrow_flight_sql".to_string(),
+                request_id: None,
+                actor,
+                catalog: default_cat,
+                cube: "-".to_string(),
+                sql_preview: preview,
+                status: "ok".to_string(),
+                error_message: None,
+                started_at,
+                auth_ms,
+                plan_ms,
+                exec_ms: 0.0,
+                encode_ms: 0.0,
+                ttfb_ms: total_ms,
+                total_ms,
+                rows: 0,
+                batches: 0,
+                ipc_bytes: 0,
+                throughput_mb_s: 0.0,
+            };
+            metrics.record_sample(sample.clone());
+            sample
+        }
+        TranslatedPlan::StaticResult { columns, rows, .. } => {
+            let t_encode = Instant::now();
+            let schema = Arc::new(schema_from_pg_defs(&columns));
+            let row_count = rows.len();
+            match static_rows_to_record_batch(schema.clone(), &columns, &rows) {
+                Ok(batch) => {
+                    let (frames, ipc_bytes, encode_err) =
+                        drain_encoded_ipc_metrics(schema, vec![batch]).await;
+                    let encode_ms = elapsed_ms(t_encode);
+                    let total_ms = elapsed_ms(t_total);
+                    let (status, error_message) = match encode_err {
+                        None => ("ok".to_string(), None),
+                        Some(msg) => ("error".to_string(), Some(msg)),
+                    };
+                    let sample = FlightStreamSample {
+                        id: Uuid::new_v4().to_string(),
+                        operation: "stream_probe".to_string(),
+                        protocol: "arrow_flight_sql".to_string(),
+                        request_id: None,
+                        actor,
+                        catalog: default_cat,
+                        cube: "metadata".to_string(),
+                        sql_preview: preview,
+                        status,
+                        error_message,
+                        started_at,
+                        auth_ms,
+                        plan_ms,
+                        exec_ms: 0.0,
+                        encode_ms,
+                        ttfb_ms: round3(auth_ms + plan_ms),
+                        total_ms,
+                        rows: row_count,
+                        batches: frames,
+                        ipc_bytes,
+                        throughput_mb_s: calc_throughput_mb_s(ipc_bytes, total_ms),
+                    };
+                    metrics.record_sample(sample.clone());
+                    sample
+                }
+                Err(err) => {
+                    let encode_ms = elapsed_ms(t_encode);
+                    let total_ms = elapsed_ms(t_total);
+                    let sample = FlightStreamSample {
+                        id: Uuid::new_v4().to_string(),
+                        operation: "stream_probe".to_string(),
+                        protocol: "arrow_flight_sql".to_string(),
+                        request_id: None,
+                        actor,
+                        catalog: default_cat,
+                        cube: "metadata".to_string(),
+                        sql_preview: preview,
+                        status: "error".to_string(),
+                        error_message: Some(err.to_string()),
+                        started_at,
+                        auth_ms,
+                        plan_ms,
+                        exec_ms: 0.0,
+                        encode_ms,
+                        ttfb_ms: total_ms,
+                        total_ms,
+                        rows: 0,
+                        batches: 0,
+                        ipc_bytes: 0,
+                        throughput_mb_s: 0.0,
+                    };
+                    metrics.record_sample(sample.clone());
+                    sample
+                }
+            }
+        }
+        TranslatedPlan::CubeQuery {
+            catalog: resolved_cat,
+            cube,
+            mdx,
+            limit,
+            output_aliases: _,
+            column_defs,
+            order_by,
+        } => {
+            let Some(model) = app.model_for_catalog(Some(&resolved_cat)) else {
+                let total_ms = elapsed_ms(t_total);
+                let sample = FlightStreamSample {
+                    id: Uuid::new_v4().to_string(),
+                    operation: "stream_probe".to_string(),
+                    protocol: "arrow_flight_sql".to_string(),
+                    request_id: None,
+                    actor,
+                    catalog: resolved_cat.clone(),
+                    cube,
+                    sql_preview: preview,
+                    status: "error".to_string(),
+                    error_message: Some(format!("unknown catalog '{resolved_cat}'")),
+                    started_at,
+                    auth_ms,
+                    plan_ms,
+                    exec_ms: 0.0,
+                    encode_ms: 0.0,
+                    ttfb_ms: total_ms,
+                    total_ms,
+                    rows: 0,
+                    batches: 0,
+                    ipc_bytes: 0,
+                    throughput_mb_s: 0.0,
+                };
+                metrics.record_sample(sample.clone());
+                return sample;
+            };
+
+            let t_exec = Instant::now();
+            let session = BTreeMap::new();
+            let outcome = QueryRunner::new(app)
+                .run_mdx(QueryRequest {
+                    model: &model,
+                    catalog_name: &resolved_cat,
+                    cube_hint: Some(&cube),
+                    mdx: &mdx,
+                    principal,
+                    requested_role: None,
+                    session: &session,
+                })
+                .await;
+            let exec_ms = elapsed_ms(t_exec);
+
+            match outcome {
+                Ok(out) => {
+                    let t_encode = Instant::now();
+                    let req_id = out.request_id.to_string();
+                    let res = out.value;
+                    let pre_sort_limit = if order_by.is_empty() { limit } else { None };
+                    let tabular = execute::batches_to_tabular(
+                        cube.clone(),
+                        &res.batches,
+                        pre_sort_limit,
+                        res.sql,
+                    );
+                    let mut rows = tabular.rows;
+                    if !order_by.is_empty() {
+                        sort_json_rows(&mut rows, &column_defs, &order_by);
+                        if let Some(n) = limit {
+                            rows.truncate(n);
+                        }
+                    }
+                    let row_count = rows.len();
+                    let schema = Arc::new(schema_from_pg_defs(&column_defs));
+                    let ttfb_ms = round3(auth_ms + plan_ms + exec_ms);
+                    match json_rows_to_record_batch(schema.clone(), &column_defs, &rows) {
+                        Ok(batch) => {
+                            let (frames, ipc_bytes, encode_err) =
+                                drain_encoded_ipc_metrics(schema, vec![batch]).await;
+                            let encode_ms = elapsed_ms(t_encode);
+                            let total_ms = elapsed_ms(t_total);
+                            let (status, error_message) = match encode_err {
+                                None => ("ok".to_string(), None),
+                                Some(msg) => ("error".to_string(), Some(msg)),
+                            };
+                            let sample = FlightStreamSample {
+                                id: Uuid::new_v4().to_string(),
+                                operation: "stream_probe".to_string(),
+                                protocol: "arrow_flight_sql".to_string(),
+                                request_id: Some(req_id),
+                                actor,
+                                catalog: resolved_cat,
+                                cube,
+                                sql_preview: preview,
+                                status,
+                                error_message,
+                                started_at,
+                                auth_ms,
+                                plan_ms,
+                                exec_ms,
+                                encode_ms,
+                                ttfb_ms,
+                                total_ms,
+                                rows: row_count,
+                                batches: frames,
+                                ipc_bytes,
+                                throughput_mb_s: calc_throughput_mb_s(ipc_bytes, total_ms),
+                            };
+                            metrics.record_sample(sample.clone());
+                            sample
+                        }
+                        Err(err) => {
+                            let encode_ms = elapsed_ms(t_encode);
+                            let total_ms = elapsed_ms(t_total);
+                            let sample = FlightStreamSample {
+                                id: Uuid::new_v4().to_string(),
+                                operation: "stream_probe".to_string(),
+                                protocol: "arrow_flight_sql".to_string(),
+                                request_id: Some(req_id),
+                                actor,
+                                catalog: resolved_cat,
+                                cube,
+                                sql_preview: preview,
+                                status: "error".to_string(),
+                                error_message: Some(err.to_string()),
+                                started_at,
+                                auth_ms,
+                                plan_ms,
+                                exec_ms,
+                                encode_ms,
+                                ttfb_ms,
+                                total_ms,
+                                rows: 0,
+                                batches: 0,
+                                ipc_bytes: 0,
+                                throughput_mb_s: 0.0,
+                            };
+                            metrics.record_sample(sample.clone());
+                            sample
+                        }
+                    }
+                }
+                Err(err) => {
+                    let total_ms = elapsed_ms(t_total);
+                    let sample = FlightStreamSample {
+                        id: Uuid::new_v4().to_string(),
+                        operation: "stream_probe".to_string(),
+                        protocol: "arrow_flight_sql".to_string(),
+                        request_id: Some(err.request_id.to_string()),
+                        actor,
+                        catalog: resolved_cat,
+                        cube,
+                        sql_preview: preview,
+                        status: "error".to_string(),
+                        error_message: Some(err.error.to_string()),
+                        started_at,
+                        auth_ms,
+                        plan_ms,
+                        exec_ms,
+                        encode_ms: 0.0,
+                        ttfb_ms: total_ms,
+                        total_ms,
+                        rows: 0,
+                        batches: 0,
+                        ipc_bytes: 0,
+                        throughput_mb_s: 0.0,
+                    };
+                    metrics.record_sample(sample.clone());
+                    sample
+                }
+            }
+        }
+    }
+}
+
+async fn drain_encoded_ipc_metrics(
+    schema: Arc<Schema>,
+    batches: Vec<RecordBatch>,
+) -> (usize, u64, Option<String>) {
+    let input = stream::iter(batches.into_iter().map(Ok));
+    let mut encoded = FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .build(input);
+    let mut frames = 0usize;
+    let mut ipc_bytes = 0u64;
+    while let Some(item) = encoded.next().await {
+        match item {
+            Ok(fd) => {
+                frames += 1;
+                ipc_bytes += fd.encoded_len() as u64;
+            }
+            Err(err) => {
+                return (frames, ipc_bytes, Some(err.to_string()));
+            }
+        }
+    }
+    (frames, ipc_bytes, None)
 }
 
 #[async_trait::async_trait]
@@ -252,6 +997,7 @@ impl FlightSqlService for RolapFlightSqlService {
         Response<Pin<Box<dyn Stream<Item = Result<HandshakeResponse, Status>> + Send>>>,
         Status,
     > {
+        let t_total = Instant::now();
         let metadata = request.metadata().clone();
         let mut stream = request.into_inner();
         let first = stream
@@ -263,9 +1009,38 @@ impl FlightSqlService for RolapFlightSqlService {
                 payload: Bytes::new(),
             });
 
-        let principal = self
-            .authenticate_handshake(&metadata, &first.payload)
-            .await?;
+        let principal = match self.authenticate_handshake(&metadata, &first.payload).await {
+            Ok(p) => p,
+            Err(status) => {
+                let auth_ms = elapsed_ms(t_total);
+                self.metrics.record_sample(FlightStreamSample {
+                    id: Uuid::new_v4().to_string(),
+                    operation: "do_handshake".to_string(),
+                    protocol: "arrow_flight_sql".to_string(),
+                    request_id: None,
+                    actor: "anonymous".to_string(),
+                    catalog: "-".to_string(),
+                    cube: "-".to_string(),
+                    sql_preview: "FlightSql Handshake".to_string(),
+                    status: "error".to_string(),
+                    error_message: Some(status.message().to_string()),
+                    started_at: Utc::now().to_rfc3339(),
+                    auth_ms,
+                    plan_ms: 0.0,
+                    exec_ms: 0.0,
+                    encode_ms: 0.0,
+                    ttfb_ms: auth_ms,
+                    total_ms: auth_ms,
+                    rows: 0,
+                    batches: 0,
+                    ipc_bytes: 0,
+                    throughput_mb_s: 0.0,
+                });
+                return Err(status);
+            }
+        };
+        self.metrics.record_handshake();
+        let actor = principal.username.clone();
         let token = self.issue_session_token(principal);
         let bearer_header = format!("Bearer {token}");
 
@@ -279,6 +1054,30 @@ impl FlightSqlService for RolapFlightSqlService {
         if let Ok(mv) = MetadataValue::try_from(&bearer_header) {
             resp.metadata_mut().insert("authorization", mv);
         }
+        let total_ms = elapsed_ms(t_total);
+        self.metrics.record_sample(FlightStreamSample {
+            id: Uuid::new_v4().to_string(),
+            operation: "do_handshake".to_string(),
+            protocol: "arrow_flight_sql".to_string(),
+            request_id: None,
+            actor,
+            catalog: "-".to_string(),
+            cube: "-".to_string(),
+            sql_preview: "FlightSql Handshake".to_string(),
+            status: "ok".to_string(),
+            error_message: None,
+            started_at: Utc::now().to_rfc3339(),
+            auth_ms: total_ms,
+            plan_ms: 0.0,
+            exec_ms: 0.0,
+            encode_ms: 0.0,
+            ttfb_ms: total_ms,
+            total_ms,
+            rows: 0,
+            batches: 1,
+            ipc_bytes: 0,
+            throughput_mb_s: 0.0,
+        });
         Ok(resp)
     }
 
@@ -503,15 +1302,77 @@ impl FlightSqlService for RolapFlightSqlService {
         query: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        let _principal = self.authenticate_metadata(request.metadata()).await?;
+        let t_total = Instant::now();
+        let principal = self.authenticate_metadata(request.metadata()).await?;
+        let auth_ms = elapsed_ms(t_total);
         let descriptor = request.into_inner();
-        let plan = translate_cube_sql(&self.app, &query.query).map_err(pg_err_to_status)?;
+        let t_plan = Instant::now();
+        let plan = match translate_cube_sql(&self.app, &query.query) {
+            Ok(p) => p,
+            Err(err) => {
+                let plan_ms = elapsed_ms(t_plan);
+                let total_ms = elapsed_ms(t_total);
+                self.metrics.record_sample(FlightStreamSample {
+                    id: Uuid::new_v4().to_string(),
+                    operation: "get_flight_info_statement".to_string(),
+                    protocol: "arrow_flight_sql".to_string(),
+                    request_id: None,
+                    actor: principal.username,
+                    catalog: self.app.primary_catalog_name(),
+                    cube: "-".to_string(),
+                    sql_preview: sql_preview_text(&query.query),
+                    status: "error".to_string(),
+                    error_message: Some(err.to_string()),
+                    started_at: Utc::now().to_rfc3339(),
+                    auth_ms,
+                    plan_ms,
+                    exec_ms: 0.0,
+                    encode_ms: 0.0,
+                    ttfb_ms: total_ms,
+                    total_ms,
+                    rows: 0,
+                    batches: 0,
+                    ipc_bytes: 0,
+                    throughput_mb_s: 0.0,
+                });
+                return Err(pg_err_to_status(err));
+            }
+        };
+        let plan_ms = elapsed_ms(t_plan);
+        let (cat, cube_name) = match &plan {
+            TranslatedPlan::CubeQuery { catalog, cube, .. } => (catalog.clone(), cube.clone()),
+            _ => (self.app.primary_catalog_name(), "metadata".to_string()),
+        };
         let schema = schema_for_plan(&plan);
         let handle = self.store_statement_handle(&query.query);
         let ticket = TicketStatementQuery {
             statement_handle: Bytes::from(handle),
         };
         let info = build_flight_info(descriptor, &schema, ticket.as_any().encode_to_vec())?;
+        let total_ms = elapsed_ms(t_total);
+        self.metrics.record_sample(FlightStreamSample {
+            id: Uuid::new_v4().to_string(),
+            operation: "get_flight_info_statement".to_string(),
+            protocol: "arrow_flight_sql".to_string(),
+            request_id: None,
+            actor: principal.username,
+            catalog: cat,
+            cube: cube_name,
+            sql_preview: sql_preview_text(&query.query),
+            status: "ok".to_string(),
+            error_message: None,
+            started_at: Utc::now().to_rfc3339(),
+            auth_ms,
+            plan_ms,
+            exec_ms: 0.0,
+            encode_ms: 0.0,
+            ttfb_ms: total_ms,
+            total_ms,
+            rows: 0,
+            batches: 0,
+            ipc_bytes: 0,
+            throughput_mb_s: 0.0,
+        });
         Ok(Response::new(info))
     }
 
@@ -520,18 +1381,80 @@ impl FlightSqlService for RolapFlightSqlService {
         ticket: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        let t_total = Instant::now();
+        let started_at = Utc::now().to_rfc3339();
         let principal = self.authenticate_metadata(request.metadata()).await?;
+        let auth_ms = elapsed_ms(t_total);
+        let t_plan = Instant::now();
         let sql = self.resolve_statement_handle(&ticket.statement_handle)?;
+        let preview = sql_preview_text(&sql);
         let plan = translate_cube_sql(&self.app, &sql).map_err(pg_err_to_status)?;
+        let plan_ms = elapsed_ms(t_plan);
         let expected_schema = Arc::new(schema_for_plan(&plan));
+        let default_cat = self.app.primary_catalog_name();
 
         match plan {
-            TranslatedPlan::Noop { .. } => encode_batches(expected_schema, Vec::new()),
+            TranslatedPlan::Noop { .. } => {
+                let total_ms = elapsed_ms(t_total);
+                self.metrics.record_sample(FlightStreamSample {
+                    id: Uuid::new_v4().to_string(),
+                    operation: "do_get_statement".to_string(),
+                    protocol: "arrow_flight_sql".to_string(),
+                    request_id: None,
+                    actor: principal.username,
+                    catalog: default_cat,
+                    cube: "-".to_string(),
+                    sql_preview: preview,
+                    status: "ok".to_string(),
+                    error_message: None,
+                    started_at,
+                    auth_ms,
+                    plan_ms,
+                    exec_ms: 0.0,
+                    encode_ms: 0.0,
+                    ttfb_ms: total_ms,
+                    total_ms,
+                    rows: 0,
+                    batches: 0,
+                    ipc_bytes: 0,
+                    throughput_mb_s: 0.0,
+                });
+                encode_batches(expected_schema, Vec::new())
+            }
             TranslatedPlan::StaticResult { columns, rows, .. } => {
+                let t_encode = Instant::now();
                 let schema = Arc::new(schema_from_pg_defs(&columns));
+                let row_count = rows.len();
                 let batch = static_rows_to_record_batch(schema.clone(), &columns, &rows)
                     .map_err(|e| Status::internal(e.to_string()))?;
-                encode_batches(schema, vec![batch])
+                let ipc_bytes = batch.get_array_memory_size() as u64;
+                let resp = encode_batches(schema, vec![batch])?;
+                let encode_ms = elapsed_ms(t_encode);
+                let total_ms = elapsed_ms(t_total);
+                self.metrics.record_sample(FlightStreamSample {
+                    id: Uuid::new_v4().to_string(),
+                    operation: "do_get_statement".to_string(),
+                    protocol: "arrow_flight_sql".to_string(),
+                    request_id: None,
+                    actor: principal.username,
+                    catalog: default_cat,
+                    cube: "metadata".to_string(),
+                    sql_preview: preview,
+                    status: "ok".to_string(),
+                    error_message: None,
+                    started_at,
+                    auth_ms,
+                    plan_ms,
+                    exec_ms: 0.0,
+                    encode_ms,
+                    ttfb_ms: round3(auth_ms + plan_ms),
+                    total_ms,
+                    rows: row_count,
+                    batches: 1,
+                    ipc_bytes,
+                    throughput_mb_s: calc_throughput_mb_s(ipc_bytes, total_ms),
+                });
+                Ok(resp)
             }
             TranslatedPlan::CubeQuery {
                 catalog,
@@ -547,6 +1470,7 @@ impl FlightSqlService for RolapFlightSqlService {
                     .model_for_catalog(Some(&catalog))
                     .ok_or_else(|| Status::not_found(format!("unknown catalog '{catalog}'")))?;
                 let session = BTreeMap::new();
+                let t_exec = Instant::now();
                 let outcome = QueryRunner::new(&self.app)
                     .run_mdx(QueryRequest {
                         model: &model,
@@ -558,9 +1482,11 @@ impl FlightSqlService for RolapFlightSqlService {
                         session: &session,
                     })
                     .await;
+                let exec_ms = elapsed_ms(t_exec);
 
                 match outcome {
                     Ok(out) => {
+                        let t_encode = Instant::now();
                         let req_id = out.request_id;
                         let res = out.value;
                         let pre_sort_limit = if order_by.is_empty() { limit } else { None };
@@ -581,6 +1507,7 @@ impl FlightSqlService for RolapFlightSqlService {
                         let schema = Arc::new(schema_from_pg_defs(&column_defs));
                         let batch = json_rows_to_record_batch(schema.clone(), &column_defs, &rows)
                             .map_err(|e| Status::internal(e.to_string()))?;
+                        let ipc_bytes = batch.get_array_memory_size() as u64;
 
                         if let Some(d) = &self.dispatcher {
                             d.dispatch_and_persist(
@@ -592,7 +1519,33 @@ impl FlightSqlService for RolapFlightSqlService {
                             )
                             .await;
                         }
-                        encode_batches(schema, vec![batch])
+                        let resp = encode_batches(schema, vec![batch])?;
+                        let encode_ms = elapsed_ms(t_encode);
+                        let total_ms = elapsed_ms(t_total);
+                        self.metrics.record_sample(FlightStreamSample {
+                            id: Uuid::new_v4().to_string(),
+                            operation: "do_get_statement".to_string(),
+                            protocol: "arrow_flight_sql".to_string(),
+                            request_id: Some(req_id.to_string()),
+                            actor: principal.username,
+                            catalog,
+                            cube,
+                            sql_preview: preview,
+                            status: "ok".to_string(),
+                            error_message: None,
+                            started_at,
+                            auth_ms,
+                            plan_ms,
+                            exec_ms,
+                            encode_ms,
+                            ttfb_ms: round3(auth_ms + plan_ms + exec_ms),
+                            total_ms,
+                            rows: row_count,
+                            batches: 1,
+                            ipc_bytes,
+                            throughput_mb_s: calc_throughput_mb_s(ipc_bytes, total_ms),
+                        });
+                        Ok(resp)
                     }
                     Err(err) => {
                         let msg = err.error.to_string();
@@ -609,6 +1562,30 @@ impl FlightSqlService for RolapFlightSqlService {
                             )
                             .await;
                         }
+                        let total_ms = elapsed_ms(t_total);
+                        self.metrics.record_sample(FlightStreamSample {
+                            id: Uuid::new_v4().to_string(),
+                            operation: "do_get_statement".to_string(),
+                            protocol: "arrow_flight_sql".to_string(),
+                            request_id: Some(err.request_id.to_string()),
+                            actor: principal.username,
+                            catalog,
+                            cube,
+                            sql_preview: preview,
+                            status: "error".to_string(),
+                            error_message: Some(msg.clone()),
+                            started_at,
+                            auth_ms,
+                            plan_ms,
+                            exec_ms,
+                            encode_ms: 0.0,
+                            ttfb_ms: total_ms,
+                            total_ms,
+                            rows: 0,
+                            batches: 0,
+                            ipc_bytes: 0,
+                            throughput_mb_s: 0.0,
+                        });
                         Err(execute_err_to_status(err.error))
                     }
                 }
@@ -1051,6 +2028,46 @@ cube:
             "Flight SQL must enforce ADR-0001 RLS predicate: {}",
             sqls[0]
         );
+
+        let snap = svc.metrics().snapshot();
+        assert!(snap.total_handshakes >= 1, "handshake metric must increment");
+        assert!(snap.total_streams >= 3, "expected handshake + flight_info + do_get telemetry samples");
+        assert!(
+            snap.recent_streams
+                .iter()
+                .any(|s| s.operation == "do_get_statement" && s.status == "ok" && s.rows == 1),
+            "expected recorded do_get_statement telemetry sample"
+        );
+    }
+
+    #[tokio::test]
+    async fn flight_probe_measures_stages_and_arrow_ipc_bytes() {
+        let model = SemanticModel::load_str(SAMPLE_YAML, "sales.yaml").unwrap();
+        let captured_sql = Arc::new(Mutex::new(Vec::new()));
+        let app = AppState::new(
+            Arc::new(model),
+            Arc::new(CaptureConnector(captured_sql)),
+        );
+        let metrics = Arc::new(FlightMetrics::new(
+            Some("127.0.0.1:8815".to_string()),
+            false,
+            true,
+        ));
+        metrics.set_listener_active(true);
+
+        let principal = UserPrincipal::with_role("alice", "USOnly");
+        let sample = run_flight_probe(&app, &metrics, None, None, None, &principal).await;
+        assert_eq!(sample.status, "ok");
+        assert_eq!(sample.operation, "stream_probe");
+        assert_eq!(sample.cube, "Sales");
+        assert!(sample.ipc_bytes > 0, "encoded Arrow IPC payload bytes must be > 0");
+        assert!(sample.batches >= 2, "expected schema frame + record batch frame");
+        assert!(sample.total_ms >= 0.0);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.total_streams, 1);
+        assert_eq!(snap.endpoint_uri.as_deref(), Some("grpc://127.0.0.1:8815"));
+        assert_eq!(snap.total_ipc_bytes, sample.ipc_bytes);
     }
 
     fn tokio_stream_from_listener(

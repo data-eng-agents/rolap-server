@@ -336,6 +336,11 @@ pub async fn serve(
         ),
         None => control::LicenseStore::new(rolap_license::default_license_state_dir(), license),
     };
+    let flight_metrics = Arc::new(rolap_flight::FlightMetrics::new(
+        flight_bind.map(|a| a.to_string()),
+        matches!(flight_tls_mode, Some(TlsMode::Tls)),
+        flight_bind.is_some(),
+    ));
     let control_state = control::ControlState {
         app: state.clone(),
         catalog,
@@ -348,6 +353,7 @@ pub async fn serve(
         shared_reports,
         auth: auth_config.clone(),
         license: license_store,
+        flight: flight_metrics.clone(),
     };
 
     // One gate on both planes. `/xmla` was deliberately left open while the
@@ -428,13 +434,15 @@ pub async fn serve(
         };
         let fl_state = state.clone();
         let fl_auth = Arc::new(ServerFlightAuthenticator(auth_config.clone()));
+        let fl_metrics = flight_metrics.clone();
         tokio::spawn(async move {
-            if let Err(err) = rolap_flight::serve(
+            if let Err(err) = rolap_flight::serve_with_metrics(
                 fl_addr,
                 fl_state,
                 fl_auth,
                 Some(flight_dispatcher),
                 flight_tls,
+                fl_metrics,
             )
             .await
             {

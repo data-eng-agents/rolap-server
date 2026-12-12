@@ -625,6 +625,39 @@ pub async fn deactivate_license(state: State<'_, AppState>) -> Result<Value, Str
     }
 }
 
+/// Optional payload for `POST /flight/probe`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlightProbeRequest {
+    #[serde(default)]
+    pub sql: Option<String>,
+    #[serde(default)]
+    pub catalog: Option<String>,
+    #[serde(default)]
+    pub cube: Option<String>,
+}
+
+/// Snapshot Arrow Flight SQL stream latencies, throughput & stage breakdown (`GET /flight/diagnostics`).
+#[tauri::command]
+pub async fn get_flight_diagnostics(state: State<'_, AppState>) -> Result<Value, String> {
+    control_get(&state, "/flight/diagnostics").await
+}
+
+/// Execute an instrumented Arrow Flight SQL stream latency probe (`POST /flight/probe`).
+#[tauri::command]
+pub async fn run_flight_stream_probe(
+    state: State<'_, AppState>,
+    request: Option<FlightProbeRequest>,
+) -> Result<Value, String> {
+    let req = request.unwrap_or_default();
+    let payload = json!({
+        "sql": req.sql.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        "catalog": req.catalog.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        "cube": req.cube.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    });
+    control_post(&state, "/flight/probe", payload).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

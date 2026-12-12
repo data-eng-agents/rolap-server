@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check, Wand2, Download, FileSpreadsheet, Code2, FolderTree } from '@lucide/vue'
+import { Server, FileCode, Network, FileText, Terminal, Database, Copy, Check, Wand2, Download, FileSpreadsheet, Code2, FolderTree, Activity } from '@lucide/vue'
 import Select from '@/components/ui/select.vue'
 import Button from '@/components/ui/button.vue'
 import DiscoverPanel from '@/components/xmla/DiscoverPanel.vue'
 import CubeGraphPanel from '@/components/xmla/CubeGraphPanel.vue'
 import XmlaExplorer from '@/components/xmla/XmlaExplorer.vue'
+import FlightStreamDiagnosticsPanel from '@/components/xmla/FlightStreamDiagnosticsPanel.vue'
 import { useSchemaStore } from '@/stores/schema'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import { invoke } from '@/lib/tauri'
@@ -18,19 +19,28 @@ import {
   buildPowerQueryMDocument,
 } from '@/lib/pivotMatrix'
 
-type Tab = 'discover' | 'explorer' | 'schema' | 'graph' | 'connections'
+type Tab = 'discover' | 'explorer' | 'schema' | 'graph' | 'connections' | 'flight'
 
 const route = useRoute()
 const store = useSchemaStore()
-const requestedTab = typeof route.query.tab === 'string' ? route.query.tab.trim().toLowerCase() : ''
-const initialTab: Tab =
-  requestedTab === 'explorer' ||
-  requestedTab === 'schema' ||
-  requestedTab === 'graph' ||
-  requestedTab === 'connections'
-    ? requestedTab
-    : 'discover'
-const tab = ref<Tab>(initialTab)
+
+function parseTabQuery(raw: unknown): Tab | null {
+  if (typeof raw !== 'string') return null
+  const normalized = raw.trim().toLowerCase()
+  if (
+    normalized === 'discover' ||
+    normalized === 'explorer' ||
+    normalized === 'schema' ||
+    normalized === 'graph' ||
+    normalized === 'connections' ||
+    normalized === 'flight'
+  ) {
+    return normalized
+  }
+  return null
+}
+
+const tab = ref<Tab>(parseTabQuery(route.query.tab) ?? 'discover')
 const serverUrl = ref('http://127.0.0.1:8081')
 const copiedKey = ref<string | null>(null)
 const pbidsProtocol = ref<'postgresql' | 'flightsql'>('flightsql')
@@ -105,6 +115,7 @@ const tabs: Array<{ id: Tab; label: string; icon: typeof Server }> = [
   { id: 'explorer', label: 'XMLA Explorer', icon: FolderTree },
   { id: 'schema', label: 'Schema', icon: FileCode },
   { id: 'graph', label: 'Cube Graph', icon: Network },
+  { id: 'flight', label: 'Flight Latency', icon: Activity },
   { id: 'connections', label: 'BI & Protocol Endpoints', icon: Terminal },
 ]
 
@@ -127,6 +138,16 @@ function syncBreadcrumbs() {
     ...(file ? [{ label: file.name, title: file.path }] : []),
   ])
 }
+
+watch(
+  () => route.query.tab,
+  (next) => {
+    const parsed = parseTabQuery(next)
+    if (parsed && parsed !== tab.value) {
+      tab.value = parsed
+    }
+  },
+)
 
 watch([tab, () => store.activePath], syncBreadcrumbs, { immediate: true })
 
@@ -330,6 +351,11 @@ onMounted(async () => {
 
     <CubeGraphPanel v-else-if="tab === 'graph'" :path="activePath" />
 
+    <FlightStreamDiagnosticsPanel
+      v-else-if="tab === 'flight'"
+      :active-cube-sample="activeCubeSample"
+    />
+
     <div v-else class="grid gap-4 lg:grid-cols-2">
       <div class="rounded-lg border bg-card p-5 space-y-3">
         <div class="flex items-start justify-between gap-3">
@@ -410,17 +436,29 @@ onMounted(async () => {
               </p>
             </div>
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            class="h-7 px-2 text-xs shrink-0"
-            data-testid="copy-flightsql-uri"
-            @click="copySnippet('flightsql-uri', flightSqlUri, flightSqlUri)"
-          >
-            <Check v-if="copiedKey === 'flightsql-uri'" class="h-3.5 w-3.5 mr-1 text-primary" />
-            <Copy v-else class="h-3.5 w-3.5 mr-1" />
-            {{ copiedKey === 'flightsql-uri' ? 'Copied' : 'Copy Flight URI' }}
-          </Button>
+          <div class="flex items-center gap-2 shrink-0">
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 gap-1.5 px-2 text-xs"
+              data-testid="open-flight-diagnostics-from-connections"
+              @click="tab = 'flight'"
+            >
+              <Activity class="h-3.5 w-3.5 text-primary" />
+              Flight Latency
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 px-2 text-xs"
+              data-testid="copy-flightsql-uri"
+              @click="copySnippet('flightsql-uri', flightSqlUri, flightSqlUri)"
+            >
+              <Check v-if="copiedKey === 'flightsql-uri'" class="h-3.5 w-3.5 mr-1 text-primary" />
+              <Copy v-else class="h-3.5 w-3.5 mr-1" />
+              {{ copiedKey === 'flightsql-uri' ? 'Copied' : 'Copy Flight URI' }}
+            </Button>
+          </div>
         </div>
 
         <div class="grid gap-2 sm:grid-cols-2 text-xs">
